@@ -30,7 +30,14 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true, false));
         }
     }
-    if query.query_type() != RecordType::A || !resolver.fake_ip_enabled() {
+    let fake = enhanced && resolver.fake_ip_enabled();
+    if fake
+        && query.query_type() == RecordType::AAAA
+        && let Some(response) = resolver.fake_ip_ipv6_response(req).await
+    {
+        return Ok(response);
+    }
+    if !fake || query.query_type() != RecordType::A {
         return match resolver.exchange(req).await {
             Ok(m) => Ok(m),
             Err(e) => {

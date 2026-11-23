@@ -112,10 +112,18 @@ pub trait ClashResolver: Sync + Send {
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
     fn fake_ip_enabled(&self) -> bool;
-    /// Whether `host` is eligible for a fake IP. This includes names set in
-    /// `hosts`: their upstream service records could bypass that override.
+    /// Whether `host` is eligible for a fake IP instead of a static hosts
+    /// entry.
     async fn answers_with_fake_ip(&self, _host: &str) -> bool {
         false
+    }
+
+    /// Reply locally to AAAA queries for fake-IP clients, or forward upstream.
+    async fn fake_ip_ipv6_response(
+        &self,
+        _request: &op::Message,
+    ) -> Option<op::Message> {
+        None
     }
 
     fn ipv6(&self) -> bool;
