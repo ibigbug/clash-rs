@@ -30,7 +30,14 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true, false));
         }
     }
-    if query.query_type() != RecordType::A || !resolver.fake_ip_enabled() {
+    let fake = enhanced && resolver.fake_ip_enabled();
+    if fake
+        && query.query_type() == RecordType::AAAA
+        && let Some(response) = resolver.fake_ip_ipv6_response(req).await
+    {
+        return Ok(response);
+    }
+    if !fake || query.query_type() != RecordType::A {
         return match resolver.exchange(req).await {
             Ok(m) => Ok(m),
             Err(e) => {
@@ -41,14 +48,12 @@ pub async fn exchange_with_resolver<'a>(
     }
 
     let name = query.name().clone();
-    let host = name.to_ascii();
+    let fqdn = name.to_ascii();
+    let host = fqdn.trim_end_matches('.');
 
     let mut res = build_dns_response_message(req, false, false);
 
-    match resolver
-        .resolve_v4(host.trim_end_matches('.'), enhanced)
-        .await
-    {
+    match resolver.resolve_v4(host, enhanced).await {
         Ok(resp) => match resp {
             Some(ip) => {
                 let rdata = RData::A(A(ip));

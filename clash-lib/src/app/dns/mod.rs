@@ -118,6 +118,15 @@ pub trait ClashResolver: Sync + Send {
         false
     }
 
+    /// Reply locally to AAAA or address hints for fake-IP clients, or forward
+    /// upstream.
+    async fn fake_ip_ipv6_response(
+        &self,
+        _request: &op::Message,
+    ) -> Option<op::Message> {
+        None
+    }
+
     fn ipv6(&self) -> bool;
     fn set_ipv6(&self, enable: bool);
 
