@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use bytes::{Buf, BufMut, BytesMut};
@@ -74,11 +74,9 @@ pub struct VisionStream {
     // --- write state ---
     /// User UUID to prepend to the very first Vision frame, then `None`.
     user_uuid: Option<[u8; 16]>,
-    /// Buffered Vision-framed bytes for the in-progress write.
+    /// Vision-framed bytes already accepted from the caller but not yet
+    /// written to `inner`; drained before any new frame is built.
     write_buf: BytesMut,
-    /// Content bytes carried by `write_buf`; reported back to the caller as
-    /// the number of bytes consumed once the frame has been written.
-    write_frame_content: usize,
 
     // --- read state ---
     /// Whether the server's 16-byte UUID prefix has been consumed.
@@ -118,7 +116,6 @@ impl VisionStream {
             inner,
             user_uuid: Some(uuid_bytes),
             write_buf: BytesMut::new(),
-            write_frame_content: 0,
             server_uuid_consumed: false,
             decoded: BytesMut::new(),
             raw: BytesMut::new(),
@@ -306,53 +303,66 @@ impl AsyncWrite for VisionStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut(); // safe: VisionStream is Unpin
 
-        // Build the Vision frame if we don't already have one pending from a
-        // previous Pending-returning call.
-        if this.write_buf.is_empty() {
-            let take = buf.len().min(MAX_FRAME_CONTENT);
-            this.write_frame_content = this.build_vision_frame(&buf[..take]);
+        // Finish the frame accepted by an earlier call first.  Nothing of the
+        // current `buf` has been taken yet, so `Pending` here is honest.
+        ready!(this.poll_drain_write_buf(cx))?;
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
 
-        // Write all pending framed bytes to the inner stream.
-        loop {
-            if this.write_buf.is_empty() {
-                break;
-            }
-            let n = {
-                let pending: &[u8] = &this.write_buf;
-                // `pending` borrows `this.write_buf` (field A)
-                // `&mut this.inner` borrows `this.inner` (field B) — disjoint
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "broken pipe",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => n,
-                }
-            }; // `pending` borrow ends here
-            this.write_buf.advance(n);
+        // Frame (up to) one chunk of `buf`.  From here on those bytes belong
+        // to `write_buf`, so they are reported as written even if the inner
+        // stream is not ready yet; the remainder is drained by the next
+        // `poll_write` / `poll_flush` / `poll_shutdown`.  This keeps the
+        // returned count tied to the caller's current buffer, as
+        // `AsyncWrite::poll_write` requires.
+        let take = buf.len().min(MAX_FRAME_CONTENT);
+        let consumed = this.build_vision_frame(&buf[..take]);
+        if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
+            return Poll::Ready(Err(e));
         }
-
-        // All framed bytes written.
-        Poll::Ready(Ok(this.write_frame_content))
+        Poll::Ready(Ok(consumed))
     }
 
     fn poll_flush(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        ready!(this.poll_drain_write_buf(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        ready!(this.poll_drain_write_buf(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl VisionStream {
+    /// Write every buffered framed byte to the inner stream.
+    fn poll_drain_write_buf(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while !self.write_buf.is_empty() {
+            match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_buf)) {
+                Ok(0) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "broken pipe",
+                    )));
+                }
+                Ok(n) => self.write_buf.advance(n),
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -506,6 +516,47 @@ mod tests {
         let mut padding = vec![0u8; padding_len as usize];
         server.read_exact(&mut padding).await.unwrap();
         (head[0], content, padding_len)
+    }
+
+    /// A caller may switch buffers after `Pending` (e.g. a cancelled write in
+    /// `select!`).  The returned count must never exceed the current buffer,
+    /// and bytes reported as written must actually reach the wire.
+    #[tokio::test]
+    async fn test_write_after_pending_with_different_buffer() {
+        // Tiny pipe so the first frame cannot be written in one go.
+        let (client, mut server) = tokio::io::duplex(8);
+        let mut vs =
+            VisionStream::new(Box::new(client), TEST_UUID_STR.to_owned(), None)
+                .unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // The frame is accepted even though the pipe is full.
+        let first = [0xaau8; 100];
+        match Pin::new(&mut vs).poll_write(&mut cx, &first) {
+            Poll::Ready(Ok(n)) => assert_eq!(n, first.len()),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // A different, shorter buffer must not be reported as written while
+        // the earlier frame is still pending.
+        assert!(Pin::new(&mut vs).poll_write(&mut cx, b"z").is_pending());
+
+        let reader = tokio::spawn(async move {
+            let mut uuid = [0u8; 16];
+            server.read_exact(&mut uuid).await.unwrap();
+            assert_eq!(uuid, TEST_UUID);
+            let (cmd, content, _) = read_frame(&mut server).await;
+            assert_eq!(cmd, CMD_PADDING_CONTINUE);
+            assert_eq!(content, [0xaau8; 100]);
+            let (cmd, content, plen) = read_frame(&mut server).await;
+            assert_eq!(cmd, CMD_PADDING_CONTINUE);
+            assert_eq!(content, b"z");
+            assert_eq!(plen, 0);
+        });
+
+        assert_eq!(vs.write(b"z").await.unwrap(), 1);
+        vs.flush().await.unwrap();
+        reader.await.unwrap();
     }
 
     /// `content_len` is a `u16`: a larger write is split into several frames

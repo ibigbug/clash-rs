@@ -187,7 +187,7 @@ impl AsyncRead for RecordChunkIo {
                             "truncated tls record",
                         )));
                     }
-                    this.pending.extend_from_slice(&bb.filled());
+                    this.pending.extend_from_slice(bb.filled());
                 }
             }
             if this.pending.len() == this.record_total {

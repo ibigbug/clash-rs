@@ -127,8 +127,7 @@ impl Client {
             rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
                 .map_err(map_io_error)?;
 
-        let c = self
-            .connector
+        self.connector
             .connect(dns_name, stream)
             .await
             .and_then(|x| {
@@ -144,8 +143,7 @@ impl Client {
                 }
 
                 Ok(x)
-            });
-        c
+            })
     }
 }
 

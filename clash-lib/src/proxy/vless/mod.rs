@@ -68,10 +68,18 @@ impl Handler {
         sess: &Session,
         is_udp: bool,
     ) -> io::Result<AnyStream> {
-        let (s, vision_opts) = if let Some(tls) = self.opts.tls.as_ref() {
-            tls.wrap_spliced(s).await?
-        } else {
-            (s, None)
+        // An Xray server rejects UDP on the Vision flow outright
+        // (`proxy/vless/inbound/inbound.go`: "xtls-rprx-vision doesn't support
+        // UDP"), so datagram sessions carry no flow and no Vision framing.
+        let use_vision =
+            !is_udp && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
+
+        // Only Vision can trigger a splice; everything else takes the plain
+        // TLS path so it doesn't pay for per-record reads in `RecordChunkIo`.
+        let (s, vision_opts) = match self.opts.tls.as_ref() {
+            Some(tls) if use_vision => tls.wrap_spliced(s).await?,
+            Some(tls) => (tls.wrap(s).await?, None),
+            None => (s, None),
         };
 
         let s = if let Some(transport) = self.opts.transport.as_ref() {
@@ -79,12 +87,6 @@ impl Handler {
         } else {
             s
         };
-
-        // An Xray server rejects UDP on the Vision flow outright
-        // (`proxy/vless/inbound/inbound.go`: "xtls-rprx-vision doesn't support
-        // UDP"), so datagram sessions carry no flow and no Vision framing.
-        let use_vision =
-            !is_udp && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         let vless_stream = VlessStream::new(
             s,
