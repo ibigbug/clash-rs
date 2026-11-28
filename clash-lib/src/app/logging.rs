@@ -10,16 +10,17 @@ use opentelemetry_semantic_conventions::{
     attribute::{DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_VERSION},
 };
 use serde::Serialize;
-use std::{io::IsTerminal, sync::Once};
+use std::{io::IsTerminal, sync::OnceLock};
 use tokio::sync::broadcast::Sender;
-use tracing::level_filters::LevelFilter;
+use tracing::{Level, event_enabled, level_filters::LevelFilter};
 use tracing_log::LogTracer;
 #[cfg(feature = "telemetry")]
 use tracing_opentelemetry::OpenTelemetryLayer;
 #[cfg(target_os = "ios")]
 use tracing_oslog::OsLogger;
 use tracing_subscriber::{
-    EnvFilter, Layer, filter::filter_fn, fmt::time::LocalTime, prelude::*,
+    EnvFilter, Layer, Registry, filter::filter_fn, fmt::time::LocalTime, prelude::*,
+    reload,
 };
 
 impl From<LogLevel> for LevelFilter {
@@ -80,15 +81,51 @@ where
 }
 
 struct LoggingGuard {
+    filter: reload::Handle<EnvFilter, Registry>,
     _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
     #[cfg(feature = "telemetry")]
-    _tracing_chrome: Option<tracing_chrome::FlushGuard>,
+    _tracing_chrome: Option<std::sync::Mutex<tracing_chrome::FlushGuard>>,
     #[cfg(feature = "telemetry")]
     _tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 }
 
-static SETUP_LOGGING: Once = Once::new();
-static mut LOGGING_GUARD: Option<LoggingGuard> = None;
+static LOGGING: OnceLock<anyhow::Result<LoggingGuard>> = OnceLock::new();
+
+/// Embedders using `start` can install their own subscriber.
+pub(crate) fn manages_log_level() -> bool {
+    LOGGING.get().is_some()
+}
+
+pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
+    let guard = LOGGING
+        .get()
+        .ok_or_else(|| anyhow!("log filter is managed by the host"))?
+        .as_ref()
+        .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
+    let clash = format!("clash={level}").parse()?;
+    let core = format!("clash_lib={level}").parse()?;
+    guard.filter.modify(|filter| {
+        *filter = filter.clone().add_directive(clash).add_directive(core);
+    })?;
+    Ok(())
+}
+
+/// Report the core target's threshold, including any startup RUST_LOG override.
+pub(crate) fn effective_log_level() -> LogLevel {
+    if event_enabled!(target: "clash_lib", Level::TRACE) {
+        LogLevel::Trace
+    } else if event_enabled!(target: "clash_lib", Level::DEBUG) {
+        LogLevel::Debug
+    } else if event_enabled!(target: "clash_lib", Level::INFO) {
+        LogLevel::Info
+    } else if event_enabled!(target: "clash_lib", Level::WARN) {
+        LogLevel::Warning
+    } else if event_enabled!(target: "clash_lib", Level::ERROR) {
+        LogLevel::Error
+    } else {
+        LogLevel::Silent
+    }
+}
 
 pub fn setup_logging(
     level: LogLevel,
@@ -96,21 +133,16 @@ pub fn setup_logging(
     cwd: &str,
     log_file: Option<String>,
 ) {
-    unsafe {
-        SETUP_LOGGING.call_once(|| {
-            LogTracer::init().unwrap_or_else(|e| {
-                eprintln!(
-                    "Failed to init tracing-log: {e}, another env_logger might \
-                     have been initialized"
-                );
-            });
-            LOGGING_GUARD = setup_logging_inner(level, collector, cwd, log_file)
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to setup logging: {e}");
-                    None
-                });
+    LOGGING.get_or_init(|| {
+        LogTracer::init().unwrap_or_else(|e| {
+            eprintln!(
+                "Failed to init tracing-log: {e}, another env_logger might have \
+                 been initialized"
+            );
         });
-    }
+        setup_logging_inner(level, collector, cwd, log_file)
+            .inspect_err(|e| eprintln!("Failed to setup logging: {e}"))
+    });
 }
 
 fn setup_logging_inner(
@@ -118,7 +150,7 @@ fn setup_logging_inner(
     collector: EventCollector,
     cwd: &str,
     log_file: Option<String>,
-) -> anyhow::Result<Option<LoggingGuard>> {
+) -> anyhow::Result<LoggingGuard> {
     let default_log_level = format!("warn,clash={level}");
     let filter = EnvFilter::try_from_default_env()
         .inspect(|f| {
@@ -207,8 +239,6 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    let subscriber = tracing_subscriber::registry();
-
     // Collect and expose data about the Tokio runtime (tasks, threads,
     // resources, etc.) — gated on tokio_unstable because console_subscriber
     // panics at runtime if Tokio was compiled without --cfg tokio_unstable.
@@ -216,11 +246,13 @@ fn setup_logging_inner(
     // overrides .cargo/config.toml, so tokio_unstable is absent and the
     // gate correctly excludes this code.
     #[cfg(all(feature = "telemetry", tokio_unstable))]
-    let subscriber = subscriber.with(console_subscriber::spawn());
-    #[cfg(all(feature = "telemetry", tokio_unstable))]
     let filter = filter
         .add_directive("tokio=trace".parse().unwrap())
         .add_directive("runtime=trace".parse().unwrap());
+    let (filter, filter_handle) = reload::Layer::new(filter);
+    let subscriber = tracing_subscriber::registry().with(filter);
+    #[cfg(all(feature = "telemetry", tokio_unstable))]
+    let subscriber = subscriber.with(console_subscriber::spawn());
     let exclude = filter_fn(|metadata| {
         !metadata.target().contains("tokio")
             && !metadata.target().contains("runtime")
@@ -257,7 +289,6 @@ fn setup_logging_inner(
         #[cfg(feature = "telemetry")]
         {
             subscriber
-                .with(filter) // Global filter
                 .with(tracing_chrome)
                 .with(OpenTelemetryLayer::new(tracer))
                 .with(collector.with_filter(exclude.clone()))
@@ -267,7 +298,6 @@ fn setup_logging_inner(
         #[cfg(not(feature = "telemetry"))]
         {
             subscriber
-                .with(filter) // Global filter
                 .with(collector.with_filter(exclude.clone()))
                 .with(log_to_file_layer)
                 .with(log_stdout_layer)
@@ -281,13 +311,14 @@ fn setup_logging_inner(
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|x| anyhow!("setup logging error: {}", x))?;
 
-    Ok(Some(LoggingGuard {
+    Ok(LoggingGuard {
+        filter: filter_handle,
         _file_appender: guard,
         #[cfg(feature = "telemetry")]
-        _tracing_chrome: tracing_chrome_g,
+        _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]
         _tracer_provider: Some(tracer_provider),
-    }))
+    })
 }
 
 struct EventVisitor<'a>(&'a mut Vec<String>);

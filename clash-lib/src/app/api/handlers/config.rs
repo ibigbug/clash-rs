@@ -20,6 +20,7 @@ use crate::{
     app::{
         api::AppState,
         inbound::manager::{InboundEndpoint, Ports},
+        logging,
     },
     config::{def, internal::config::BindAddress},
 };
@@ -62,10 +63,6 @@ pub fn routes(
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let components = state.components.read().unwrap().clone();
     let run_mode = components.dispatcher.get_mode().await;
-    let log_level = {
-        let global_state = state.global_state.lock().await;
-        global_state.log_level
-    };
     let inbound_manager = components.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;
@@ -119,7 +116,7 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
         mixed_port: ports.mixed_port,
         bind_address: Some(bind_address),
         mode: Some(run_mode),
-        log_level: Some(log_level),
+        log_level: Some(logging::effective_log_level()),
         ipv6: Some(components.dns_resolver.ipv6()),
         unified_delay: components
             .outbound_manager
@@ -270,20 +267,26 @@ async fn patch_configs(
     let components = state.components.read().unwrap().clone();
     let inbound_manager = components.inbound_manager.clone();
     let mut need_restart = false;
-    if let Some(bind_address) = payload.bind_address.clone() {
-        match bind_address.parse::<BindAddress>() {
-            Ok(bind_address) => {
-                inbound_manager.set_bind_address(bind_address).await;
-                need_restart = true;
-            }
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid bind address: {bind_address}"),
-                )
-                    .into_response();
-            }
-        }
+    let bind_address = if let Some(addr) = &payload.bind_address {
+        let Ok(bind_address) = addr.parse::<BindAddress>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid bind address: {addr}"),
+            )
+                .into_response();
+        };
+        Some(bind_address)
+    } else {
+        None
+    };
+    if let Some(level) = payload.log_level
+        && let Err(e) = logging::set_log_level(level)
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+    }
+    if let Some(bind_address) = bind_address {
+        inbound_manager.set_bind_address(bind_address).await;
+        need_restart = true;
     }
 
     if payload.rebuild_listeners() {
@@ -325,14 +328,6 @@ async fn patch_configs(
     }
     if let Some(ipv6) = payload.ipv6 {
         components.dns_resolver.set_ipv6(ipv6);
-    }
-
-    // Only lock global_state for the small section that actually needs it.
-    // Holding it across inbound_manager.restart() (which can be slow) was
-    // blocking concurrent GET /configs requests unnecessarily.
-    if let Some(log_level) = payload.log_level {
-        let mut global_state = state.global_state.lock().await;
-        global_state.log_level = log_level;
     }
 
     (

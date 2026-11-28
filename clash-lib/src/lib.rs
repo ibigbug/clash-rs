@@ -8,7 +8,7 @@ use crate::{
         dispatcher::{Dispatcher, StatisticsManager},
         dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::InboundManager,
-        logging::LogEvent,
+        logging::{self, LogEvent},
         net::{get_outbound_interface, set_net_config},
         outbound::manager::OutboundManager,
         profile,
@@ -23,11 +23,7 @@ use crate::{
             self, DEFAULT_ASN_MMDB_DOWNLOAD_URL, DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL,
         },
     },
-    config::{
-        InternalConfig,
-        def::{self, LogLevel},
-        internal::proxy::OutboundProxy,
-    },
+    config::{InternalConfig, def, internal::proxy::OutboundProxy},
     runner::Runner,
 };
 
@@ -160,7 +156,6 @@ impl Config {
 }
 
 pub struct GlobalState {
-    log_level: LogLevel,
     #[cfg(feature = "tun")]
     tunnel_runner: ArcRunner,
     dns_listener: ArcRunner,
@@ -351,14 +346,12 @@ async fn start_with_overrides(
     overrides.apply(&mut config);
     // things we need to clone before consuming config
     let controller_cfg = config.general.controller.clone();
-    let log_level = config.general.log_level;
 
     let components = create_components(cwd.clone(), config).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
     let global_state = Arc::new(Mutex::new(GlobalState {
-        log_level,
         #[cfg(feature = "tun")]
         tunnel_runner: components.tun_runner.clone(),
         dns_listener: components.dns_listener.clone(),
@@ -412,6 +405,7 @@ async fn start_with_overrides(
 
             overrides.apply(&mut config);
             let new_controller_cfg = config.general.controller.clone();
+            let log_level = config.general.log_level;
 
             let new_components =
                 match create_components(cwd_clone.clone(), config).await {
@@ -421,6 +415,14 @@ async fn start_with_overrides(
                         continue;
                     }
                 };
+
+            // An embedded runtime can leave logging entirely to its host.
+            if logging::manages_log_level()
+                && let Err(e) = logging::set_log_level(log_level)
+            {
+                error!("failed to reload log filter: {e}");
+                continue;
+            }
 
             let old_components = shared_components.read().unwrap().clone();
 
