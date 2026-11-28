@@ -5,7 +5,6 @@ use crate::{
     defer,
     session::Network,
 };
-use anyhow::anyhow;
 use ipnet::IpNet;
 use std::{
     io,
@@ -100,30 +99,50 @@ fn get_guid(iface: &OutboundInterface) -> Option<GUID> {
     }
 }
 
-pub fn set_dns_v4(
+pub(super) fn configure_dns(
+    cfg: &TunConfig,
     iface: &OutboundInterface,
-    name_servers: &[Ipv4Addr],
-) -> anyhow::Result<()> {
-    set_dns(iface, DNS_SETTING_NAMESERVER, name_servers)
-}
-
-#[allow(dead_code)]
-pub fn set_dns_v6(
-    iface: &OutboundInterface,
-    name_servers: &[Ipv6Addr],
-) -> anyhow::Result<()> {
-    set_dns(
-        iface,
-        DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6,
-        name_servers,
-    )
+) -> io::Result<()> {
+    use crate::config::{config::tun_dns_servers, def::TunDnsMode};
+    use std::net::IpAddr;
+    let Some(mode) = cfg.dns_mode else {
+        // Legacy dns-hijack: point the adapter at an address that routes into
+        // the TUN so the Windows resolver's queries are intercepted.
+        if let Some(server) = adapter_dns_server(cfg, iface.index)
+            && let Err(e) = set_dns(iface, DNS_SETTING_NAMESERVER, &[server])
+        {
+            warn!("could not configure TUN DNS: {e}");
+        }
+        return Ok(());
+    };
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    if mode != TunDnsMode::Disabled {
+        for address in tun_dns_servers(cfg.gateway, cfg.gateway_v6) {
+            match address {
+                IpAddr::V4(ip) => v4.push(ip),
+                IpAddr::V6(ip) => v6.push(ip),
+            }
+        }
+        if v4.is_empty() && v6.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN subnet has no address available for DNS",
+            ));
+        }
+    }
+    set_dns(iface, DNS_SETTING_NAMESERVER, &v4)?;
+    if cfg.gateway_v6.is_some() {
+        set_dns(iface, DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6, &v6)?;
+    }
+    Ok(())
 }
 
 fn set_dns(
     iface: &OutboundInterface,
     flags: u32,
     servers: &[impl ToString],
-) -> anyhow::Result<()> {
+) -> io::Result<()> {
     let mut names: Vec<u16> = servers
         .iter()
         .map(ToString::to_string)
@@ -138,12 +157,13 @@ fn set_dns(
         NameServer: PWSTR(names.as_mut_ptr()),
         ..Default::default()
     };
-    let guid = get_guid(iface)
-        .ok_or_else(|| anyhow!("interface {} not found", iface.name))?;
+    let guid = get_guid(iface).ok_or_else(|| {
+        io::Error::other(format!("interface {} not found", iface.name))
+    })?;
     unsafe { SetInterfaceDnsSettings(guid, &settings) }
         .to_hresult()
         .ok()
-        .map_err(anyhow::Error::from)
+        .map_err(new_io_error)
 }
 
 /// Adding ipv4/v6 address to the interface.
@@ -512,4 +532,27 @@ mod tests {
             assert_eq!(ip(row.NextHop), next_hop.parse::<IpAddr>().unwrap());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_dns_is_best_effort() {
+    assert!(
+        super::maybe_add_routes(&TunConfig::default(), "missing-test-interface")
+            .is_ok()
+    );
+    let iface = OutboundInterface {
+        index: u32::MAX,
+        ..Default::default()
+    };
+    let mut cfg = TunConfig {
+        route_all: true,
+        dns_hijack: true,
+        dns_interception: crate::config::config::TunDnsHijack::Udp53,
+        ..Default::default()
+    };
+    assert!(configure_dns(&cfg, &iface).is_ok());
+    cfg.dns_mode = Some(crate::config::def::TunDnsMode::Hijack);
+    cfg.gateway = "198.18.0.1/30".parse().unwrap();
+    assert!(configure_dns(&cfg, &iface).is_err());
 }

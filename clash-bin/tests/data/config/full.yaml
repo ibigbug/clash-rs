@@ -238,6 +238,8 @@ tun:
   route-all: true                   # Install a default route through the TUN
   # auto-redirect: false             # Enabling this with an active TUN is unsupported on Linux.
   # exclude-interface: [eth0]        # Accepted on Windows for shared profiles. Has no effect on Windows routes.
+  # Verge uses auto-route: true for the same default. With auto-route enabled,
+  # route-address selects destination prefixes and route-exclude-address bypasses them.
 
   # Additional static routes through the TUN (used when route-all is false)
   routes:
@@ -250,8 +252,9 @@ tun:
   route-table: 2468                 # Policy routing table (Linux only)
 
   # Intercept DNS queries and redirect them to the Clash DNS server.
-  # true hijacks UDP/53, false disables hijacking.
-  # A list matches TCP and UDP DNS destinations, including any:<port>.
+  # true hijacks UDP/53; false disables hijacking.
+  # A list matches TCP and UDP DNS destinations by IP:port or any:<port>,
+  # plus the adapter's DNS servers.
   dns-hijack: true
   # dns-hijack:
   #   - 1.1.1.1:53

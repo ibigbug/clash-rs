@@ -46,6 +46,18 @@ impl Default for DnsHijack {
     }
 }
 
+/// How the TUN adapter's DNS is configured. Clash Verge writes `dns-mode`;
+/// the empty value means auto.
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunDnsMode {
+    #[serde(rename = "")]
+    Auto,
+    Disabled,
+    Native,
+    Hijack,
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TunStack {
@@ -61,6 +73,12 @@ pub struct TunConfig {
     /// Enable the TUN device. Defaults to false.
     #[serde(default)]
     pub enable: bool,
+    /// DNS mode written by Clash Verge. Auto derives from the other settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<TunDnsMode>,
+    /// Block traffic that bypasses the TUN. Windows installs WFP rules.
+    #[serde(default)]
+    pub strict_route: bool,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,8 +126,23 @@ pub struct TunConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_detect_interface: Option<bool>,
     /// True hijacks UDP port 53. A list matches TCP and UDP destinations.
-    #[serde(default)]
-    pub dns_hijack: DnsHijack,
+    /// Unset in a shared (Mihomo) profile means `any:53`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_hijack: Option<DnsHijack>,
+}
+
+impl TunConfig {
+    /// Whether the profile uses the shared (Mihomo/Clash Verge) TUN settings
+    /// rather than this crate's own.
+    pub(crate) fn is_mihomo(&self) -> bool {
+        self.stack.is_some()
+            || self.dns_mode.is_some()
+            || self.auto_detect_interface.is_some()
+            || self.auto_route.is_some()
+            || self.strict_route
+            || !self.route_address.is_empty()
+            || !self.route_exclude_address.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Copy, Clone, PartialEq, Eq)]

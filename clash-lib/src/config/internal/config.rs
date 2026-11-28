@@ -148,6 +148,31 @@ impl TunDnsHijack {
     }
 }
 
+/// Addresses inside the TUN subnet that can answer as its DNS server: the
+/// first host of each configured family.
+pub(crate) fn tun_dns_servers(
+    v4: Ipv4Net,
+    v6: Option<Ipv6Net>,
+) -> impl Iterator<Item = IpAddr> {
+    let dns4 = u32::from(v4.addr())
+        .checked_add(1)
+        .map(Ipv4Addr::from)
+        .filter(|ip| {
+            v4.contains(ip) && (v4.prefix_len() >= 31 || *ip != v4.broadcast())
+        })
+        .or_else(|| v4.hosts().find(|ip| *ip != v4.addr()))
+        .map(IpAddr::V4);
+    let dns6 = v6
+        .and_then(|net| {
+            u128::from(net.addr())
+                .checked_add(1)
+                .map(Ipv6Addr::from)
+                .filter(|ip| net.contains(ip))
+        })
+        .map(IpAddr::V6);
+    dns4.into_iter().chain(dns6)
+}
+
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub enable: bool,
@@ -164,6 +189,9 @@ pub struct TunConfig {
     /// Enable the existing platform DNS setup for this TUN device.
     pub dns_hijack: bool,
     pub dns_interception: TunDnsHijack,
+    /// Resolved `tun.dns-mode`; drives how the adapter's DNS is configured.
+    pub dns_mode: Option<def::TunDnsMode>,
+    pub strict_route: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Copy, PartialEq, Hash, Eq)]

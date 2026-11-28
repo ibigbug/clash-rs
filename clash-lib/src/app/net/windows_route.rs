@@ -45,7 +45,7 @@ pub(super) fn default_interface() -> Option<OutboundInterface> {
     })
 }
 
-fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {
+pub(super) fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {
     let mut table = std::ptr::null_mut();
     if unsafe { GetIpForwardTable2(family, &mut table) }.is_err() {
         return None;

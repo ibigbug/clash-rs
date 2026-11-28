@@ -56,18 +56,53 @@ impl SocketFactory for MarkedSocketFactory {
     }
 }
 
+#[cfg(windows)]
+struct WindowsDefaultSocket {
+    iface: Option<crate::app::net::OutboundInterface>,
+    peer: SocketAddr,
+}
+
+#[cfg(windows)]
+#[async_trait]
+impl shadowquic::utils::socket_opt::SocketFactory for WindowsDefaultSocket {
+    async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        super::utils::new_udp_socket_blocking(
+            None,
+            self.iface.as_ref(),
+            None,
+            Some(self.peer),
+        )
+        .map(Into::into)
+    }
+}
+
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
     connection: SQConn,
+    #[cfg(windows)]
+    interface: Option<u32>,
+}
+
+#[cfg(windows)]
+fn interface_index(sess: &Session, peer: SocketAddr) -> io::Result<Option<u32>> {
+    sess.iface
+        .as_ref()
+        .filter(|iface| !(iface.follow_default_route && peer.ip().is_loopback()))
+        .map(|iface| iface.index_for_family(socket2::Domain::for_address(peer)))
+        .transpose()
 }
 
 impl CachedConnection {
-    fn live(&self) -> Option<SQConn> {
-        self.connection
-            .close_reason()
-            .is_none()
-            .then(|| self.connection.clone())
+    fn reusable(&self, _sess: &Session) -> Option<SQConn> {
+        if self.connection.close_reason().is_some() {
+            return None;
+        }
+        #[cfg(windows)]
+        if interface_index(_sess, self.peer).ok()? != self.interface {
+            return None;
+        }
+        Some(self.connection.clone())
     }
 }
 
@@ -122,6 +157,7 @@ impl Handler {
         &self,
         sess: &Session,
         addr: SocketAddr,
+        #[cfg(windows)] interface: Option<u32>,
     ) -> ShadowQuicClient {
         let mut cfg = self.opts.clone();
         // ShadowQUIC writes fw_mark verbatim. Keep marking under
@@ -133,9 +169,19 @@ impl Handler {
             .as_ref()
             .map(|iface| config::Interface::Device(iface.name.clone()));
         cfg.addr = addr.to_string();
-        let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
-        #[cfg(socket_mark)]
-        let mut ep = ep;
+        let mut ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
+        #[cfg(windows)]
+        if let Some(iface) = &sess.iface
+            && iface.follow_default_route
+        {
+            ep.socket_factory = Arc::new(WindowsDefaultSocket {
+                iface: interface.map(|index| crate::app::net::OutboundInterface {
+                    index,
+                    ..Default::default()
+                }),
+                peer: addr,
+            });
+        }
         #[cfg(socket_mark)]
         if let Some(mark) = sess.so_mark {
             ep.socket_factory = Arc::new(MarkedSocketFactory {
@@ -156,18 +202,25 @@ impl Handler {
             .read()
             .await
             .as_ref()
-            .and_then(CachedConnection::live)
+            .and_then(|c| c.reusable(sess))
         {
             return Ok(conn);
         }
         let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
+        if let Some(conn) = cached.as_ref().and_then(|c| c.reusable(sess)) {
             return Ok(conn);
         }
         let addr = self
             .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
             .await?;
-        let ep = self.prepare_endpoint(sess, addr);
+        #[cfg(windows)]
+        let interface = interface_index(sess, addr)?;
+        let ep = self.prepare_endpoint(
+            sess,
+            addr,
+            #[cfg(windows)]
+            interface,
+        );
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
@@ -175,6 +228,8 @@ impl Handler {
             _endpoint: ep,
             peer: addr,
             connection: newconn.clone(),
+            #[cfg(windows)]
+            interface,
         });
         Ok(newconn)
     }
@@ -563,5 +618,122 @@ mod connection_tests {
         );
         let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
         assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+    use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+
+    async fn server(ip: IpAddr) -> (ShadowQuicServer, Handler) {
+        crate::setup_default_crypto_provider();
+        #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+        let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
+        let addr = std::net::UdpSocket::bind((ip, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let user = config::AuthUser {
+            username: "test".into(),
+            password: uuid::Uuid::new_v4().to_string(),
+        };
+        let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
+            bind_addr: addr,
+            users: vec![user.clone()],
+            jls_upstream: config::JlsUpstream {
+                addr: "localhost:443".into(),
+                ..Default::default()
+            },
+            alpn: vec!["h3".into()],
+            initial_mtu: 1200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server.init().await.unwrap();
+        let handler = Handler::new(
+            "test".into(),
+            HandlerOptions {
+                addr: format!("endpoint.test:{}", addr.port()),
+                username: user.username,
+                password: user.password,
+                server_name: "localhost".into(),
+                alpn: vec!["h3".into()],
+                initial_mtu: 1200,
+                ..Default::default()
+            },
+        );
+        (server, handler)
+    }
+
+    fn answer(ip: Option<IpAddr>) -> ThreadSafeDNSResolver {
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_resolve().returning(move |_, _| Ok(ip));
+        Arc::new(resolver)
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_temporary_dns_failure() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (_server, handler) = server(ip).await;
+        let sess = Session::default();
+        let connected = handler.prepare_conn(&sess, answer(Some(ip))).await.unwrap();
+        connected.close(0u32.into(), b"reconnect");
+        let undialable = std::net::Ipv6Addr::UNSPECIFIED.into();
+        assert!(
+            handler
+                .prepare_conn(&sess, answer(Some(undialable)))
+                .await
+                .is_err()
+        );
+        let conn = tokio::time::timeout(
+            Duration::from_secs(3),
+            handler.prepare_conn(&sess, answer(None)),
+        )
+        .await
+        .expect("lost the last working ShadowQUIC peer")
+        .unwrap();
+        assert_eq!(conn.remote_address().ip().to_canonical(), ip);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an IPv4-routed Windows guest with a local IPv6 address"]
+    async fn shadowquic_rechecks_the_default_route() {
+        use crate::app::net::{OutboundInterface, current_default_interface};
+        let iface = current_default_interface(socket2::Domain::IPV4).unwrap();
+        assert!(current_default_interface(socket2::Domain::IPV6).is_none());
+        let added = crate::app::net::temporary_ipv6_default_route(iface.index);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let ip = IpAddr::V6(iface.addr_v6.unwrap());
+        let (_server, handler) = server(ip).await;
+        let sess = Session {
+            iface: Some(OutboundInterface::auto_detect()),
+            ..Default::default()
+        };
+        let resolver = answer(Some(ip));
+        let conn = handler.prepare_conn(&sess, resolver.clone()).await.unwrap();
+        assert_eq!(
+            handler
+                .prepare_conn(&sess, resolver.clone())
+                .await
+                .unwrap()
+                .stable_id(),
+            conn.stable_id()
+        );
+        drop(added);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(current_default_interface(socket2::Domain::IPV6).is_none());
+        assert!(conn.close_reason().is_none());
+        assert!(
+            handler.prepare_conn(&sess, resolver).await.is_err(),
+            "reused the old interface"
+        );
     }
 }
