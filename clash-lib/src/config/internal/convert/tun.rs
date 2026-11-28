@@ -1,4 +1,6 @@
-use ipnet::IpNet;
+use std::net::{Ipv4Addr, SocketAddr};
+
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use crate::{
     Error,
@@ -7,62 +9,117 @@ use crate::{
 
 pub fn convert(
     before: Option<def::TunConfig>,
-) -> Result<config::TunConfig, crate::Error> {
-    match before {
-        Some(t) if cfg!(target_os = "linux") && t.enable && t.auto_redirect => {
-            Err(Error::InvalidConfig(
-                "tun.auto-redirect requires a Linux redirect backend, which \
-                 ClashRS does not provide"
-                    .into(),
-            ))
-        }
-        Some(t) => {
-            let (route_all, routes) = routes(&t)?;
-            let mut so_mark = t.so_mark;
-            if cfg!(target_os = "linux")
-                && t.enable
-                && route_all
-                && t.auto_route != Some(false)
-            {
-                // Use the same mark for the policy rule and outbound sockets.
-                so_mark.get_or_insert_with(|| t.route_table.into());
-            }
-            Ok(config::TunConfig {
-                enable: t.enable,
-                stack: t.stack,
-                device_id: t.device_id,
-                route_all,
-                routes,
-                gateway: t.gateway.parse().map_err(|x| {
-                    Error::InvalidConfig(format!("parse tun gateway: {x}"))
-                })?,
-                gateway_v6: t
-                    .gateway_v6
-                    .map(|x| {
-                        x.parse().map_err(|x| {
-                            Error::InvalidConfig(format!(
-                                "parse tun gateway_v6: {x}"
-                            ))
-                        })
-                    })
-                    .transpose()?,
-                mtu: t.mtu,
-                so_mark,
-                route_table: t.route_table,
-                auto_detect_interface: t.auto_detect_interface,
-                dns_hijack: match t.dns_hijack {
-                    def::DnsHijack::Switch(b) => b,
-                    def::DnsHijack::List(_) => true,
-                },
-            })
-        }
-        None => Ok(config::TunConfig::default()),
+    ipv6: bool,
+    fake_ip_range: Option<Ipv4Net>,
+) -> Result<config::TunConfig, Error> {
+    let Some(t) = before else {
+        return Ok(config::TunConfig::default());
+    };
+    let mihomo = t.is_mihomo();
+    if cfg!(target_os = "linux") && t.enable && t.auto_redirect {
+        return Err(Error::InvalidConfig(
+            "tun.auto-redirect requires a Linux redirect backend, which ClashRS \
+             does not provide"
+                .into(),
+        ));
     }
+    let gateway = match &t.gateway {
+        Some(addr) => addr
+            .parse()
+            .map_err(|e| Error::InvalidConfig(format!("parse tun gateway: {e}")))?,
+        None => {
+            let address = if mihomo {
+                fake_ip_range.map(|pool| pool.addr())
+            } else {
+                None
+            };
+            match address {
+                Some(addr) => Ipv4Net::new_assert(addr, 30),
+                None => Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 1), 24),
+            }
+        }
+    };
+    let gateway_v6: Option<Ipv6Net> = t
+        .gateway_v6
+        .as_deref()
+        .or((mihomo && ipv6).then_some("fdfe:dcba:9876::1/126"))
+        .map(str::parse)
+        .transpose()
+        .map_err(|e| Error::InvalidConfig(format!("parse tun gateway-v6: {e}")))?;
+    let (route_all, routes) = routes(&t, gateway_v6.is_some())?;
+    let auto_route = t.auto_route.unwrap_or(true);
+    let mut so_mark = t.so_mark;
+    if cfg!(target_os = "linux") && t.enable && route_all && auto_route {
+        so_mark.get_or_insert_with(|| t.route_table.into());
+    }
+    let dns_mode = t.dns_mode.or(mihomo.then_some(def::TunDnsMode::Auto)).map(
+        |mode| match mode {
+            def::TunDnsMode::Auto if auto_route && !cfg!(target_os = "macos") => {
+                def::TunDnsMode::Hijack
+            }
+            def::TunDnsMode::Auto => def::TunDnsMode::Disabled,
+            mode => mode,
+        },
+    );
+    let dns_hijack = match t.dns_hijack {
+        Some(def::DnsHijack::Switch(true)) => config::TunDnsHijack::Udp53,
+        Some(def::DnsHijack::Switch(false)) => config::TunDnsHijack::Disabled,
+        Some(def::DnsHijack::List(list)) => dns_targets(&list, gateway, gateway_v6)?,
+        None if mihomo => dns_targets(&["any:53".to_owned()], gateway, gateway_v6)?,
+        None => config::TunDnsHijack::Disabled,
+    };
+    Ok(config::TunConfig {
+        enable: t.enable,
+        device_id: t.device_id,
+        route_all,
+        routes,
+        gateway,
+        gateway_v6,
+        mtu: t.mtu,
+        so_mark,
+        route_table: t.route_table,
+        dns_hijack,
+        dns_mode,
+        stack: t.stack,
+        auto_detect_interface: t.auto_detect_interface.or(mihomo.then_some(true)),
+        strict_route: auto_route && t.strict_route,
+    })
+}
+
+fn dns_targets(
+    list: &[String],
+    v4: Ipv4Net,
+    v6: Option<Ipv6Net>,
+) -> Result<config::TunDnsHijack, Error> {
+    let mut targets = Vec::new();
+    for entry in list {
+        // Mihomo discards the optional transport prefix and matches both TCP
+        // and UDP.
+        let address = entry
+            .split_once("://")
+            .map_or(entry.as_str(), |(_, addr)| addr);
+        let socket = match address.strip_prefix("any:") {
+            Some(port) => port
+                .parse()
+                .ok()
+                .map(|p| SocketAddr::from((Ipv4Addr::UNSPECIFIED, p))),
+            None => address.parse().ok(),
+        };
+        targets.push(socket.ok_or_else(|| {
+            Error::InvalidConfig(
+                "invalid tun.dns-hijack address; expected IP:port or any:port"
+                    .into(),
+            )
+        })?);
+    }
+    targets
+        .extend(config::tun_dns_servers(v4, v6).map(|ip| SocketAddr::new(ip, 53)));
+    Ok(config::TunDnsHijack::Destinations(targets.into()))
 }
 
 // Windows and macOS install two /1 routes to outrank the physical default
 // route.
-fn routes(tun: &def::TunConfig) -> Result<(bool, Vec<IpNet>), Error> {
+fn routes(tun: &def::TunConfig, ipv6: bool) -> Result<(bool, Vec<IpNet>), Error> {
     let native = tun
         .routes
         .iter()
@@ -70,19 +127,17 @@ fn routes(tun: &def::TunConfig) -> Result<(bool, Vec<IpNet>), Error> {
         .map(|route| route.parse())
         .collect::<Result<Vec<IpNet>, _>>()
         .map_err(|e| Error::InvalidConfig(format!("parse tun routes: {e}")))?;
-    let has_prefixes =
-        !tun.route_address.is_empty() || !tun.route_exclude_address.is_empty();
     if !tun.auto_route.unwrap_or(true) {
         return Ok((tun.route_all, native));
     }
-    if !has_prefixes {
+    if tun.route_address.is_empty() && tun.route_exclude_address.is_empty() {
         return Ok((true, Vec::new()));
     }
 
     let mut selected = tun.route_address.clone();
     if selected.is_empty() {
         selected.push(ipnet::Ipv4Net::default().into());
-        if tun.gateway_v6.is_some() {
+        if ipv6 {
             selected.push(ipnet::Ipv6Net::default().into());
         }
     }
@@ -113,8 +168,8 @@ fn collect_routes(network: IpNet, excluded: &[IpNet], routes: &mut Vec<IpNet>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::Config;
-    use ipnet::IpNet;
 
     fn parsed(yaml: &str) -> crate::config::config::TunConfig {
         Config::Str(format!("tun: {{{yaml}}}"))
@@ -212,6 +267,160 @@ mod tests {
             ["128.0.0.0/1", "::/1", "8000::/1"]
                 .map(|net| net.parse::<IpNet>().unwrap())
         );
+    }
+
+    fn parse(yaml: &str) -> config::TunConfig {
+        convert(
+            Some(serde_yaml::from_str(yaml).unwrap()),
+            false,
+            Some("198.18.0.1/16".parse().unwrap()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verge_dialog_defaults_and_variants() {
+        let yaml = include_str!("../../../../tests/data/config/verge-tun.yaml");
+        for (stack, mode) in [
+            ("mips", ""),
+            ("system", "native"),
+            ("gvisor", "disabled"),
+            ("mixed", "hijack"),
+        ] {
+            let yaml = yaml
+                .replace("stack: mips", &format!("stack: {stack}"))
+                .replace("dns-mode: ''", &format!("dns-mode: '{mode}'"));
+            let cfg = def::check_unknown_fields(&yaml).unwrap();
+            let tun = convert(cfg.tun, cfg.ipv6, "198.19.0.1/16").unwrap();
+            assert!(tun.enable && tun.route_all);
+            assert_eq!(tun.mtu, Some(1500));
+            assert_eq!(tun.device_id, "Mihomo");
+            assert_eq!(tun.gateway.to_string(), "198.19.0.1/30");
+            assert_eq!(tun.gateway_v6.unwrap().to_string(), "fdfe:dcba:9876::1/126");
+            assert!(tun.dns_hijack.matches("8.8.8.8:53".parse().unwrap(), true));
+            assert_eq!(tun.auto_detect_interface, Some(true));
+        }
+        #[cfg(windows)]
+        assert!(
+            def::check_unknown_fields(&format!(
+                "{yaml}  exclude-interface: [test0]\n"
+            ))
+            .is_ok()
+        );
+        assert!(
+            def::check_unknown_fields(&yaml.replace("mips", "invalid")).is_err()
+        );
+    }
+
+    #[test]
+    fn verge_dns_targets_and_native_switch() {
+        let cfg = parse(
+            "stack: mixed\nauto-route: false\nauto-detect-interface: \
+             false\nstrict-route: true\ndns-hijack: ['tcp://192.0.2.5:5353', \
+             '[2001:db8::1]:53']",
+        );
+        assert!(!cfg.enable && !cfg.route_all && !cfg.strict_route);
+        assert_eq!(cfg.auto_detect_interface, Some(false));
+        assert_eq!(cfg.dns_mode, Some(def::TunDnsMode::Disabled));
+        for tcp in [true, false] {
+            for addr in ["192.0.2.5:5353", "[2001:db8::1]:53", "198.18.0.2:53"] {
+                assert!(cfg.dns_hijack.matches(addr.parse().unwrap(), tcp));
+            }
+            assert!(!cfg.dns_hijack.matches("192.0.2.5:53".parse().unwrap(), tcp));
+        }
+        let raw =
+            serde_yaml::from_str("enable: true\ndns-hijack: ['not an address']")
+                .unwrap();
+        assert!(
+            convert(Some(raw), false, Some("198.18.0.1/16".parse().unwrap()))
+                .is_err()
+        );
+        let cfg = parse("enable: true\ndns-hijack: true");
+        let dst = "8.8.8.8:53".parse().unwrap();
+        assert!(cfg.dns_hijack.matches(dst, false));
+        assert!(!cfg.dns_hijack.matches(dst, true));
+        assert_eq!(cfg.gateway.to_string(), "198.18.0.1/24");
+        assert!(cfg.route_all);
+    }
+
+    #[test]
+    fn tun_dns_uses_a_host_address() {
+        let dns = |net: &str| {
+            config::tun_dns_servers(net.parse().unwrap(), None).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dns("198.18.0.2/30"),
+            [std::net::IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]
+        );
+        assert_eq!(
+            dns("198.18.0.2/31"),
+            [std::net::IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3))]
+        );
+        assert!(dns("198.18.0.2/32").is_empty());
+    }
+
+    #[test]
+    fn verge_tun_switch_and_native_routes() {
+        let tun = parse(
+            "enable: true\ndevice: Mihomo\nauto-route: true\ndns-hijack: ['any:53']",
+        );
+        assert!(
+            tun.enable
+                && tun.route_all
+                && tun.dns_hijack.matches("1.1.1.1:53".parse().unwrap(), false)
+        );
+        assert_eq!(tun.device_id, "Mihomo");
+        assert_eq!(tun.auto_detect_interface, Some(true));
+        assert_eq!(tun.gateway.to_string(), "198.18.0.1/30");
+        let tun = parse(
+            "enable: true\nauto-route: false\nroute-address: \
+             [192.0.2.0/24]\ndns-hijack: []",
+        );
+        assert!(
+            !tun.route_all
+                && !tun.dns_hijack.matches("1.1.1.1:53".parse().unwrap(), false)
+                && tun.routes.is_empty()
+        );
+        let tun = parse("enable: true\nauto-route: false\nroutes: [192.0.2.0/24]");
+        assert_eq!(tun.routes, ["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+    }
+
+    #[test]
+    fn native_dns_list_matches_wildcard_port_with_default_routing() {
+        for route_all in ["", "route-all: false\n"] {
+            let tun = parse(&format!(
+                "{route_all}routes: [192.0.2.0/24]\ndns-hijack: ['any:5353']"
+            ));
+            assert!(tun.route_all && tun.routes.is_empty());
+            assert_eq!(tun.gateway.to_string(), "198.18.0.1/24");
+            assert_eq!(tun.auto_detect_interface, None);
+            for tcp in [false, true] {
+                for ip in ["192.0.2.1", "2001:db8::1"] {
+                    let ip = ip.parse().unwrap();
+                    assert!(tun.dns_hijack.matches(SocketAddr::new(ip, 5353), tcp));
+                    assert!(!tun.dns_hijack.matches(SocketAddr::new(ip, 53), tcp));
+                }
+                assert!(
+                    tun.dns_hijack
+                        .matches("198.18.0.2:53".parse().unwrap(), tcp)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verge_excluded_routes() {
+        let tun = parse(
+            "enable: true\nauto-route: true\nroute-address: [192.0.2.0/24, \
+             '2001:db8::/64']\nroute-exclude-address: [192.0.2.0/25, \
+             '2001:db8::/64']",
+        );
+        assert!(!tun.route_all);
+        assert_eq!(tun.routes, ["192.0.2.128/25".parse::<IpNet>().unwrap()]);
+        let tun = parse(
+            "enable: true\nauto-route: true\nroute-exclude-address: [0.0.0.0/1]",
+        );
+        assert_eq!(tun.routes, ["128.0.0.0/1".parse::<IpNet>().unwrap()]);
     }
 
     #[test]

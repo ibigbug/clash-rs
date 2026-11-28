@@ -152,6 +152,8 @@ mod desktop {
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
             let device = builder(cfg, dev, false).build_async()?;
+            #[cfg(windows)]
+            crate::proxy::tun::routes::configure_existing_dns(cfg, name)?;
             info!("skipping route setup for existing tun {}", name);
             return Ok(device);
         }
@@ -379,5 +381,59 @@ mod tests {
         assert_eq!(dev.name, "clash");
         assert!(dev.guid.is_some());
         assert!(DeviceSource::parse("dev://clash?guid=nope").is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+#[ignore = "requires a disposable Windows guest with Wintun"]
+async fn existing_adapter_honors_dns_mode() {
+    use crate::config::def::TunDnsMode;
+    let name = "clashrs-reuse-test";
+    let owner = tun_rs::DeviceBuilder::new()
+        .name(name)
+        .ipv4("198.19.71.1", 30, None)
+        .build_sync()
+        .unwrap();
+    owner.enabled(false).unwrap();
+    let index = owner.if_index().unwrap();
+    let powershell = |command: String| {
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &command])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    powershell(format!(
+        "$ErrorActionPreference='Stop'; Set-DnsClientServerAddress -InterfaceIndex \
+         {index} -ServerAddresses 192.0.2.53"
+    ));
+    let dev = NamedDevice {
+        name: name.into(),
+        guid: None,
+    };
+    for (mode, expected) in [
+        (TunDnsMode::Hijack, "198.19.71.2"),
+        (TunDnsMode::Disabled, ""),
+    ] {
+        let cfg = TunConfig {
+            gateway: "198.19.71.1/30".parse().unwrap(),
+            dns_mode: Some(mode),
+            ..Default::default()
+        };
+        let device = open_named(&cfg, &dev).await.unwrap();
+        assert_eq!(device.if_index().unwrap(), index);
+        assert_eq!(
+            powershell(format!(
+                "(Get-DnsClientServerAddress -InterfaceIndex {index} \
+                 -AddressFamily IPv4).ServerAddresses -join ','"
+            )),
+            expected
+        );
     }
 }

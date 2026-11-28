@@ -1,8 +1,11 @@
 mod datagram;
 mod device;
 pub(crate) use device::validate_device_id;
+mod dns;
 mod routes;
 pub mod runner;
+#[cfg(windows)]
+mod strict_route;
 pub use runner::TunRunner;
 mod stream;
 

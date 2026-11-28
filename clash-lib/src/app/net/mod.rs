@@ -40,7 +40,7 @@ pub(crate) async fn set_net_config(
 }
 
 /// Represents a parsed outbound interface for use in runtime.
-#[derive(Serialize, Debug, Clone)]
+#[derive(Default, Serialize, Debug, Clone)]
 pub struct OutboundInterface {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,
@@ -51,6 +51,9 @@ pub struct OutboundInterface {
     pub broadcast_v6: Option<Ipv6Addr>,
     pub index: u32,
     pub mac_addr: Option<String>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub follow_default_route: bool,
 }
 
 impl From<NetworkInterface> for OutboundInterface {
@@ -99,6 +102,8 @@ impl From<NetworkInterface> for OutboundInterface {
             broadcast_v6: addr.1.and_then(|x| x.broadcast),
             index: iface.index,
             mac_addr: iface.mac_addr,
+            #[cfg(windows)]
+            follow_default_route: false,
         }
     }
 }
@@ -201,6 +206,160 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
     );
 
     all_outbounds.into_iter().next()
+}
+
+#[cfg(windows)]
+impl OutboundInterface {
+    pub(crate) fn auto_detect() -> Self {
+        Self {
+            follow_default_route: true,
+            ..Self::default()
+        }
+    }
+
+    // Resolve again for each new flow. This also handles starting offline.
+    pub(crate) fn index_for_family(
+        &self,
+        family: socket2::Domain,
+    ) -> std::io::Result<u32> {
+        if !self.follow_default_route {
+            return Ok(self.index);
+        }
+        current_default_interface(family)
+            .map(|i| i.index)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "no Windows default outbound interface",
+                )
+            })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn current_default_interface(
+    family: socket2::Domain,
+) -> Option<Arc<OutboundInterface>> {
+    cached_default_route(family).0
+}
+
+#[cfg(windows)]
+pub(crate) fn default_route_generations() -> [u64; 2] {
+    [socket2::Domain::IPV4, socket2::Domain::IPV6]
+        .map(|family| cached_default_route(family).1)
+}
+
+#[cfg(windows)]
+fn cached_default_route(
+    family: socket2::Domain,
+) -> (Option<Arc<OutboundInterface>>, u64) {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    // A single DNS lookup can open several sockets. Share the OS snapshot
+    // briefly while still picking up a changed route on the next connection.
+    type Cache = Mutex<Option<(Instant, Option<Arc<OutboundInterface>>, u64)>>;
+    static IPV4: Cache = Mutex::new(None);
+    static IPV6: Cache = Mutex::new(None);
+    let (cache, family) = match family {
+        socket2::Domain::IPV4 => {
+            (&IPV4, windows::Win32::Networking::WinSock::AF_INET)
+        }
+        socket2::Domain::IPV6 => {
+            (&IPV6, windows::Win32::Networking::WinSock::AF_INET6)
+        }
+        _ => return (None, 0),
+    };
+    let mut cache = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((when, iface, generation)) = &*cache
+        && when.elapsed() < Duration::from_secs(1)
+    {
+        return (iface.clone(), *generation);
+    }
+    let iface = windows_default_interface(family)
+        .and_then(|index| find_interface(|iface| iface.index == index))
+        .map(Arc::new);
+    // A socket can be bound between two observations of the same interface.
+    let generation = cache.as_ref().map_or(0, |(_, old, generation)| {
+        generation
+            + u64::from(
+                old.as_ref().map(|i| i.index) != iface.as_ref().map(|i| i.index),
+            )
+    });
+    *cache = Some((Instant::now(), iface.clone(), generation));
+    (iface, generation)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn temporary_ipv6_default_route(index: u32) -> impl Drop {
+    let route = format!(
+        "-DestinationPrefix '::/0' -InterfaceIndex {index} -NextHop '::' \
+         -PolicyStore ActiveStore"
+    );
+    let run = |command: String| {
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("$ErrorActionPreference='Stop'; {command}"),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(run(format!("New-NetRoute {route} | Out-Null")));
+    crate::common::defer::ScopeCall {
+        c: Some(move || {
+            assert!(run(format!("Remove-NetRoute {route} -Confirm:$false")));
+        }),
+    }
+}
+
+/// Find the underlying default route even while the TUN owns two more-specific
+/// /1 routes.
+#[cfg(windows)]
+fn windows_default_interface(
+    family: windows::Win32::Networking::WinSock::ADDRESS_FAMILY,
+) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IPFORWARD_ROW2,
+        MIB_IPINTERFACE_ROW,
+    };
+    let mut table = std::ptr::null_mut();
+    // GetIpForwardTable2 returns a variable-length table, owned until
+    // FreeMibTable.
+    if unsafe { GetIpForwardTable2(family, &mut table) }.is_err() {
+        return None;
+    }
+    crate::defer! { unsafe { FreeMibTable(table.cast()); } };
+    let routes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        )
+    };
+    routes
+        .iter()
+        .filter(|route| route.DestinationPrefix.PrefixLength == 0)
+        .filter_map(|route| {
+            let mut iface = MIB_IPINTERFACE_ROW {
+                Family: family,
+                InterfaceIndex: route.InterfaceIndex,
+                ..Default::default()
+            };
+            if unsafe { GetIpInterfaceEntry(&mut iface) }.is_err()
+                || !iface.Connected
+            {
+                return None;
+            }
+            Some((
+                u64::from(route.Metric) + u64::from(iface.Metric),
+                route.InterfaceIndex,
+            ))
+        })
+        .min()
+        .map(|(_, index)| index)
 }
 
 /// Represents a network interface in configuration.

@@ -19,7 +19,7 @@ pub(crate) async fn handle_inbound_datagram(
     resolver: ThreadSafeDNSResolver,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
-    dns_hijack: bool,
+    dns_hijack: crate::config::config::TunDnsHijack,
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
@@ -37,7 +37,6 @@ pub(crate) async fn handle_inbound_datagram(
 
     let session = dispatcher.datagram_session(sess, Box::new(udp_stream), None);
 
-    // dispatcher -> tun
     let to_tun = async move {
         while let Some(pkt) = replies.recv().await {
             trace!("tun <- dispatcher: {:?}", pkt);
@@ -57,9 +56,8 @@ pub(crate) async fn handle_inbound_datagram(
         }
     };
 
-    // tun -> dispatcher
     let from_tun = async move {
-        let mut dns = dns_hijack.then(|| DnsHijacker::new(resolver));
+        let mut dns = DnsHijacker::new(resolver);
         while let Some(watfaq_netstack::UdpPacket {
             data,
             local_addr,
@@ -70,9 +68,7 @@ pub(crate) async fn handle_inbound_datagram(
                 continue;
             }
 
-            if let Some(dns) = dns.as_mut()
-                && remote_addr.port() == 53
-            {
+            if dns_hijack.matches(remote_addr, false) {
                 trace!("tun dns hijack: {local_addr} -> {remote_addr}");
                 let mut dns_writer = dns_writer.clone();
                 dns.spawn(data.data().to_vec(), move |reply| async move {
@@ -113,7 +109,10 @@ pub(crate) async fn handle_inbound_datagram(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, proxy::utils::test_utils::noop::NoopResolver};
+    use crate::{
+        Config, config::config::TunDnsHijack,
+        proxy::utils::test_utils::noop::NoopResolver,
+    };
 
     #[tokio::test]
     async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open() {
@@ -133,7 +132,7 @@ mod tests {
             resolver,
             None,
             None,
-            true,
+            TunDnsHijack::Udp53,
         ));
         assert!(futures::poll!(&mut handler).is_pending());
         drop(handler);

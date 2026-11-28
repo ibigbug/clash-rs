@@ -53,20 +53,41 @@ use tracing::warn;
 
 use crate::config::internal::config::TunConfig;
 
-use crate::app::net::get_interface_by_name;
+use crate::app::net::{OutboundInterface, get_interface_by_name};
+
+fn tun_interface(tun_name: &str) -> std::io::Result<OutboundInterface> {
+    get_interface_by_name(tun_name).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("tun interface {} not found", tun_name),
+        )
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn configure_existing_dns(
+    cfg: &TunConfig,
+    name: &str,
+) -> std::io::Result<()> {
+    if cfg.dns_mode.is_some() {
+        windows::configure_dns(cfg, &tun_interface(name)?)?;
+    }
+    Ok(())
+}
 
 #[allow(dead_code)]
 pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
-    if cfg.route_all || !cfg.routes.is_empty() {
+    if cfg.route_all
+        || !cfg.routes.is_empty()
+        || (cfg!(windows) && cfg.dns_mode.is_some())
+    {
         #[cfg(target_os = "linux")]
         linux::check_ip_command_installed()?;
 
-        let tun_iface = get_interface_by_name(tun_name).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("tun interface {} not found", tun_name),
-            )
-        })?;
+        let tun_iface = tun_interface(tun_name)?;
+
+        #[cfg(windows)]
+        windows::configure_dns(cfg, &tun_iface)?;
 
         if cfg.route_all {
             warn!(
@@ -134,15 +155,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
             #[cfg(target_os = "freebsd")]
             {
                 freebsd::setup_partial_fib(cfg, &tun_iface)?;
-            }
-        }
-
-        #[cfg(windows)]
-        if cfg.dns_hijack && windows::covers_ipv4_default(cfg) {
-            // The Windows resolver requires a DNS server on the TUN adapter.
-            let server = std::net::Ipv4Addr::new(1, 1, 1, 1);
-            if let Err(e) = windows::set_dns_v4(&tun_iface, &[server]) {
-                tracing::error!("failed to set TUN DNS server: {e}");
             }
         }
     }

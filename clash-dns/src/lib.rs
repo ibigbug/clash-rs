@@ -10,7 +10,7 @@ mod handler;
 mod tls;
 mod utils;
 
-pub use handler::{DNSError, get_dns_listener};
+pub use handler::{DEFAULT_DNS_SERVER_TIMEOUT, DNSError, get_dns_listener};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]

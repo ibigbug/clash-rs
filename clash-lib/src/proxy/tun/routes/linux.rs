@@ -105,7 +105,10 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         add("rule", &bypass[..]);
     }
     add("rule", &main[..]);
-    if cfg.dns_hijack {
+    if cfg
+        .dns_hijack
+        .matches(std::net::SocketAddr::from(([0, 0, 0, 0], 53)), false)
+    {
         add("rule", &dns[..]);
     }
 
@@ -209,7 +212,7 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         route_all: true,
         route_table: 23457,
         so_mark: Some(1234.into()),
-        dns_hijack: true,
+        dns_hijack: crate::config::config::TunDnsHijack::Udp53,
         ..Default::default()
     };
     assert!(maybe_routes_clean_up(&cfg).is_err());

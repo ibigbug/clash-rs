@@ -28,10 +28,6 @@ fn default_tun_device_id() -> String {
     "utun1989".to_string()
 }
 
-fn default_tun_address() -> String {
-    "198.18.0.1/24".to_string()
-}
-
 fn default_route_table() -> u32 {
     DEFAULT_ROUTE_TABLE
 }
@@ -43,10 +39,14 @@ pub enum DnsHijack {
     List(Vec<String>),
 }
 
-impl Default for DnsHijack {
-    fn default() -> Self {
-        DnsHijack::Switch(false)
-    }
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunDnsMode {
+    #[serde(rename = "")]
+    Auto,
+    Disabled,
+    Native,
+    Hijack,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +64,11 @@ pub struct TunConfig {
     /// Enable the TUN device. Defaults to false.
     #[serde(default)]
     pub enable: bool,
+    pub dns_mode: Option<TunDnsMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_detect_interface: Option<bool>,
+    #[serde(default)]
+    pub strict_route: bool,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,8 +90,7 @@ pub struct TunConfig {
     /// *Note*: macOS requires the `utun` prefix
     pub device_id: String,
     /// tun interface address
-    #[serde(default = "default_tun_address")]
-    pub gateway: String,
+    pub gateway: Option<String>,
     /// tun interface address for IPv6
     /// # Note
     /// - set this to enable IPv6 support in the tun interface
@@ -108,12 +112,20 @@ pub struct TunConfig {
     /// policy routing table on Linux only
     #[serde(default = "default_route_table")]
     pub route_table: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_detect_interface: Option<bool>,
-    /// Will hijack UDP:53 DNS queries to the Clash DNS server if set to true
-    /// setting to a list has the same effect as setting to true
-    #[serde(default)]
-    pub dns_hijack: DnsHijack,
+    /// Native UDP/53 switch or Mihomo TCP/UDP DNS destination list.
+    pub dns_hijack: Option<DnsHijack>,
+}
+
+impl TunConfig {
+    pub(crate) fn is_mihomo(&self) -> bool {
+        self.stack.is_some()
+            || self.dns_mode.is_some()
+            || self.auto_detect_interface.is_some()
+            || self.auto_route.is_some()
+            || self.strict_route
+            || !self.route_address.is_empty()
+            || !self.route_exclude_address.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Copy, Clone)]

@@ -18,8 +18,9 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::Arc,
 };
 
 use super::{
@@ -119,6 +120,50 @@ pub struct Profile {
     // store_fake_ip: bool,
 }
 
+#[derive(Default, Clone, Debug)]
+pub enum TunDnsHijack {
+    #[default]
+    Disabled,
+    Udp53,
+    Destinations(Arc<[SocketAddr]>),
+}
+
+impl TunDnsHijack {
+    pub fn matches(&self, dest: SocketAddr, tcp: bool) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Udp53 => !tcp && dest.port() == 53,
+            Self::Destinations(targets) => targets.iter().any(|addr| {
+                *addr == dest
+                    || (addr.ip().is_unspecified() && dest.port() == addr.port())
+            }),
+        }
+    }
+}
+
+pub(crate) fn tun_dns_servers(
+    v4: Ipv4Net,
+    v6: Option<Ipv6Net>,
+) -> impl Iterator<Item = IpAddr> {
+    let dns4 = u32::from(v4.addr())
+        .checked_add(1)
+        .map(Ipv4Addr::from)
+        .filter(|ip| {
+            v4.contains(ip) && (v4.prefix_len() >= 31 || *ip != v4.broadcast())
+        })
+        .or_else(|| v4.hosts().find(|ip| *ip != v4.addr()))
+        .map(IpAddr::V4);
+    let dns6 = v6
+        .and_then(|net| {
+            u128::from(net.addr())
+                .checked_add(1)
+                .map(Ipv6Addr::from)
+                .filter(|ip| net.contains(ip))
+        })
+        .map(IpAddr::V6);
+    dns4.into_iter().chain(dns6)
+}
+
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub enable: bool,
@@ -131,8 +176,10 @@ pub struct TunConfig {
     pub mtu: Option<u16>,
     pub so_mark: Option<SocketMark>,
     pub route_table: u32,
+    pub dns_hijack: TunDnsHijack,
+    pub dns_mode: Option<def::TunDnsMode>,
     pub auto_detect_interface: Option<bool>,
-    pub dns_hijack: bool,
+    pub strict_route: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Copy, PartialEq, Hash, Eq)]

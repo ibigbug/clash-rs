@@ -366,8 +366,11 @@ impl Dispatcher {
                     outbound_name,
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                 };
-                let handlers =
-                    UdpSessionHandlers::new(&handler, active_proxy.as_ref());
+                let handlers = UdpSessionHandlers::new(
+                    &handler,
+                    active_proxy.as_ref(),
+                    sess.iface.as_ref(),
+                );
 
                 match outbound_handle_guard
                     .get_outbound_sender_mut(&key, &handlers)
@@ -759,20 +762,31 @@ struct OutboundHandleKey {
 struct UdpSessionHandlers {
     outbound: Weak<dyn OutboundHandler>,
     active_proxy: Option<Weak<dyn OutboundHandler>>,
+    #[cfg(windows)]
+    default_routes: Option<[u64; 2]>,
 }
 
 impl UdpSessionHandlers {
     fn new(
         outbound: &AnyOutboundHandler,
         active_proxy: Option<&AnyOutboundHandler>,
+        _iface: Option<&crate::app::net::OutboundInterface>,
     ) -> Self {
         Self {
             outbound: Arc::downgrade(outbound),
             active_proxy: active_proxy.map(Arc::downgrade),
+            #[cfg(windows)]
+            default_routes: _iface
+                .filter(|iface| iface.follow_default_route)
+                .map(|_| crate::app::net::default_route_generations()),
         }
     }
 
     fn matches(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.default_routes != other.default_routes {
+            return false;
+        }
         self.outbound.ptr_eq(&other.outbound)
             && match (&self.active_proxy, &other.active_proxy) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
@@ -864,13 +878,65 @@ mod tests {
         Arc::new(crate::proxy::direct::Handler::new(name))
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "changes the default route; run in an IPv4-only Windows guest"]
+    async fn direct_udp_refreshes_after_ipv6_appears() -> std::io::Result<()> {
+        use crate::app::net::{OutboundInterface, current_default_interface};
+        use socket2::Domain;
+        let auto = OutboundInterface::auto_detect();
+        let v4 = current_default_interface(Domain::IPV4).unwrap();
+        assert!(current_default_interface(Domain::IPV6).is_none());
+        let socket =
+            crate::proxy::utils::new_dual_stack_udp_socket(Some(&auto), None)?;
+        assert!(socket.local_addr()?.is_ipv4());
+        let handler = outbound("DIRECT");
+        let route = || UdpSessionHandlers::new(&handler, None, Some(&auto));
+        let before = route();
+        let added = crate::app::net::temporary_ipv6_default_route(v4.index);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(
+            current_default_interface(Domain::IPV6).unwrap().index,
+            v4.index
+        );
+        assert!(
+            !before.matches(&route()),
+            "old IPv4 socket stayed cached after IPv6 appeared"
+        );
+        let socket =
+            crate::proxy::utils::new_dual_stack_udp_socket(Some(&auto), None)?;
+        let local = current_default_interface(Domain::IPV6)
+            .unwrap()
+            .addr_v6
+            .expect("guest requires a local IPv6 address");
+        let echo = tokio::net::UdpSocket::bind((local, 0)).await?;
+        socket.send_to(b"ipv6", echo.local_addr()?).await?;
+        let mut buf = [0; 4];
+        let (n, peer) =
+            tokio::time::timeout(Duration::from_secs(3), echo.recv_from(&mut buf))
+                .await??;
+        echo.send_to(&buf[..n], peer).await?;
+        let (n, peer) =
+            tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+                .await??;
+        assert_eq!(peer, echo.local_addr()?);
+        assert_eq!(&buf[..n], b"ipv6");
+        drop(added);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(
+            !before.matches(&route()),
+            "reused sender after routes changed during dial"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn closed_udp_session_is_evicted_for_reconnect() {
         let mut map = OutboundHandleMap::new();
         let (tx, rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
         let handle = tokio::spawn(async {});
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None);
+        let route = || UdpSessionHandlers::new(&handler, None, None);
         map.insert(udp_key(), route(), handle, tx);
 
         // Receiver alive: the cached sender is reused.
@@ -892,7 +958,7 @@ mod tests {
         let group = outbound("group");
         let member = outbound("proxy");
         let route = |member: &AnyOutboundHandler| {
-            UdpSessionHandlers::new(&group, Some(member))
+            UdpSessionHandlers::new(&group, Some(member), None)
         };
         map.insert(udp_key(), route(&member), handle, tx);
 

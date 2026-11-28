@@ -9,7 +9,9 @@ use crate::{
         dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
-        net::{get_outbound_interface, set_net_config},
+        net::{
+            OutboundInterface, SocketMark, get_outbound_interface, set_net_config,
+        },
         outbound::manager::OutboundManager,
         profile,
         remote_content_manager::ProxyManager,
@@ -21,7 +23,6 @@ use crate::{
         http::{HttpClient, new_http_client},
     },
     config::{InternalConfig, def, internal::proxy::OutboundProxy},
-    proxy::anytls,
     runner::Runner,
 };
 
@@ -184,9 +185,6 @@ enum ConfigCommand {
 }
 
 pub struct GlobalState {
-    #[cfg(feature = "tun")]
-    tunnel_runner: ArcRunner,
-    dns_listener: ArcRunner,
     reload_tx: mpsc::Sender<ConfigCommand>,
     cwd: String,
     /// Path to the config file used at startup. Used by the dashboard "Reload"
@@ -393,12 +391,13 @@ async fn start_with_overrides(
     let components =
         create_components(cwd.clone(), cache_name, config, None).await?;
 
+    #[cfg(feature = "tun")]
+    components.tun_runner.start().await?;
+    components.apply_runtime_settings().await;
+
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
     let global_state = Arc::new(Mutex::new(GlobalState {
-        #[cfg(feature = "tun")]
-        tunnel_runner: components.tun_runner.clone(),
-        dns_listener: components.dns_listener.clone(),
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
@@ -419,17 +418,7 @@ async fn start_with_overrides(
     // initialized before it can be initialized. start it manually.
     api_runner.run_async();
 
-    {
-        let mut g = global_state.lock().await;
-        let c = shared_components.read().unwrap();
-        #[cfg(feature = "tun")]
-        {
-            g.tunnel_runner = c.tun_runner.clone();
-        }
-        g.dns_listener = c.dns_listener.clone();
-    }
-
-    shared_components.read().unwrap().start_all();
+    shared_components.read().unwrap().start_listeners();
 
     let cwd_clone = cwd.clone();
 
@@ -478,27 +467,34 @@ async fn start_with_overrides(
                 }
             };
 
-            // An embedded runtime can leave logging entirely to its host.
-            if logging::manages_log_level()
-                && let Err(e) = logging::set_log_level(log_level)
-            {
-                error!("failed to reload log filter: {e}");
-                let _ = done.send(Err(e.into()));
-                continue;
+            #[cfg(feature = "tun")]
+            old_components.tun_runner.stop().await;
+            let activation = async {
+                #[cfg(feature = "tun")]
+                new_components.tun_runner.start().await?;
+                if logging::manages_log_level() {
+                    logging::set_log_level(log_level)?;
+                }
+                Ok::<(), Error>(())
             }
-
-            old_components.stop_all().await;
-            new_components.start_all();
-            tokio::task::yield_now().await;
-            *shared_components.write().unwrap() = new_components.clone();
-            {
-                let mut g = global_state.lock().await;
+            .await;
+            if let Err(e) = activation {
                 #[cfg(feature = "tun")]
                 {
-                    g.tunnel_runner = new_components.tun_runner.clone();
+                    new_components.tun_runner.stop().await;
+                    if let Err(restore) = old_components.tun_runner.start().await {
+                        error!("failed to restore previous TUN: {restore}");
+                    }
                 }
-                g.dns_listener = new_components.dns_listener.clone();
+                error!("failed to activate reloaded config: {e}");
+                let _ = done.send(Err(e));
+                continue;
             }
+            old_components.stop_listeners().await;
+            new_components.apply_runtime_settings().await;
+            new_components.start_listeners();
+            tokio::task::yield_now().await;
+            *shared_components.write().unwrap() = new_components.clone();
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");
@@ -540,7 +536,10 @@ pub struct RuntimeComponents {
     pub statistics_manager: Arc<StatisticsManager>,
 
     #[cfg(feature = "tun")]
-    pub tun_runner: ArcRunner,
+    tun_runner: tun::TunRunner,
+    default_interface: Option<OutboundInterface>,
+    tun_mark: Option<SocketMark>,
+    experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
     pub dns_listen: DNSListenAddr,
@@ -556,19 +555,31 @@ impl RuntimeComponents {
         Ok(())
     }
 
-    pub fn start_all(&self) {
-        #[cfg(feature = "tun")]
-        self.tun_runner.run_async();
+    async fn apply_runtime_settings(&self) {
+        use crate::proxy::anytls;
+        let settings = &self.experimental;
+        crate::app::dispatcher::set_closed_flows_cap(
+            settings
+                .closed_flows_cap
+                .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP),
+        );
+        anytls::set_buffer_config(
+            settings
+                .anytls_duplex_buffer_size
+                .unwrap_or(anytls::DEFAULT_DUPLEX_BUFFER_SIZE),
+            settings
+                .anytls_relay_buffer_size
+                .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
+        );
+        set_net_config(self.default_interface.clone(), self.tun_mark).await;
+    }
+
+    fn start_listeners(&self) {
         self.dns_listener.run_async();
         self.inbound_manager.run_async();
     }
 
-    pub async fn stop_all(&self) {
-        #[cfg(feature = "tun")]
-        {
-            self.tun_runner.shutdown();
-            let _ = self.tun_runner.join().await;
-        }
+    async fn stop_listeners(&self) {
         self.dns_listener.shutdown();
         let _ = self.dns_listener.join().await;
         self.inbound_manager.shutdown();
@@ -590,6 +601,10 @@ fn tun_outbound_interface(
         Some(interface) => Some(interface.resolve().ok_or_else(|| {
             Error::InvalidConfig(format!("outbound interface {interface} not found"))
         })?),
+        #[cfg(windows)]
+        None if config.tun.auto_detect_interface == Some(true) => {
+            Some(OutboundInterface::auto_detect())
+        }
         None if config.tun.auto_detect_interface == Some(false) => None,
         None => get_outbound_interface(),
     })
@@ -794,26 +809,6 @@ async fn create_components(
         config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
     ));
 
-    let closed_flows_cap = config
-        .experimental
-        .as_ref()
-        .and_then(|e| e.closed_flows_cap)
-        .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP);
-    crate::app::dispatcher::set_closed_flows_cap(closed_flows_cap);
-
-    // Set AnyTLS buffer sizes from experimental config (or reset to defaults)
-    let duplex = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_duplex_buffer_size)
-        .unwrap_or(anytls::DEFAULT_DUPLEX_BUFFER_SIZE);
-    let relay = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_relay_buffer_size)
-        .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE);
-    anytls::set_buffer_config(duplex, relay);
-
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));
 
@@ -842,13 +837,12 @@ async fn create_components(
     #[cfg(feature = "tun")]
     debug!("initializing tun runner");
     #[cfg(feature = "tun")]
-    let tun_runner: ArcRunner = Arc::new(tun::TunRunner::new(
+    let tun_runner = tun::TunRunner::new(
         config.tun,
         default_interface.clone(),
         dispatcher.clone(),
         dns_resolver.clone(),
-        Some(cancellation_token.child_token()),
-    )?);
+    )?;
 
     debug!("initializing dns listener");
     let dns_listener: ArcRunner = Arc::new(dns::DnsRunner::new(
@@ -859,10 +853,10 @@ async fn create_components(
         Some(cancellation_token.child_token()),
     ));
 
-    // Publish the process defaults only once the replacement is usable.
-    set_net_config(default_interface, tun_mark).await;
     info!("all components initialized");
     Ok(RuntimeComponents {
+        default_interface,
+        tun_mark,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
@@ -874,6 +868,7 @@ async fn create_components(
         inbound_manager,
         #[cfg(feature = "tun")]
         tun_runner,
+        experimental: config.experimental.unwrap_or_default(),
         dns_listener,
         dns_listen,
         dns_enabled: dns_enable,
@@ -886,6 +881,27 @@ mod tests {
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
+
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn failed_tun_activation_preserves_process_settings() {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let old = crate::proxy::anytls::duplex_buffer_size();
+        let candidate = old + 19;
+        let config = Config::Str(format!(
+            "tun: {{enable: true, device: 'invalid://test'}}\nexperimental: \
+             {{anytls-duplex-buffer-size: {candidate}}}"
+        ))
+        .try_parse()
+        .unwrap();
+        let components =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await
+                .unwrap();
+        assert!(components.tun_runner.start().await.is_err());
+        assert_eq!(crate::proxy::anytls::duplex_buffer_size(), old);
+    }
 
     #[test]
     fn tun_resolves_outbound_interface_by_name_and_address() {
@@ -916,17 +932,22 @@ mod tests {
         let selected = |yaml: &str| {
             let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
             super::tun_outbound_interface(&config)
-                .map(|iface| iface.map(|i| i.index))
         };
         let detected = super::get_outbound_interface().map(|i| i.index);
-        assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
         assert_eq!(
-            selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
+            selected("tun: {enable: true}").unwrap().map(|i| i.index),
             detected
         );
-        assert_eq!(
-            selected("tun: {enable: true, auto-detect-interface: false}").unwrap(),
-            None
+        let enabled =
+            selected("tun: {enable: true, auto-detect-interface: true}").unwrap();
+        #[cfg(windows)]
+        assert!(enabled.unwrap().follow_default_route);
+        #[cfg(not(windows))]
+        assert_eq!(enabled.map(|i| i.index), detected);
+        assert!(
+            selected("tun: {enable: true, auto-detect-interface: false}")
+                .unwrap()
+                .is_none()
         );
         assert!(
             selected(
