@@ -191,6 +191,7 @@ pub struct TunConfig {
     pub dns_interception: TunDnsHijack,
     /// Resolved `tun.dns-mode`; drives how the adapter's DNS is configured.
     pub dns_mode: Option<def::TunDnsMode>,
+    pub strict_route: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Copy, PartialEq, Hash, Eq)]

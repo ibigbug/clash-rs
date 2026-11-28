@@ -169,6 +169,17 @@ impl TunRunner {
                 "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
             );
         }
+        // The filters live in a dynamic WFP session: dropping it, or the
+        // process, removes them.
+        #[cfg(windows)]
+        let policy = if self.cfg.strict_route {
+            Some(super::strict_route::Policy::install(
+                device.if_index()?,
+                &self.cfg,
+            )?)
+        } else {
+            None
+        };
         let cancel = CancellationToken::new();
         let network = NetworkWatcher::start(NetworkWatch::new(
             self.default_interface.clone(),
@@ -191,6 +202,8 @@ impl TunRunner {
             cancel.clone(),
         );
         let runner = async move {
+            #[cfg(windows)]
+            let _policy = policy;
             let _receiving_tun = receiving_tun;
             runner.await
         };

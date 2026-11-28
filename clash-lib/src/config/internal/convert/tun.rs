@@ -103,6 +103,7 @@ pub fn convert(
                 dns_hijack: dns_interception.is_enabled(),
                 dns_interception,
                 dns_mode,
+                strict_route: auto_route && t.strict_route,
             })
         }
         None => Ok(config::TunConfig::default()),
@@ -583,6 +584,20 @@ tun: {{enable: true{tun}}}"
         assert_eq!(
             gateway(true, ", stack: mixed, gateway-v6: '2001:db8::1/64'"),
             Some("2001:db8::1/64".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn strict_route_requires_auto_route() {
+        let yaml = include_str!("../../../../tests/data/config/verge-tun.yaml");
+        let parse =
+            |yaml: &str| Config::Str(yaml.into()).try_parse_strict().unwrap().tun;
+        assert!(!parse(yaml).strict_route);
+        let enabled = yaml.replace("strict-route: false", "strict-route: true");
+        assert!(parse(&enabled).strict_route);
+        assert!(
+            !parse(&enabled.replace("auto-route: true", "auto-route: false"))
+                .strict_route
         );
     }
 

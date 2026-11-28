@@ -75,6 +75,9 @@ pub struct TunConfig {
     /// An omitted DNS mode is automatic for shared profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_mode: Option<TunDnsMode>,
+    /// Restrict traffic outside the TUN on Windows when auto-route is enabled.
+    #[serde(default)]
+    pub strict_route: bool,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +138,7 @@ impl TunConfig {
             || self.dns_mode.is_some()
             || self.auto_detect_interface.is_some()
             || self.auto_route.is_some()
+            || self.strict_route
             || !self.route_address.is_empty()
             || !self.route_exclude_address.is_empty()
     }
