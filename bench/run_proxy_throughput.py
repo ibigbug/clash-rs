@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import socket
 import statistics
 import subprocess
 import sys
@@ -15,7 +16,9 @@ import tempfile
 import time
 import uuid
 
-from throughput_fixtures import NETSHOOT, make_suite
+import yaml
+
+from throughput_fixtures import NETSHOOT, make_servers
 
 
 def command(*args):
@@ -30,15 +33,9 @@ def start_server(engine, stack, directory, network, name, server, log):
     for target, content in server.configs.items():
         path = config_dir / Path(target).name
         path.write_text(content if isinstance(content, str) else json.dumps(content))
-        if name == "ssh":
-            # LinuxServer's init scripts edit the sshd configuration in place.
-            args.extend(["-v", f"{config_dir}:/config/sshd"])
-        else:
-            mounts[target] = path
+        mounts[target] = path
     for target, path in mounts.items():
         args.extend(["-v", f"{path}:{target}:ro"])
-    if name == "ssh" and os.getuid() != 0:
-        args.extend(["-e", f"PUID={os.getuid()}", "-e", f"PGID={os.getgid()}"])
     for key, value in server.env.items():
         args.extend(["-e", f"{key}={value}"])
     if server.entrypoint:
@@ -66,16 +63,46 @@ def start_server(engine, stack, directory, network, name, server, log):
     return endpoint
 
 
-def core_config(cases, addresses, target):
-    proxies, listeners = [], []
-    for index, case in enumerate(cases):
-        proxies.append({"name": case.label, "server": addresses[case.server], "port": case.port,
-                        **case.options})
-        listeners.append({"name": f"in-{case.label}", "type": "tunnel", "network": ["tcp"],
-                          "listen": "127.0.0.1", "port": 20000 + index,
-                          "target": target, "proxy": case.label})
-    return {"mode": "rule", "log-level": "warning", "listeners": listeners, "proxies": proxies,
-            "rules": ["MATCH,REJECT"]}
+def load_config(selected=None):
+    path = Path(__file__).with_name("proxy-throughput.yaml")
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if selected:
+        missing = set(selected) - {listener["proxy"] for listener in config["listeners"]}
+        if missing:
+            raise ValueError(f"unknown cases: {sorted(missing)}")
+        config["listeners"] = [listener for listener in config["listeners"]
+                               if listener["proxy"] in selected]
+        config["proxies"] = [p for p in config["proxies"] if p["name"] in selected]
+    return config
+
+
+def render_config(value, bindings):
+    # Substitute whole scalar values after parsing. Multiline keys and strings
+    # that resemble YAML syntax remain data when the shared config is written.
+    if isinstance(value, dict):
+        return {key: render_config(item, bindings) for key, item in value.items()}
+    if isinstance(value, list):
+        return [render_config(item, bindings) for item in value]
+    if isinstance(value, str) and value.startswith("$"):
+        if value not in bindings:
+            raise ValueError(f"unknown benchmark placeholder: {value}")
+        return bindings[value]
+    return value
+
+
+def wait_for_ssh(config):
+    # On an SSH-only run, host key generation can outlast core startup.
+    endpoints = {(p["server"], p["port"]) for p in config["proxies"] if p["type"] == "ssh"}
+    for endpoint in endpoints:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with socket.create_connection(endpoint, timeout=1):
+                    break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"SSH fixture did not start at {endpoint}") from exc
+                time.sleep(0.1)
 
 
 @contextmanager
@@ -137,8 +164,9 @@ def receiver_mbps(client, server, peer, reverse):
     return bps / 1_000_000
 
 
-def measure(port, gateway, peer, duration, reverse):
-    args = ["iperf3", "-4", "-J", "-i", "0", "-c", "127.0.0.1", "-p", str(port), "-t", str(duration)]
+def measure(listener, gateway, peer, duration, reverse):
+    args = ["iperf3", "-4", "-J", "-i", "0", "-c", listener["listen"],
+            "-p", str(listener["port"]), "-t", str(duration)]
     if reverse:
         args.append("-R")
     # A fresh single-shot server prevents an interrupted control connection in one
@@ -161,23 +189,23 @@ def measure(port, gateway, peer, duration, reverse):
             raise RuntimeError(f"iperf3: {exc}; {run.stderr.strip()}") from exc
 
 
-def measure_direction(port, gateway, peer, args, direction, log):
+def measure_direction(listener, gateway, peer, args, direction, log):
     samples = []
     for _ in range(args.runs):
         for attempt in range(2):
             try:
-                rate = measure(port, gateway, peer, args.duration, direction == "download")
+                rate = measure(listener, gateway, peer, args.duration, direction == "download")
                 samples.append(rate)
                 break
             except (RuntimeError, subprocess.SubprocessError) as exc:
                 if attempt:
                     raise
-                print(f"port {port} {direction}: retrying failed sample ({exc})", file=log)
+                print(f"{listener['name']} {direction}: retrying failed sample ({exc})", file=log)
                 time.sleep(1)
     return statistics.median(samples), statistics.stdev(samples) if len(samples) > 1 else 0
 
 
-def benchmark_core(core, binary, config, config_file, cases, addresses, gateway, args, results):
+def benchmark_core(core, binary, listeners, config_file, peers, gateway, args, results):
     log_path = args.output.parent / f"throughput-{core}.log"
     failures = []
     with log_path.open("w", buffering=1) as log:
@@ -185,25 +213,26 @@ def benchmark_core(core, binary, config, config_file, cases, addresses, gateway,
         workdir.mkdir()
         switches = ["-d", workdir, "-f" if core == "mihomo" else "-c", config_file]
         with running([binary, *switches], log) as proc:
-            wait_for_listeners(proc, {entry["port"] for entry in config["listeners"]})
-            for case, inbound in zip(cases, config["listeners"], strict=True):
-                row = {"core": core, "label": case.label, "runs": args.runs,
+            wait_for_listeners(proc, {entry["port"] for entry in listeners})
+            for inbound in listeners:
+                label = inbound["proxy"]
+                row = {"core": core, "label": label, "runs": args.runs,
                        "duration_seconds": args.duration}
-                if case.label.endswith("-netem"):
+                if label.endswith("-netem"):
                     row["netem"] = "50ms 1%loss"
                 try:
                     for direction in ("upload", "download"):
-                        rate, stdev = measure_direction(inbound["port"], gateway, addresses[case.egress],
+                        rate, stdev = measure_direction(inbound, gateway, peers[label],
                                                         args, direction, log)
                         row[direction + "_mbps"] = rate
                         row[direction + "_stdev_mbps"] = stdev
                     print(json.dumps(row), file=results, flush=True)
                     message = f"upload {row['upload_mbps']:.1f}, download {row['download_mbps']:.1f} Mbps"
                 except (RuntimeError, subprocess.SubprocessError) as exc:
-                    failures.append(case.label)
+                    failures.append(label)
                     message = f"FAILED {direction}: {exc}"
-                print(f"{core}/{case.label}: {message}", flush=True)
-                print(f"{case.label}: {message}", file=log)
+                print(f"{core}/{label}: {message}", flush=True)
+                print(f"{label}: {message}", file=log)
     return failures
 
 
@@ -213,18 +242,16 @@ def run(args):
         directory = Path(tmp)
         identity = directory / "id_ed25519"
         command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(identity))
-        servers, cases = make_suite(str(uuid.uuid4()), secrets.token_hex(16), identity.read_text(),
-                                    identity.with_suffix(".pub").read_text().strip())
-        if args.case:
-            missing = set(args.case) - {case.label for case in cases}
-            if missing:
-                raise ValueError(f"unknown cases: {sorted(missing)}")
-            cases = [case for case in cases if case.label in args.case]
+        user_id, password = str(uuid.uuid4()), secrets.token_hex(16)
+        servers = make_servers(user_id, password, identity.with_suffix(".pub").read_text().strip())
+        template = load_config(args.case)
+        backends = {p["name"]: p["server"].removeprefix("$docker.") for p in template["proxies"]}
+        egress = {label: servers[name].egress or name for label, name in backends.items()}
 
         network = "throughput-" + uuid.uuid4().hex[:12]
         command(engine, "network", "create", network)
         stack.callback(subprocess.run, [engine, "network", "rm", network], stdout=subprocess.DEVNULL)
-        required = {name for case in cases for name in (case.server, case.egress)}
+        required = set(backends.values()) | set(egress.values())
         endpoints = {}
         server_log = stack.enter_context((args.output.parent / "throughput-servers.log").open("w"))
         for name, server in servers.items():
@@ -233,15 +260,20 @@ def run(args):
                 endpoints[name] = start_server(engine, stack, directory, network, name, server, server_log)
         addresses = {name: ep["IPAddress"] for name, ep in endpoints.items()}
         gateway = next(iter(endpoints.values()))["Gateway"]
-        config = core_config(cases, addresses, f"{gateway}:5201")
+        bindings = {f"$docker.{name}": address for name, address in addresses.items()}
+        bindings.update({"$iperf3_target": f"{gateway}:5201", "$uuid": user_id,
+                         "$password": password, "$ssh_private_key": identity.read_text()})
+        config = render_config(template, bindings)
+        wait_for_ssh(config)
         config_file = directory / "config.yaml"
-        config_file.write_text(json.dumps(config, indent=2))
+        config_file.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        peers = {label: addresses[name] for label, name in egress.items()}
         failures = []
         with args.output.open("w") as results:
             for core, binary in (("clash-rs", args.clash_rs), ("mihomo", args.mihomo)):
                 try:
-                    failures.extend(benchmark_core(core, binary, config, config_file, cases,
-                                                   addresses, gateway, args, results))
+                    failures.extend(benchmark_core(core, binary, config["listeners"], config_file,
+                                                   peers, gateway, args, results))
                 except (OSError, RuntimeError) as exc:
                     print(f"{core}: {exc}", file=sys.stderr)
                     failures.append(core)

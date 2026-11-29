@@ -1,0 +1,626 @@
+# Both cores load this configuration after the driver fills the runtime values.
+# $docker.NAME is the IP of a server container. $iperf3_target is the bridge endpoint.
+# $uuid, $password and $ssh_private_key are generated for each benchmark run.
+mode: rule
+log-level: warning
+
+listeners:
+  - name: in-vmess-tcp
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20000
+    target: $iperf3_target
+    proxy: vmess-tcp
+
+  - name: in-vmess-tcp-tls
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20001
+    target: $iperf3_target
+    proxy: vmess-tcp-tls
+
+  - name: in-vmess-ws
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20002
+    target: $iperf3_target
+    proxy: vmess-ws
+
+  - name: in-vmess-grpc
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20003
+    target: $iperf3_target
+    proxy: vmess-grpc
+
+  - name: in-vmess-h2
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20004
+    target: $iperf3_target
+    proxy: vmess-h2
+
+  - name: in-vless-tcp
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20005
+    target: $iperf3_target
+    proxy: vless-tcp
+
+  - name: in-vless-ws
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20006
+    target: $iperf3_target
+    proxy: vless-ws
+
+  - name: in-vless-grpc
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20007
+    target: $iperf3_target
+    proxy: vless-grpc
+
+  - name: in-vless-h2
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20008
+    target: $iperf3_target
+    proxy: vless-h2
+
+  - name: in-trojan-tcp
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20009
+    target: $iperf3_target
+    proxy: trojan-tcp
+
+  - name: in-trojan-ws
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20010
+    target: $iperf3_target
+    proxy: trojan-ws
+
+  - name: in-trojan-grpc
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20011
+    target: $iperf3_target
+    proxy: trojan-grpc
+
+  - name: in-socks5-noauth
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20012
+    target: $iperf3_target
+    proxy: socks5-noauth
+
+  - name: in-socks5-auth
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20013
+    target: $iperf3_target
+    proxy: socks5-auth
+
+  - name: in-ss-plain
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20014
+    target: $iperf3_target
+    proxy: ss-plain
+
+  - name: in-ss-obfs-http
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20015
+    target: $iperf3_target
+    proxy: ss-obfs-http
+
+  - name: in-ss-obfs-tls
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20016
+    target: $iperf3_target
+    proxy: ss-obfs-tls
+
+  - name: in-ss-v2ray-plugin-ws-tls
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20017
+    target: $iperf3_target
+    proxy: ss-v2ray-plugin-ws-tls
+
+  - name: in-ss-shadow-tls-v3
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20018
+    target: $iperf3_target
+    proxy: ss-shadow-tls-v3
+
+  - name: in-anytls-tls
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20019
+    target: $iperf3_target
+    proxy: anytls-tls
+
+  - name: in-hysteria2-plain
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20020
+    target: $iperf3_target
+    proxy: hysteria2-plain
+
+  - name: in-hysteria2-salamander
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20021
+    target: $iperf3_target
+    proxy: hysteria2-salamander
+
+  - name: in-tuic-bbr
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20022
+    target: $iperf3_target
+    proxy: tuic-bbr
+
+  - name: in-tuic-cubic
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20023
+    target: $iperf3_target
+    proxy: tuic-cubic
+
+  - name: in-tuic-new_reno
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20024
+    target: $iperf3_target
+    proxy: tuic-new_reno
+
+  - name: in-shadowquic-plain
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20025
+    target: $iperf3_target
+    proxy: shadowquic-plain
+
+  - name: in-shadowquic-over-stream
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20026
+    target: $iperf3_target
+    proxy: shadowquic-over-stream
+
+  - name: in-ssh-password
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20027
+    target: $iperf3_target
+    proxy: ssh-password
+
+  - name: in-ssh-ed25519
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20028
+    target: $iperf3_target
+    proxy: ssh-ed25519
+
+  - name: in-ss-plain-netem
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20029
+    target: $iperf3_target
+    proxy: ss-plain-netem
+
+  - name: in-trojan-tcp-netem
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20030
+    target: $iperf3_target
+    proxy: trojan-tcp-netem
+
+  - name: in-hysteria2-plain-netem
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20031
+    target: $iperf3_target
+    proxy: hysteria2-plain-netem
+
+  - name: in-shadowquic-plain-netem
+    type: tunnel
+    network: [tcp]
+    listen: 127.0.0.1
+    port: 20032
+    target: $iperf3_target
+    proxy: shadowquic-plain-netem
+
+proxies:
+  - name: vmess-tcp
+    type: vmess
+    server: $docker.v2fly
+    port: 10002
+    udp: false
+    uuid: $uuid
+    alterId: 0
+    cipher: auto
+
+  - name: vmess-tcp-tls
+    type: vmess
+    server: $docker.v2fly
+    port: 10003
+    udp: false
+    uuid: $uuid
+    alterId: 0
+    cipher: auto
+    skip-cert-verify: true
+    tls: true
+
+  - name: vmess-ws
+    type: vmess
+    server: $docker.v2fly
+    port: 10004
+    udp: false
+    uuid: $uuid
+    alterId: 0
+    cipher: auto
+    skip-cert-verify: true
+    tls: true
+    network: ws
+    ws-opts:
+      path: /
+      headers:
+        Host: example.org
+
+  - name: vmess-grpc
+    type: vmess
+    server: $docker.v2fly
+    port: 10005
+    udp: false
+    uuid: $uuid
+    alterId: 0
+    cipher: auto
+    skip-cert-verify: true
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: example!
+
+  - name: vmess-h2
+    type: vmess
+    server: $docker.v2fly
+    port: 10006
+    udp: false
+    uuid: $uuid
+    alterId: 0
+    cipher: auto
+    skip-cert-verify: true
+    tls: true
+    network: h2
+    h2-opts:
+      host: [example.org]
+      path: /test
+
+  - name: vless-tcp
+    type: vless
+    server: $docker.v2fly
+    port: 10007
+    udp: false
+    uuid: $uuid
+    skip-cert-verify: true
+    tls: true
+
+  - name: vless-ws
+    type: vless
+    server: $docker.v2fly
+    port: 10008
+    udp: false
+    uuid: $uuid
+    skip-cert-verify: true
+    tls: true
+    network: ws
+    ws-opts:
+      path: /websocket
+      headers:
+        Host: example.org
+
+  - name: vless-grpc
+    type: vless
+    server: $docker.xray
+    port: 10002
+    udp: false
+    uuid: $uuid
+    skip-cert-verify: true
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: grpc
+
+  - name: vless-h2
+    type: vless
+    server: $docker.v2fly
+    port: 10009
+    udp: false
+    uuid: $uuid
+    skip-cert-verify: true
+    tls: true
+    network: h2
+    h2-opts:
+      host: [example.org]
+      path: /
+
+  - name: trojan-tcp
+    type: trojan
+    server: $docker.trojan-tcp
+    port: 10002
+    udp: false
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+    tls: true
+
+  - name: trojan-ws
+    type: trojan
+    server: $docker.trojan-ws
+    port: 10002
+    udp: false
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+    tls: true
+    network: ws
+    ws-opts:
+      path: /
+      headers:
+        Host: example.org
+
+  - name: trojan-grpc
+    type: trojan
+    server: $docker.xray
+    port: 10003
+    udp: false
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: example
+
+  - name: socks5-noauth
+    type: socks5
+    server: $docker.v2fly
+    port: 10010
+
+  - name: socks5-auth
+    type: socks5
+    server: $docker.v2fly
+    port: 10011
+    username: bench
+    password: $password
+
+  - name: ss-plain
+    type: ss
+    server: $docker.ss
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+
+  - name: ss-obfs-http
+    type: ss
+    server: $docker.ss-obfs-http
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+    plugin: obfs
+    plugin-opts:
+      mode: http
+      host: www.bing.com
+
+  - name: ss-obfs-tls
+    type: ss
+    server: $docker.ss-obfs-tls
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: www.bing.com
+
+  - name: ss-v2ray-plugin-ws-tls
+    type: ss
+    server: $docker.ss-v2ray
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket
+      tls: true
+      mux: false
+      host: example.org
+      path: /
+      skip-cert-verify: true
+
+  - name: ss-shadow-tls-v3
+    type: ss
+    server: $docker.shadow-tls
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.feishu.cn
+      password: $password
+      version: 3
+
+  - name: anytls-tls
+    type: anytls
+    server: $docker.anytls
+    port: 10002
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+
+  - name: hysteria2-plain
+    type: hysteria2
+    server: $docker.hysteria2-plain
+    port: 10002
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+
+  - name: hysteria2-salamander
+    type: hysteria2
+    server: $docker.hysteria2-salamander
+    port: 10002
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+    obfs: salamander
+    obfs-password: $password
+
+  - name: tuic-bbr
+    type: tuic
+    server: $docker.tuic
+    port: 10002
+    uuid: $uuid
+    password: $password
+    alpn: [h3]
+    disable-sni: true
+    congestion-controller: bbr
+    skip-cert-verify: true
+
+  - name: tuic-cubic
+    type: tuic
+    server: $docker.tuic
+    port: 10002
+    uuid: $uuid
+    password: $password
+    alpn: [h3]
+    disable-sni: true
+    congestion-controller: cubic
+    skip-cert-verify: true
+
+  - name: tuic-new_reno
+    type: tuic
+    server: $docker.tuic
+    port: 10002
+    uuid: $uuid
+    password: $password
+    alpn: [h3]
+    disable-sni: true
+    congestion-controller: new_reno
+    skip-cert-verify: true
+
+  - name: shadowquic-plain
+    type: shadowquic
+    server: $docker.shadowquic
+    port: 10002
+    server-name: echo.free.beeceptor.com
+    sni: echo.free.beeceptor.com
+    alpn: [h3]
+    zero-rtt: true
+    username: bench
+    password: $password
+
+  - name: shadowquic-over-stream
+    type: shadowquic
+    server: $docker.shadowquic
+    port: 10002
+    server-name: echo.free.beeceptor.com
+    sni: echo.free.beeceptor.com
+    alpn: [h3]
+    zero-rtt: true
+    username: bench
+    password: $password
+    over-stream: true
+    udp-over-stream: true
+
+  - name: ssh-password
+    type: ssh
+    server: $docker.ssh
+    port: 2222
+    username: bench
+    password: $password
+
+  - name: ssh-ed25519
+    type: ssh
+    server: $docker.ssh
+    port: 2222
+    username: bench
+    private-key: $ssh_private_key
+
+  - name: ss-plain-netem
+    type: ss
+    server: $docker.ss-plain-netem
+    port: 10002
+    cipher: aes-256-gcm
+    password: $password
+
+  - name: trojan-tcp-netem
+    type: trojan
+    server: $docker.trojan-tcp-netem
+    port: 10002
+    udp: false
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+    tls: true
+
+  - name: hysteria2-plain-netem
+    type: hysteria2
+    server: $docker.hysteria2-plain-netem
+    port: 10002
+    password: $password
+    sni: example.org
+    skip-cert-verify: true
+
+  - name: shadowquic-plain-netem
+    type: shadowquic
+    server: $docker.shadowquic-plain-netem
+    port: 10002
+    server-name: echo.free.beeceptor.com
+    sni: echo.free.beeceptor.com
+    alpn: [h3]
+    zero-rtt: true
+    username: bench
+    password: $password
+
+rules:
+  - MATCH,REJECT

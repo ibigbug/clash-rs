@@ -1,27 +1,51 @@
 import unittest
 
+import yaml
+
 from format_throughput import pair_results, render_results
-from run_proxy_throughput import core_config, receiver_mbps
-from throughput_fixtures import make_suite
+from run_proxy_throughput import load_config, receiver_mbps, render_config
+from throughput_fixtures import make_servers
 
 
 class ProxyThroughputTest(unittest.TestCase):
     def test_full_config_binds_every_case_to_its_outbound(self):
-        servers, cases = make_suite("test-id", "test-password", "test-key", "public")
-        addresses = {name: f"192.0.2.{i}" for i, name in enumerate(servers, 2)}
-        config = core_config(cases, addresses, "192.0.2.1:5201")
-        names = [p["name"] for p in config["proxies"]]
-        self.assertEqual(len(names), 33)
-        self.assertEqual(len(set(names)), len(names))
-        self.assertEqual(names, [c.label for c in cases])
-        self.assertEqual(names, [listener["proxy"] for listener in config["listeners"]])
-        self.assertEqual(len({i["port"] for i in config["listeners"]}), len(names))
-        for listener, proxy, case in zip(config["listeners"], config["proxies"], cases):
+        template = load_config()
+        servers = make_servers("test-id", "test-password", "public")
+        bindings = {f"$docker.{name}": f"192.0.2.{i}" for i, name in enumerate(servers, 2)}
+        bindings.update({"$iperf3_target": "192.0.2.1:5201", "$uuid": "test-id",
+                         "$password": "true", "$ssh_private_key": "first line\nsecond: line\n"})
+        config = yaml.safe_load(yaml.safe_dump(render_config(template, bindings)))
+        proxies = {proxy["name"]: proxy for proxy in config["proxies"]}
+        listeners = config["listeners"]
+        self.assertEqual(len(config["proxies"]), 33)
+        self.assertEqual(len(proxies), 33)
+        self.assertCountEqual(proxies, [listener["proxy"] for listener in listeners])
+        self.assertEqual(len({listener["port"] for listener in listeners}), len(listeners))
+        self.assertEqual(len({listener["name"] for listener in listeners}), len(listeners))
+        for listener in listeners:
             self.assertEqual(listener["type"], "tunnel")
-            self.assertEqual(listener["target"], "192.0.2.1:5201")
-            self.assertEqual(proxy["server"], addresses[case.server])
-            self.assertIn(case.egress, addresses)
-            self.assertEqual(servers[case.server].netem, case.label.endswith("-netem"))
+            self.assertEqual(listener["target"], bindings["$iperf3_target"])
+        for proxy in template["proxies"]:
+            name = proxy["name"]
+            server = proxy["server"].removeprefix("$docker.")
+            self.assertEqual(proxies[name]["server"], bindings["$docker." + server])
+            self.assertIn(servers[server].egress or server, servers)
+            self.assertEqual(servers[server].netem, name.endswith("-netem"))
+        self.assertEqual(proxies["ssh-ed25519"]["private-key"], bindings["$ssh_private_key"])
+        self.assertEqual(proxies["ss-shadow-tls-v3"]["plugin-opts"]["password"], "true")
+
+    def test_filtered_case_keeps_yaml_ports_and_settings(self):
+        full = load_config()
+        one = load_config(["tuic-cubic"])
+        self.assertEqual(one["listeners"], [entry for entry in full["listeners"]
+                                            if entry["proxy"] == "tuic-cubic"])
+        self.assertEqual(one["proxies"], [entry for entry in full["proxies"]
+                                          if entry["name"] == "tuic-cubic"])
+        self.assertEqual(one["proxies"][0]["congestion-controller"], "cubic")
+        with self.assertRaisesRegex(ValueError, "unknown cases"):
+            load_config(["tuic-typo"])
+        with self.assertRaisesRegex(ValueError, "unknown benchmark placeholder"):
+            render_config(one, {})
 
     def test_receiver_rate_requires_expected_egress(self):
         server = {"start": {"connected": [{"remote_host": "192.0.2.3"}]},

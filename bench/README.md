@@ -1,9 +1,9 @@
 ## Proxy E2E Throughput Tests
 
 CI builds the default release binary once with `-C target-cpu=native` and
-compares it with the checksum-pinned Mihomo binary. Both cores read the same
-generated configuration, each in a single process. Each protocol/transport
-has a named TCP tunnel listener on loopback. Its `proxy` field selects that
+compares it with the checksum-pinned Mihomo binary. Each core starts once and
+reads the same rendered copy of [proxy-throughput.yaml](proxy-throughput.yaml).
+Each protocol/transport has a named TCP tunnel listener on loopback. Its `proxy` field selects that
 outbound directly, and its `target` is the iperf3 server on the Docker bridge
 gateway. Both passes share the running server containers.
 
@@ -17,10 +17,13 @@ conditions. Netem cases use dedicated server containers with 50 ms egress
 delay and 1% packet loss. TUIC BBR with netem remains excluded because of the
 known zero-pacing-rate panic.
 
+The SSH server sends a keepalive every two seconds while idle. This keeps
+iperf3's separate control connection open throughout a five-second data sample.
+
 ### Run locally
 
 Run from the repository root on Linux with a local Docker bridge, Python 3.10+,
-iperf3 and ssh-keygen.
+PyYAML (Ubuntu package `python3-yaml`), iperf3 and ssh-keygen.
 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable -C target-cpu=native" cargo build --release --locked --bin clash-rs
@@ -34,9 +37,13 @@ and listener goes into one config. The driver writes one JSON line per
 completed core/case and per-core logs alongside the results. A failed case
 makes the run fail while keeping completed measurements available.
 
-Add matching server and outbound settings in `bench/throughput_fixtures.py`.
-The driver generates the tunnel listeners from this list. Fixed-payload
-reports from the previous harness can still be formatted.
+Edit the named listeners, ports, proxy settings and bindings in
+`bench/proxy-throughput.yaml`. The driver fills `$docker.NAME` with the
+container IP, `$iperf3_target` with the server endpoint, and `$uuid`,
+`$password` and `$ssh_private_key` with per-run credentials. A filtered run
+keeps the ports and names from the template. Docker server settings live in
+`bench/throughput_fixtures.py`. Fixed-payload reports from the previous
+harness can still be formatted.
 
 ---
 

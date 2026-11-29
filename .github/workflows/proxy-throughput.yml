@@ -8,6 +8,7 @@ on:
       - "clash-lib/src/app/**"
       - "clash-lib/src/config/**"
       - "bench/*throughput*.py"
+      - "bench/proxy-throughput.yaml"
       - "bench/collect_env.py"
       - "clash-bin/tests/data/config/certs/**"
       - "clash-bin/tests/data/config/ssh/**"
@@ -41,7 +42,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           sudo apt-get update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3 python3-yaml
           curl -fsSL --retry 3 -o mihomo.gz \
             "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
           echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
@@ -63,8 +64,8 @@ jobs:
       - name: Compare both cores with iperf3
         id: measure
         run: |
-          python3 -m unittest discover -s bench -p 'test_*throughput.py'
-          python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs \
+          /usr/bin/python3 -m unittest discover -s bench -p 'test_*throughput.py'
+          /usr/bin/python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs \
             --mihomo "$RUNNER_TEMP/mihomo" --output "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
