@@ -1,8 +1,7 @@
 pub const LOCAL_ADDR: &str = "127.0.0.1";
 
 // Images without a stable version tag are pinned by digest so an upstream
-// `:latest` push can't silently change test behaviour. The throughput workflow
-// extracts and pre-pulls every `IMAGE_*` reference in this file.
+// `:latest` push can't silently change test behaviour.
 
 #[allow(dead_code)]
 pub const IMAGE_WG: &str = "docker.io/linuxserver/wireguard:1.0.20210914-legacy";
@@ -31,10 +30,6 @@ pub const IMAGE_OPENSSH: &str =
 pub const IMAGE_HYSTERIA: &str =
     "tobyxdd/hysteria@sha256:\
      92b06917b2abb940e90ea6dc9215c1b1ceea69fa7edc1374daf3cde36e422740";
-#[cfg(all(feature = "tuic", docker_test, throughput_test))]
-pub const IMAGE_TUIC: &str =
-    "ghcr.io/itsusinn/tuic-server@sha256:\
-     5b6e23be4b1ae2aee0e7e6b30ef477656d0bd257a024c9b176cd2d293ae9c07d";
 #[cfg(feature = "shadowquic")]
 pub const IMAGE_SHADOWQUIC: &str =
     "ghcr.io/spongebob888/shadowquic@sha256:\
@@ -43,7 +38,3 @@ pub const IMAGE_SHADOWQUIC: &str =
 #[allow(dead_code)] // Also included by the standalone Naive integration tests.
 pub const IMAGE_NAIVE_SINGBOX: &str = "ghcr.io/sagernet/sing-box:v1.14.4";
 pub const IMAGE_SINGBOX: &str = "ghcr.io/sagernet/sing-box:v1.13.8";
-#[cfg(all(docker_test, throughput_test))]
-pub const IMAGE_NETEM: &str =
-    "nicolaka/netshoot@sha256:\
-     b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70";

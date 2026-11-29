@@ -12,7 +12,8 @@ Each line of results.json must be a JSON object with:
     upload_stdev_mbps   – upload stdev in Mbps (optional, 0 if absent)
     download_stdev_mbps – download stdev in Mbps (optional, 0 if absent)
     runs                – number of iterations (optional)
-    total_bytes         – payload size in bytes
+    duration_seconds    – iperf3 duration per direction
+    total_bytes         – legacy fixed payload size in bytes
     netem               – netem description string if applicable (optional)
 
 Output groups rows by protocol, with one table per outbound type.
@@ -97,7 +98,9 @@ def fmt_mbps(value: float, stdev: float) -> str:
 def pair_results(rows):
     pairs = defaultdict(dict)
     for row in rows:
-        key = (row["label"], row["total_bytes"], row.get("runs", 1), row.get("netem"))
+        workload = (("seconds", row["duration_seconds"]) if "duration_seconds" in row
+                    else ("bytes", row["total_bytes"]))
+        key = (row["label"], workload, row.get("runs", 1), row.get("netem"))
         core = row.get("core", "clash-rs")
         # Before core tagging, the harness divided bytes by 2**20 and
         # recorded Mibit/s in the *_mbps fields. Normalize those archives.
@@ -130,7 +133,7 @@ def direction_cells(pair, direction, comparison):
 def render_results(pairs, mihomo_version=None, clash_revision=None):
     comparison = mihomo_version is not None or any("mihomo" in pair for pair in pairs.values())
     lines = ["## 📊 Proxy Throughput Results", ""]
-    header = ["Transport", "Payload", "Runs"]
+    header = ["Transport", "Per sample", "Runs"]
     if comparison:
         reference = f"Mihomo {mihomo_version}" if mihomo_version else "Mihomo"
         candidate = f"ClashRS `{clash_revision}`" if clash_revision else "ClashRS"
@@ -143,6 +146,10 @@ def render_results(pairs, mihomo_version=None, clash_revision=None):
                    "ClashRS Download", "Mihomo Download", "Download Ratio"]
     else:
         header += ["Upload Mbps (±σ)", "Download Mbps (±σ)"]
+
+    if any(workload[0] == "seconds" for _, workload, _, _ in pairs):
+        lines += ["iperf3 measures receiver throughput through one TCP tunnel stream per sample. "
+                  "Download uses reverse mode.", ""]
 
     def sort_key(key):
         label, size, runs, netem = key
@@ -164,7 +171,9 @@ def render_results(pairs, mihomo_version=None, clash_revision=None):
             for key in variants:
                 label, size, runs, _ = key
                 _, transport = split_label(label)
-                cells = [f"`{transport}`", f"{size / (1024 * 1024):g} MiB", str(runs)]
+                unit, amount = size
+                workload = f"{amount:g} s" if unit == "seconds" else f"{amount / 2**20:g} MiB"
+                cells = [f"`{transport}`", workload, str(runs)]
                 cells += direction_cells(pairs[key], "upload", comparison)
                 cells += direction_cells(pairs[key], "download", comparison)
                 lines.append("| " + " | ".join(cells) + " |")

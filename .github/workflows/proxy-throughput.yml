@@ -6,8 +6,11 @@ on:
     paths:
       - "clash-lib/src/proxy/**"
       - "clash-lib/src/app/**"
-      - "bench/format_throughput.py"
-      - "bench/test_format_throughput.py"
+      - "clash-lib/src/config/**"
+      - "bench/*throughput*.py"
+      - "bench/collect_env.py"
+      - "clash-bin/tests/data/config/certs/**"
+      - "clash-bin/tests/data/config/ssh/**"
       - ".github/workflows/proxy-throughput.yml"
   workflow_dispatch:
 
@@ -20,8 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_LOG: "clash_lib=info"
-  RUST_TOOLCHAIN: "stable"
+  RUSTFLAGS: "--cfg tokio_unstable -C target-cpu=native"
   MIHOMO_VERSION: v1.19.34
   THROUGHPUT_RESULTS_FILE: ${{ github.workspace }}/throughput-results.json
 
@@ -34,106 +36,42 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache Rust dependencies
-        uses: Itsusinn/rust-cache@92e40e4e88556b42f44b1a0c0e417d27f4e30f90
-        with:
-          key: throughput-${{ runner.os }}
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libclang-dev protobuf-compiler
-
-      # Build the binary that the tests will spawn as a subprocess.
-      # Do NOT use --all-features here: the `telemetry` feature enables
-      # console_subscriber and OpenTelemetry threads that deadlock with the
-      # main thread during crypto initialization when multiple instances start
-      # concurrently.  Default features already include shadowsocks, tuic,
-      # wireguard, and everything else needed for these tests.
-      - name: Build clash-rs binary (release)
-        run: cargo build --release --bin clash-rs
-
-      - name: Print environment info
-        run: |
-          echo "=== Runner environment ==="
-          echo "OS:     $(uname -a)"
-          echo "CPUs:   $(nproc) logical, $(lscpu | awk '/^Model name/{sub(/.*: */,""); print}')"
-          echo "Memory: $(free -h | awk '/^Mem/{print $2, "total,", $7, "available"}')"
-          echo "Disk:   $(df -h / | awk 'NR==2{print $4, "free on /"}')"
-          echo "=== Docker ==="
-          docker version --format 'Client: {{.Client.Version}}  Server: {{.Server.Version}}'
-          echo "=== Rust ==="
-          rustc --version
-          cargo --version
-          echo "=== Results file will be written to ==="
-          echo "  ${{ env.THROUGHPUT_RESULTS_FILE }}"
-
-      # Pull docker images in advance so test startup is faster
-      - name: Pull docker images
-        run: |
-          # Pull exactly the image references the tests use (consts.rs), so the
-          # pinned digests can't drift from what gets pre-pulled here. rustfmt
-          # wraps long literals with `\` continuations, so join those first.
-          consts=clash-lib/src/proxy/utils/test_utils/docker_utils/consts.rs
-          images=$(perl -0ne 'while (/pub const IMAGE_\w+: &str =\s*"((?:[^"\\]|\\\n\s*)+)"/g) { ($i = $1) =~ s/\\\n\s*//g; print "$i\n" }' "$consts")
-          declared=$(grep -c '^pub const IMAGE_' "$consts")
-          extracted=$(echo "$images" | grep -c .)
-          if [ "$declared" -ne "$extracted" ]; then
-            echo "::error::extracted $extracted image refs but $consts declares $declared"
-            exit 1
-          fi
-          echo "$images" | sort -u | xargs -n1 docker pull
-
-      # Make the same GeoIP fixture available throughout the suite.
-      - name: Download Country.mmdb
-        run: |
-          mmdb_path="clash-bin/tests/data/config/Country.mmdb"
-          curl -fL https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mmdb \
-            -o "$mmdb_path"
-
-      - name: Test comparison report
-        run: python3 -m unittest discover -s bench -p test_format_throughput.py
-
-      - name: Measure ClashRS throughput
-        id: clashrs
-        env:
-          THROUGHPUT_LOG: throughput-clash-rs.log
-        run: &measure_throughput |
-          set -o pipefail
-          CLASH_RS_CI=true RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-            cargo test -p clash-lib --lib --release --all-features e2e_throughput \
-            -- --test-threads=1 --nocapture 2>&1 | tee "$THROUGHPUT_LOG"
-
-      - name: Install reference Mihomo core
-        id: install_mihomo
-        if: ${{ !cancelled() && (steps.clashrs.outcome == 'success' || steps.clashrs.outcome == 'failure') }}
+      - name: Prepare iperf3 and reference Mihomo
+        id: prepare
         working-directory: ${{ runner.temp }}
         run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3
           curl -fsSL --retry 3 -o mihomo.gz \
             "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
           echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
           gzip -dc mihomo.gz > mihomo
           chmod +x mihomo
           ./mihomo -v
+          iperf3 --version
+          # Keep native Cargo objects on runners with the same CPU target and features.
+          echo "cpu=$(gcc -march=native -Q --help=target | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Measure Mihomo throughput
-        id: mihomo
-        if: ${{ !cancelled() && steps.install_mihomo.outcome == 'success' }}
-        env:
-          THROUGHPUT_MIHOMO_BIN: ${{ runner.temp }}/mihomo
-          THROUGHPUT_LOG: throughput-mihomo.log
-        run: *measure_throughput
+      - name: Cache Rust dependencies
+        uses: Itsusinn/rust-cache@92e40e4e88556b42f44b1a0c0e417d27f4e30f90
+        with:
+          key: throughput-${{ steps.prepare.outputs.cpu }}
+
+      - name: Build ClashRS once for the runner CPU
+        run: cargo build --release --locked --bin clash-rs
+
+      - name: Compare both cores with iperf3
+        id: measure
+        run: |
+          python3 -m unittest discover -s bench -p 'test_*throughput.py'
+          python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs \
+            --mihomo "$RUNNER_TEMP/mihomo" --output "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
         if: always()
         env:
           WORKFLOW_RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          MEASUREMENTS_COMPLETE: ${{ steps.clashrs.outcome == 'success' && steps.mihomo.outcome == 'success' }}
+          MEASUREMENTS_COMPLETE: ${{ steps.measure.outcome == 'success' }}
         run: |
           touch "$THROUGHPUT_RESULTS_FILE"
           status=0
@@ -159,6 +97,7 @@ jobs:
             throughput-comment.md
             throughput-clash-rs.log
             throughput-mihomo.log
+            throughput-servers.log
           retention-days: 90
 
       - name: Post PR comment
