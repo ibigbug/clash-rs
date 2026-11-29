@@ -2,6 +2,7 @@ use super::http::HttpClient;
 use crate::{
     Error, app::router::rules::geodata::DomainGroupMatcher, common::utils::download,
 };
+use geodata_proto::domain::Type;
 use prost::Message;
 use std::path::Path;
 use tracing::{debug, info};
@@ -12,6 +13,13 @@ pub const DEFAULT_GEOSITE_UPDATE_URL: &str = "https://github.com/Loyalsoldier/v2
 
 pub(crate) mod geodata_proto {
     include!(concat!(env!("OUT_DIR"), "/geodata.rs"));
+}
+
+pub(crate) fn compile_domain_regex(pattern: &str) -> crate::Result<regex::Regex> {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| Error::InvalidConfig(format!("invalid regex: {e}")))
 }
 
 pub struct GeoData {
@@ -76,13 +84,21 @@ impl GeoData {
             return Err(Error::InvalidConfig("empty geosite database".into()));
         }
         for site in &self.cache.entry {
-            if site.country_code.trim().is_empty()
-                || site.domain.iter().any(|d| {
-                    d.value.is_empty()
-                        || geodata_proto::domain::Type::try_from(d.r#type).is_err()
-                })
-            {
+            if site.country_code.trim().is_empty() {
                 return Err(Error::InvalidConfig("invalid geosite entry".into()));
+            }
+            for domain in &site.domain {
+                let kind = Type::try_from(domain.r#type).map_err(|_| {
+                    Error::InvalidConfig("invalid geosite entry".into())
+                })?;
+                if domain.value.is_empty() {
+                    return Err(Error::InvalidConfig(
+                        "invalid geosite entry".into(),
+                    ));
+                }
+                if kind == Type::Regex {
+                    compile_domain_regex(&domain.value)?;
+                }
             }
         }
         Ok(())

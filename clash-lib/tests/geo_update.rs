@@ -269,10 +269,21 @@ rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
     fs::write(remote.path().join("country"), country)?;
     let mut missing_group = OLD.to_vec();
     missing_group[4..7].copy_from_slice(b"ALT");
+    // Only TST is active. Append an ALT group with a one-byte Regex pattern.
+    let with_inactive_regex = |pattern: u8| {
+        [
+            OLD,
+            b"\x0a\x0c\x0a\x03ALT\x12\x05\x08\x01\x12\x01",
+            &[pattern],
+        ]
+        .concat()
+    };
+    let invalid_regex = with_inactive_regex(b'[');
     for invalid in [
         b"".as_slice(),
         b"invalid protobuf",
         missing_group.as_slice(),
+        invalid_regex.as_slice(),
     ] {
         fs::write(&remote_sites, invalid)?;
         request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR).await;
@@ -282,7 +293,8 @@ rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
         assert!(!matches(&api, "192.0.2.1").await);
     }
 
-    fs::write(&remote_sites, OLD)?;
+    let valid_regex = with_inactive_regex(b'.');
+    fs::write(&remote_sites, &valid_regex)?;
     fs::write(remote.path().join("country"), b"invalid MMDB")?;
     request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR).await;
     assert!(matches(&api, "new.sample").await);
@@ -295,5 +307,6 @@ rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
     .await;
     assert!(matches(&api, "old.sample").await);
     assert!(matches(&api, "192.0.2.1").await);
+    assert_eq!(fs::read(&sites)?, valid_regex);
     Ok(())
 }

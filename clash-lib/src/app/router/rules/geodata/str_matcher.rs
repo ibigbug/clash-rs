@@ -1,4 +1,4 @@
-use crate::common::geodata::geodata_proto::domain::Type;
+use crate::common::geodata::{compile_domain_regex, geodata_proto::domain::Type};
 
 pub trait Matcher: Send + Sync {
     fn matches(&self, url: &str) -> bool;
@@ -55,14 +55,7 @@ pub fn try_new_matcher(
 ) -> Result<Box<dyn Matcher>, crate::Error> {
     Ok(match t {
         Type::Plain => Box::new(SubStrMatcher(domain)),
-        Type::Regex => Box::new(RegexMatcher(
-            regex::RegexBuilder::new(&domain)
-                .case_insensitive(true)
-                .build()
-                .map_err(|x| {
-                    crate::Error::InvalidConfig(format!("invalid regex: {x}"))
-                })?,
-        )),
+        Type::Regex => Box::new(RegexMatcher(compile_domain_regex(&domain)?)),
         Type::Domain => Box::new(DomainMatcher(domain)),
         Type::Full => Box::new(FullMatcher(domain)),
     })
