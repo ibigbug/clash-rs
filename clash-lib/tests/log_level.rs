@@ -44,7 +44,7 @@ async fn check_level(
     assert_eq!(config["log-level"], expected);
 
     let mut rx = events.subscribe();
-    tracing::debug!(target: "clash_lib", "debug probe");
+    tracing::debug!(target: "clash_lib::app::dispatcher", "debug probe");
     tracing::info!(target: "clash_lib", "info probe");
     let mut debug_seen = false;
     loop {

@@ -82,6 +82,7 @@ where
 
 struct LoggingGuard {
     filter: reload::Handle<EnvFilter, Registry>,
+    runtime_base: EnvFilter,
     _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
     #[cfg(feature = "telemetry")]
     _tracing_chrome: Option<std::sync::Mutex<tracing_chrome::FlushGuard>>,
@@ -104,9 +105,13 @@ pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
         .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
     let clash = format!("clash={level}").parse()?;
     let core = format!("clash_lib={level}").parse()?;
-    guard.filter.modify(|filter| {
-        *filter = filter.clone().add_directive(clash).add_directive(core);
-    })?;
+    guard.filter.reload(
+        guard
+            .runtime_base
+            .clone()
+            .add_directive(clash)
+            .add_directive(core),
+    )?;
     Ok(())
 }
 
@@ -152,17 +157,18 @@ fn setup_logging_inner(
     log_file: Option<String>,
 ) -> anyhow::Result<LoggingGuard> {
     let default_log_level = format!("warn,clash={level}");
-    let filter = EnvFilter::try_from_default_env()
-        .inspect(|f| {
-            eprintln!("using env log level: {f}");
-        })
-        .inspect_err(|_| {
-            if let Ok(log_level) = std::env::var("RUST_LOG") {
-                eprintln!("Failed to parse log level from environment: {log_level}");
+    let (filter, runtime_base) = match std::env::var(EnvFilter::DEFAULT_ENV) {
+        Ok(directives) => parse_log_filters(&directives)
+            .inspect(|(filter, _)| eprintln!("using env log level: {filter}"))
+            .or_else(|_| {
+                eprintln!(
+                    "Failed to parse log level from environment: {directives}"
+                );
                 eprintln!("Using default log level: {default_log_level}");
-            }
-        })
-        .unwrap_or(EnvFilter::new(default_log_level));
+                parse_log_filters(&default_log_level)
+            }),
+        Err(_) => parse_log_filters(&default_log_level),
+    }?;
 
     let (appender, guard) = if let Some(log_file) = log_file {
         let path_buf = std::path::PathBuf::from(&log_file);
@@ -239,16 +245,6 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    // Collect and expose data about the Tokio runtime (tasks, threads,
-    // resources, etc.) — gated on tokio_unstable because console_subscriber
-    // panics at runtime if Tokio was compiled without --cfg tokio_unstable.
-    // When tests are run with RUSTFLAGS="--cfg docker_test", that env-var
-    // overrides .cargo/config.toml, so tokio_unstable is absent and the
-    // gate correctly excludes this code.
-    #[cfg(all(feature = "telemetry", tokio_unstable))]
-    let filter = filter
-        .add_directive("tokio=trace".parse().unwrap())
-        .add_directive("runtime=trace".parse().unwrap());
     let (filter, filter_handle) = reload::Layer::new(filter);
     let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
@@ -313,12 +309,36 @@ fn setup_logging_inner(
 
     Ok(LoggingGuard {
         filter: filter_handle,
+        runtime_base,
         _file_appender: guard,
         #[cfg(feature = "telemetry")]
         _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]
         _tracer_provider: Some(tracer_provider),
     })
+}
+
+fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
+    // The Tokio console needs both directives at startup and after a reload.
+    #[cfg(all(feature = "telemetry", tokio_unstable))]
+    let directives = format!("{directives},tokio=trace,runtime=trace");
+
+    // EnvFilter uses comma-separated directives. A target can be followed by
+    // a span selector ('['), a level ('='), or the end of the directive.
+    let retained = directives
+        .split(',')
+        .filter(|directive| {
+            let target = directive
+                .split_once(['[', '='])
+                .map_or(*directive, |(target, _)| target);
+            target != "clash_lib" && !target.starts_with("clash_lib::")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((
+        EnvFilter::try_new(directives)?,
+        EnvFilter::try_new(retained)?,
+    ))
 }
 
 struct EventVisitor<'a>(&'a mut Vec<String>);
@@ -395,9 +415,23 @@ impl tracing::field::Visit for EventVisitor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventCollector, LogLevel};
+    use super::{EventCollector, LogLevel, parse_log_filters};
     use tokio::sync::broadcast;
     use tracing_subscriber::{layer::SubscriberExt, registry};
+
+    #[test]
+    fn runtime_filter_keeps_unrelated_startup_directives() {
+        let retained =
+            "warn,hyper[request{active=true}]=trace,clash_lib_extra=debug";
+        let directives = format!(
+            "{retained},clash_lib,clash_lib[connect]=debug,\
+             clash_lib::app::dispatcher=trace"
+        );
+        let (startup, runtime_base) = parse_log_filters(&directives).unwrap();
+        let (expected, _) = parse_log_filters(retained).unwrap();
+        assert_ne!(startup.to_string(), expected.to_string());
+        assert_eq!(runtime_base.to_string(), expected.to_string());
+    }
 
     #[test]
     fn collector_keeps_message_and_fields_inline() {
