@@ -62,13 +62,23 @@ async fn check_level(
 
 #[test]
 fn config_api_overrides_dispatch_stream_span() {
-    // Set RUST_LOG before the child installs its process-wide subscriber.
-    let status = Command::new(std::env::current_exe().unwrap())
+    let test_binary = std::env::current_exe().unwrap();
+    // Under cross, the child binary needs the same runner as the test harness.
+    let runner = std::env::var("CROSS_TARGET_RUNNER").unwrap_or_default();
+    let mut args = runner.split_ascii_whitespace();
+    let mut child = if let Some(program) = args.next() {
+        let mut command = Command::new(program);
+        command.args(args).arg(&test_binary);
+        command
+    } else {
+        Command::new(&test_binary)
+    };
+    let status = child
         .args(["--exact", "config_api_updates_running_log_filter"])
         .env("RUST_LOG", "warn,[dispatch_stream]=trace")
         .status()
         .unwrap();
-    assert!(status.success());
+    assert!(status.success(), "log level test exited with {status}");
 }
 
 // Use a separate integration test executable because the subscriber is
