@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::{
-    GlobalState, RuntimeComponents,
+    ConfigCommand, GlobalState, RuntimeComponents,
     app::{
         api::AppState,
         inbound::manager::{InboundEndpoint, Ports},
@@ -58,6 +58,34 @@ pub fn routes(
             components,
             global_state,
         })
+}
+
+pub fn geo_routes(global_state: Arc<Mutex<GlobalState>>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/configs/geo", axum::routing::post(update_geo))
+        .route("/upgrade/geo", axum::routing::post(update_geo))
+        .with_state(global_state)
+}
+
+async fn update_geo(
+    State(global): State<Arc<Mutex<GlobalState>>>,
+) -> impl IntoResponse {
+    let tx = global.lock().await.reload_tx.clone();
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let result = if tx.send(ConfigCommand::UpdateGeo(done)).await.is_ok() {
+        wait.await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
+    } else {
+        Err(anyhow::anyhow!("could not signal GeoData update"))
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": format!("{e:#}")})),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
@@ -189,7 +217,10 @@ async fn update_configs(
     };
 
     let (done, wait) = tokio::sync::oneshot::channel();
-    match reload_tx.send((cfg, done)).await {
+    match reload_tx
+        .send(ConfigCommand::Reload(Box::new(cfg), done))
+        .await
+    {
         Ok(_) => match wait.await {
             Ok(_) => StatusCode::NO_CONTENT.into_response(),
             Err(_) => (

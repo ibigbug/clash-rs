@@ -4,6 +4,7 @@ pub mod dashboard;
 pub mod defer;
 pub mod domain_trie;
 pub mod errors;
+pub(crate) mod geo_update;
 pub mod geodata;
 pub mod http;
 pub mod io;

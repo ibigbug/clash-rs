@@ -17,11 +17,8 @@ use crate::{
     },
     common::{
         auth, dashboard,
-        geodata::{DEFAULT_GEOSITE_DOWNLOAD_URL, GeoDataLookup},
-        http::new_http_client,
-        mmdb::{
-            self, DEFAULT_ASN_MMDB_DOWNLOAD_URL, DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL,
-        },
+        geo_update::{Database, GeoDatabases},
+        http::{HttpClient, new_http_client},
     },
     config::{InternalConfig, def, internal::proxy::OutboundProxy},
     runner::Runner,
@@ -44,7 +41,6 @@ mod proxy;
 mod runner;
 mod session;
 
-use crate::common::{geodata, mmdb::MmdbLookup};
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
     def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef},
@@ -155,11 +151,16 @@ impl Config {
     }
 }
 
+enum ConfigCommand {
+    Reload(Box<Config>, oneshot::Sender<()>),
+    UpdateGeo(oneshot::Sender<anyhow::Result<()>>),
+}
+
 pub struct GlobalState {
     #[cfg(feature = "tun")]
     tunnel_runner: ArcRunner,
     dns_listener: ArcRunner,
-    reload_tx: mpsc::Sender<(Config, oneshot::Sender<()>)>,
+    reload_tx: mpsc::Sender<ConfigCommand>,
     cwd: String,
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
@@ -347,7 +348,7 @@ async fn start_with_overrides(
     // things we need to clone before consuming config
     let controller_cfg = config.general.controller.clone();
 
-    let components = create_components(cwd.clone(), config).await?;
+    let components = create_components(cwd.clone(), config, None).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
@@ -393,7 +394,16 @@ async fn start_with_overrides(
     tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config
-        while let Some((config, done)) = reload_rx.recv().await {
+        while let Some(command) = reload_rx.recv().await {
+            let (config, done) = match command {
+                ConfigCommand::Reload(config, done) => (*config, done),
+                ConfigCommand::UpdateGeo(done) => {
+                    let components = shared_components.read().unwrap().clone();
+                    let result = components.update_geo().await;
+                    let _ = done.send(result);
+                    continue;
+                }
+            };
             info!("reloading config");
             let mut config = match config.try_parse() {
                 Ok(c) => c,
@@ -407,14 +417,20 @@ async fn start_with_overrides(
             let new_controller_cfg = config.general.controller.clone();
             let log_level = config.general.log_level;
 
-            let new_components =
-                match create_components(cwd_clone.clone(), config).await {
-                    Ok(c) => Arc::new(c),
-                    Err(e) => {
-                        error!("failed to reload config: {}", e);
-                        continue;
-                    }
-                };
+            let old_components = shared_components.read().unwrap().clone();
+            let new_components = match create_components(
+                cwd_clone.clone(),
+                config,
+                Some(old_components.dispatcher.clone()),
+            )
+            .await
+            {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    error!("failed to reload config: {}", e);
+                    continue;
+                }
+            };
 
             // An embedded runtime can leave logging entirely to its host.
             if logging::manages_log_level()
@@ -423,8 +439,6 @@ async fn start_with_overrides(
                 error!("failed to reload log filter: {e}");
                 continue;
             }
-
-            let old_components = shared_components.read().unwrap().clone();
 
             old_components.stop_all().await;
             new_components.start_all();
@@ -469,6 +483,8 @@ async fn start_with_overrides(
 }
 
 pub struct RuntimeComponents {
+    geo_databases: GeoDatabases,
+    geo_client: HttpClient,
     pub cache_store: profile::ThreadSafeCacheFile,
     pub dns_resolver: ThreadSafeDNSResolver,
     pub outbound_manager: Arc<OutboundManager>,
@@ -485,6 +501,14 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
+    async fn update_geo(&self) -> anyhow::Result<()> {
+        if self.geo_databases.is_configured() {
+            self.geo_databases.update(&self.geo_client).await?;
+            self.dns_resolver.clear_cache().await;
+        }
+        Ok(())
+    }
+
     pub fn start_all(&self) {
         #[cfg(feature = "tun")]
         self.tun_runner.run_async();
@@ -509,6 +533,7 @@ impl RuntimeComponents {
 async fn create_components(
     cwd: PathBuf,
     config: InternalConfig,
+    active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
     let (default_interface, tun_mark) = if config.tun.enable {
         (get_outbound_interface(), config.tun.so_mark)
@@ -580,16 +605,9 @@ async fn create_components(
     let dns_listen = config.dns.listen.clone();
     let dns_enable = config.dns.enable;
 
-    // Extract the country MMDB file/url config early so they can be consumed
-    // here, while the actual MMDB loading happens after OutboundManager (like
-    // geodata and asn_mmdb) so it benefits from the fully-populated outbound
-    // registry when downloading the file.
-    let country_mmdb_file = config.general.mmdb;
-    let country_mmdb_download_url = config.general.mmdb_download_url;
-
-    // Create a shared pending handle that the DNS resolver's GeoIPFilter holds.
-    // It starts empty and is populated once the MMDB is loaded below.
-    let pending_country_mmdb: Option<dns::PendingMmdb> = country_mmdb_file
+    let pending_country_mmdb: Option<dns::PendingMmdb> = config
+        .general
+        .mmdb
         .as_ref()
         .map(|_| Arc::new(OnceLock::new()));
 
@@ -650,70 +668,17 @@ async fn create_components(
         );
     }
 
-    debug!("initializing mmdb");
-    let country_mmdb = if let Some(ref mmdb_file) = country_mmdb_file {
-        let mmdb = Arc::new(
-            mmdb::Mmdb::new(
-                cwd.join(mmdb_file),
-                country_mmdb_download_url
-                    .unwrap_or(DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as MmdbLookup;
-        // Populate the shared handle so the DNS resolver's GeoIPFilter can use
-        // it. Any inflight DNS fallback-IP filtering that ran before this point
-        // will have been permissive (MMDB absent = pass-through), which is the
-        // safe default during startup.
-        if let Some(pending) = &pending_country_mmdb
-            && pending.set(mmdb.clone()).is_err()
-        {
-            warn!(
-                "country MMDB OnceLock was already set — this is unexpected and \
-                 indicates a double-initialization bug"
-            );
-        }
-        Some(mmdb)
-    } else {
-        debug!("country mmdb not set, skipping");
-        None
-    };
-
-    debug!("initializing geosite");
-    let geodata = if let Some(geosite_file) = config.general.geosite {
-        Some(Arc::new(
-            geodata::GeoData::new(
-                cwd.join(&geosite_file),
-                config
-                    .general
-                    .geosite_download_url
-                    .unwrap_or(DEFAULT_GEOSITE_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as GeoDataLookup)
-    } else {
-        debug!("geosite not set, skipping");
-        None
-    };
-
-    debug!("initializing country asn mmdb");
-    let asn_mmdb = if let Some(asn_mmdb_name) = config.general.asn_mmdb {
-        Some(Arc::new(
-            mmdb::Mmdb::new(
-                cwd.join(&asn_mmdb_name),
-                config
-                    .general
-                    .asn_mmdb_download_url
-                    .unwrap_or(DEFAULT_ASN_MMDB_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as MmdbLookup)
-    } else {
-        debug!("ASN mmdb not found and not configured for download, skipping");
-        None
-    };
+    // The new router needs the databases to compile its rules. During a
+    // reload the current dispatcher remains available for these downloads.
+    let geo_client =
+        |dispatcher| client.for_geodata(outbound_manager.clone(), dispatcher);
+    let geo_databases =
+        GeoDatabases::load(&cwd, &config.general, &geo_client(active_dispatcher))
+            .await?;
+    let country_mmdb = geo_databases.mmdb(Database::Country);
+    if let (Some(pending), Some(mmdb)) = (pending_country_mmdb, &country_mmdb) {
+        let _ = pending.set(mmdb.clone());
+    }
 
     debug!("initializing router");
     let router = Arc::new(
@@ -722,8 +687,8 @@ async fn create_components(
             config.rule_providers,
             dns_resolver.clone(),
             country_mmdb,
-            asn_mmdb,
-            geodata,
+            geo_databases.mmdb(Database::Asn),
+            geo_databases.sites(),
             cwd.to_string_lossy().to_string(),
         )
         .await,
@@ -825,6 +790,8 @@ async fn create_components(
     set_net_config(default_interface, tun_mark).await;
     info!("all components initialized");
     Ok(RuntimeComponents {
+        geo_databases,
+        geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
         dns_resolver,
         outbound_manager,

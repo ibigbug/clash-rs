@@ -96,6 +96,21 @@ pub async fn download<P>(
 where
     P: AsRef<Path> + std::marker::Send,
 {
+    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
+    let tmp = download_to_temp(url, parent, http_client).await?;
+    if let Err(e) = tmp.persist(path.as_ref()) {
+        std::fs::copy(e.file.path(), path.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Keep the candidate in the destination directory until the caller validates
+/// it.
+pub async fn download_to_temp(
+    url: &str,
+    parent: &Path,
+    http_client: &HttpClient,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     let ext = {
         let fragments = url.rsplit_once('#').map(|x| x.1).unwrap_or_default();
         let pairs = fragments.split('&').filter_map(|x| {
@@ -113,19 +128,7 @@ where
         }
     };
 
-    download_with_ext(url, path, http_client, ext, 10).await
-}
-
-async fn download_with_ext<P>(
-    url: &str,
-    path: P,
-    http_client: &HttpClient,
-    req_ext: ClashHTTPClientExt,
-    mut max_redirects: usize,
-) -> anyhow::Result<()>
-where
-    P: AsRef<Path> + std::marker::Send,
-{
+    let mut max_redirects = 10;
     let mut url = url.to_string();
     let res = loop {
         debug!("downloading data from {url}");
@@ -139,7 +142,7 @@ where
             .uri(&parsed_url)
             .method(http::Method::GET)
             .body(Empty::<bytes::Bytes>::new())?;
-        req.extensions_mut().insert(req_ext.clone());
+        req.extensions_mut().insert(ext.clone());
 
         let res = http_client.request(req).await?;
 
@@ -159,7 +162,7 @@ where
                 .into());
             }
             max_redirects -= 1;
-            url = location.to_string();
+            url = url::Url::parse(url_no_fragment)?.join(location)?.into();
             continue;
         }
 
@@ -174,20 +177,10 @@ where
         .into());
     }
 
-    debug!("downloading data to {}", path.as_ref().to_string_lossy());
-    // Write to a temp file in the same directory, then atomically rename so
-    // concurrent readers (e.g. parallel CI tests) never see a partial file.
-    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut stream = BodyDataStream::new(res.into_body());
     while let Some(chunk) = stream.next().await {
         std::io::Write::write_all(&mut tmp, &chunk?)?;
     }
-    // persist() is an atomic rename on POSIX; on Windows it may fail if the
-    // destination is held open by another handle, so fall back to copy+delete.
-    if let Err(e) = tmp.persist(path.as_ref()) {
-        std::fs::copy(e.file.path(), path.as_ref())?;
-    }
-
-    Ok(())
+    Ok(tmp)
 }

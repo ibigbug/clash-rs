@@ -50,10 +50,16 @@ impl SuccinctMatcherGroup {
         }
 
         let plain_ac = if !plain_patterns.is_empty() {
-            aho_corasick::AhoCorasickBuilder::new()
-                .ascii_case_insensitive(true)
-                .build(&plain_patterns)
-                .ok()
+            Some(
+                aho_corasick::AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .build(&plain_patterns)
+                    .map_err(|e| {
+                        crate::Error::InvalidConfig(format!(
+                            "geosite matcher build failed: {e}"
+                        ))
+                    })?,
+            )
         } else {
             None
         };

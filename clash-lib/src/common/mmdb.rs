@@ -84,6 +84,12 @@ impl MmdbLookupTrait for Mmdb {
 }
 
 impl Mmdb {
+    pub fn open_verified(path: &Path) -> anyhow::Result<Self> {
+        let reader = maxminddb::Reader::open_readfile(path)?;
+        reader.verify()?;
+        Ok(Self { reader })
+    }
+
     pub async fn new<P: AsRef<Path>>(
         path: P,
         download_url: String,
