@@ -310,3 +310,56 @@ rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
     assert_eq!(fs::read(&sites)?, valid_regex);
     Ok(())
 }
+
+#[tokio::test]
+async fn geo_update_deduplicates_aliases_of_a_missing_mmdb() -> anyhow::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mmdb = include_bytes!("data/geo-update.mmdb").as_slice();
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let counter = downloads.clone();
+    let assets = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        async move { mmdb }
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let source = listener.local_addr()?;
+    tokio::spawn(async move { axum::serve(listener, assets).await.unwrap() });
+
+    for asn_url in ["asn", "country"] {
+        let cwd = tempfile::tempdir()?;
+        fs::create_dir(cwd.path().join("sub"))?;
+        let destination = cwd.path().join("shared.mmdb");
+        fs::write(&destination, mmdb)?;
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let config = format!(
+            r#"external-controller: 127.0.0.1:{port}
+mmdb: shared.mmdb
+mmdb-download-url: 'http://{source}/country'
+asn-mmdb: sub/../shared.mmdb
+asn-mmdb-download-url: 'http://{source}/{asn_url}'"#
+        );
+        let _clash = start_instance(config, cwd.path(), vec![port])?;
+        fs::remove_file(&destination)?;
+        let update = format!("http://127.0.0.1:{port}/configs/geo");
+        if asn_url == "country" {
+            let before = downloads.load(Ordering::Relaxed);
+            request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+            assert_eq!(downloads.load(Ordering::Relaxed) - before, 1);
+            assert_eq!(fs::read(&destination)?, mmdb);
+        } else {
+            let error =
+                request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR)
+                    .await;
+            assert!(
+                String::from_utf8_lossy(&error)
+                    .contains("conflicting GeoData download URLs")
+            );
+            assert!(!destination.try_exists()?);
+        }
+    }
+    Ok(())
+}

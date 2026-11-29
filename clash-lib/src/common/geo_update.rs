@@ -187,7 +187,10 @@ impl GeoDatabases {
         for source in &self.sources {
             let path = match fs::canonicalize(&source.path) {
                 Ok(path) => path,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => source.path.clone(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let name = source.path.file_name().ok_or(e)?;
+                    fs::canonicalize(source.path.with_file_name("."))?.join(name)
+                }
                 Err(e) => return Err(e.into()),
             };
             if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
