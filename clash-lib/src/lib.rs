@@ -18,7 +18,7 @@ use crate::{
     common::{
         auth, dashboard,
         geo_update::{Database, GeoDatabases},
-        http::new_http_client,
+        http::{HttpClient, new_http_client},
     },
     config::{InternalConfig, def, internal::proxy::OutboundProxy},
     runner::Runner,
@@ -348,7 +348,7 @@ async fn start_with_overrides(
     // things we need to clone before consuming config
     let controller_cfg = config.general.controller.clone();
 
-    let components = create_components(cwd.clone(), config).await?;
+    let components = create_components(cwd.clone(), config, None).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
@@ -417,14 +417,20 @@ async fn start_with_overrides(
             let new_controller_cfg = config.general.controller.clone();
             let log_level = config.general.log_level;
 
-            let new_components =
-                match create_components(cwd_clone.clone(), config).await {
-                    Ok(c) => Arc::new(c),
-                    Err(e) => {
-                        error!("failed to reload config: {}", e);
-                        continue;
-                    }
-                };
+            let old_components = shared_components.read().unwrap().clone();
+            let new_components = match create_components(
+                cwd_clone.clone(),
+                config,
+                Some(old_components.dispatcher.clone()),
+            )
+            .await
+            {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    error!("failed to reload config: {}", e);
+                    continue;
+                }
+            };
 
             // An embedded runtime can leave logging entirely to its host.
             if logging::manages_log_level()
@@ -433,8 +439,6 @@ async fn start_with_overrides(
                 error!("failed to reload log filter: {e}");
                 continue;
             }
-
-            let old_components = shared_components.read().unwrap().clone();
 
             old_components.stop_all().await;
             new_components.start_all();
@@ -480,6 +484,7 @@ async fn start_with_overrides(
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,
+    geo_client: HttpClient,
     pub cache_store: profile::ThreadSafeCacheFile,
     pub dns_resolver: ThreadSafeDNSResolver,
     pub outbound_manager: Arc<OutboundManager>,
@@ -498,7 +503,7 @@ pub struct RuntimeComponents {
 impl RuntimeComponents {
     async fn update_geo(&self) -> anyhow::Result<()> {
         if self.geo_databases.is_configured() {
-            self.geo_databases.update().await?;
+            self.geo_databases.update(&self.geo_client).await?;
             self.dns_resolver.clear_cache().await;
         }
         Ok(())
@@ -528,6 +533,7 @@ impl RuntimeComponents {
 async fn create_components(
     cwd: PathBuf,
     config: InternalConfig,
+    active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
     let (default_interface, tun_mark) = if config.tun.enable {
         (get_outbound_interface(), config.tun.so_mark)
@@ -662,7 +668,13 @@ async fn create_components(
         );
     }
 
-    let geo_databases = GeoDatabases::load(&cwd, &config.general, client).await?;
+    // The new router needs the databases to compile its rules. During a
+    // reload the current dispatcher remains available for these downloads.
+    let geo_client =
+        |dispatcher| client.for_geodata(outbound_manager.clone(), dispatcher);
+    let geo_databases =
+        GeoDatabases::load(&cwd, &config.general, &geo_client(active_dispatcher))
+            .await?;
     let country_mmdb = geo_databases.mmdb(Database::Country);
     if let (Some(pending), Some(mmdb)) = (pending_country_mmdb, &country_mmdb) {
         let _ = pending.set(mmdb.clone());
@@ -779,6 +791,7 @@ async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         geo_databases,
+        geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
         dns_resolver,
         outbound_manager,

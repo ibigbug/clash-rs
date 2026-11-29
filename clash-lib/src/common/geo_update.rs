@@ -49,14 +49,13 @@ type Shared = Arc<RwLock<Snapshot>>;
 pub(crate) struct GeoDatabases {
     sources: Vec<Source>,
     live: Shared,
-    client: HttpClient,
 }
 
 impl GeoDatabases {
     pub(crate) async fn load(
         cwd: &Path,
         config: &General,
-        client: HttpClient,
+        client: &HttpClient,
     ) -> crate::Result<Self> {
         let mut snapshot = Snapshot::default();
         let mut sources = Vec::new();
@@ -108,7 +107,6 @@ impl GeoDatabases {
         Ok(Self {
             sources,
             live: Arc::new(RwLock::new(snapshot)),
-            client,
         })
     }
 
@@ -134,10 +132,10 @@ impl GeoDatabases {
         !self.sources.is_empty()
     }
 
-    pub async fn update(&self) -> anyhow::Result<()> {
+    pub async fn update(&self, client: &HttpClient) -> anyhow::Result<()> {
         let files = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            self.stage_downloads(),
+            self.stage_downloads(client),
         )
         .await
         .context("GeoData download timed out")??;
@@ -181,7 +179,10 @@ impl GeoDatabases {
         .await?
     }
 
-    async fn stage_downloads(&self) -> anyhow::Result<Vec<StagedFile>> {
+    async fn stage_downloads(
+        &self,
+        client: &HttpClient,
+    ) -> anyhow::Result<Vec<StagedFile>> {
         let mut files = Vec::<StagedFile>::new();
         for source in &self.sources {
             let path = match fs::canonicalize(&source.path) {
@@ -199,7 +200,7 @@ impl GeoDatabases {
                 existing.kinds.push(source.kind);
             } else {
                 let parent = path.parent().context("GeoData path has no parent")?;
-                let data = download_to_temp(&source.url, parent, &self.client)
+                let data = download_to_temp(&source.url, parent, client)
                     .await
                     .with_context(|| format!("downloading {:?}", source.kind))?;
                 files.push(StagedFile {

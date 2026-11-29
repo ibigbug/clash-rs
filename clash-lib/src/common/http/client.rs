@@ -1,13 +1,17 @@
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::{
+        dispatcher::{BoxedInstrumentedStream, Dispatcher},
+        dns::ThreadSafeDNSResolver,
+        outbound::manager::ThreadSafeOutboundManager,
+    },
     common::tls::GLOBAL_ROOT_STORE,
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{AnyOutboundHandler, direct, utils::OutboundHandlerRegistry},
-    session::Session,
+    proxy::{direct, utils::OutboundHandlerRegistry},
+    session::{Session, SocksAddr},
 };
 use futures::FutureExt;
 use hyper_util::rt::TokioIo;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 use tracing::{trace, warn};
 
 #[derive(Clone, Debug)]
@@ -15,12 +19,21 @@ pub(crate) struct ClashHTTPClientExt {
     pub(crate) outbound: Option<String>,
 }
 
+#[derive(Clone)]
+enum HttpRouting {
+    Bootstrap(Option<OutboundHandlerRegistry>),
+    GeoData {
+        outbounds: ThreadSafeOutboundManager,
+        dispatcher: Option<Arc<Dispatcher>>,
+    },
+}
+
 /// A simple HTTP client that can be used to make HTTP requests.
 /// Not performant for lack of connection pooling, but useful for simple tasks.
 #[derive(Clone)]
 pub struct HttpClient {
     dns_resolver: ThreadSafeDNSResolver,
-    outbounds: Option<OutboundHandlerRegistry>,
+    routing: HttpRouting,
     tls_config: Arc<rustls::ClientConfig>,
     timeout: tokio::time::Duration,
 }
@@ -40,10 +53,67 @@ impl HttpClient {
 
         Ok(HttpClient {
             dns_resolver,
-            outbounds: bootstrap_outbounds,
+            routing: HttpRouting::Bootstrap(bootstrap_outbounds),
             tls_config: Arc::new(tls_config),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
+    }
+
+    pub(crate) fn for_geodata(
+        &self,
+        outbounds: ThreadSafeOutboundManager,
+        dispatcher: Option<Arc<Dispatcher>>,
+    ) -> Self {
+        Self {
+            routing: HttpRouting::GeoData {
+                outbounds,
+                dispatcher,
+            },
+            ..self.clone()
+        }
+    }
+
+    async fn connect(
+        &self,
+        sess: Session,
+        outbound_name: Option<&str>,
+    ) -> io::Result<BoxedInstrumentedStream> {
+        let outbound = match &self.routing {
+            HttpRouting::GeoData {
+                outbounds,
+                dispatcher,
+            } => {
+                if outbound_name.is_none()
+                    && let Some(dispatcher) = dispatcher
+                {
+                    return dispatcher.connect_internal(sess).await;
+                }
+                let name = outbound_name.unwrap_or(PROXY_DIRECT);
+                outbounds.get_outbound(name).await.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("outbound '{name}' not found"),
+                    )
+                })?
+            }
+            HttpRouting::Bootstrap(registry) => {
+                let handler = match (registry, outbound_name) {
+                    (Some(registry), Some(name)) => {
+                        registry.read().await.get(name).cloned()
+                    }
+                    _ => None,
+                };
+                handler
+                    .unwrap_or_else(|| Arc::new(direct::Handler::new(PROXY_DIRECT)))
+            }
+        };
+        trace!(outbound = %outbound.name(), "using outbound");
+        outbound
+            .connect_stream(&sess, self.dns_resolver.clone())
+            .await
+            .inspect_err(|e| {
+                warn!(outbound = outbound.name(), err = ?e, "download via proxy");
+            })
     }
 
     pub async fn request<T>(
@@ -57,13 +127,12 @@ impl HttpClient {
     {
         let uri = req.uri().clone();
 
-        let host = uri
-            .host()
-            .ok_or(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+        let host = uri.host().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
                 format!("uri must have a host: {uri}"),
-            ))?
-            .to_owned();
+            )
+        })?;
         let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
             None => 80,
             Some(s) => match s {
@@ -81,52 +150,29 @@ impl HttpClient {
         if req.headers_mut().get(http::header::HOST).is_none() {
             req.headers_mut().insert(
                 http::header::HOST,
-                uri.host()
-                    .ok_or(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "uri must have a host",
-                    ))?
-                    .parse()
-                    .expect("must parse host header"),
+                host.parse()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             );
         }
 
         let outbound_name = req
             .extensions()
             .get::<ClashHTTPClientExt>()
-            .and_then(|ext| ext.outbound.clone());
-        let make_direct =
-            || Arc::new(direct::Handler::new(PROXY_DIRECT)) as AnyOutboundHandler;
-        let outbound: AnyOutboundHandler = if let Some(name) = outbound_name {
-            if let Some(registry) = &self.outbounds {
-                registry
-                    .read()
-                    .await
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(make_direct)
-            } else {
-                make_direct()
-            }
-        } else {
-            make_direct()
-        };
-
-        trace!(outbound = %outbound.name(), "using outbound");
+            .and_then(|ext| ext.outbound.as_deref());
+        // URI hosts keep the square brackets around IPv6 literals.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
         let sess = Session {
             network: crate::session::Network::Tcp,
             typ: crate::session::Type::Ignore,
-            destination: crate::session::SocksAddr::Domain(host.clone(), port),
+            destination: SocksAddr::try_from((host.to_owned(), port))?,
             ..Default::default()
         };
-        let stream = tokio::time::timeout(
-            self.timeout,
-            outbound.connect_stream(&sess, self.dns_resolver.clone()),
-        )
-        .await?
-        .inspect_err(|e| {
-            warn!(outbound = outbound.name(), err = ?e, "download via proxy");
-        })?;
+        let stream =
+            tokio::time::timeout(self.timeout, self.connect(sess, outbound_name))
+                .await??;
 
         let resp = match uri.scheme() {
             Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
@@ -150,7 +196,9 @@ impl HttpClient {
                 let stream = tokio::time::timeout(
                     self.timeout,
                     connector.connect(
-                        host.try_into().expect("must be valid SNI"),
+                        host.to_owned().try_into().map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidInput, e)
+                        })?,
                         stream,
                     ),
                 )

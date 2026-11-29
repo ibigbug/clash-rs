@@ -2,6 +2,7 @@ use bytes::Bytes;
 use clash_lib::{Config, Options};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
+use serde_json::{Value, json};
 use std::{fs, net::TcpListener};
 use tower_http::services::ServeDir;
 
@@ -32,6 +33,163 @@ async fn matches(api: &str, target: &str) -> bool {
     serde_json::from_slice::<serde_json::Value>(&result).unwrap()["match"]
         .as_bool()
         .unwrap()
+}
+
+async fn configure(url: &str, method: Method, payload: Value, expected: StatusCode) {
+    let req = http::Request::builder()
+        .uri(url)
+        .method(method)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(payload.to_string())
+        .unwrap();
+    let response = common::send_http_request(url.parse().unwrap(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected);
+}
+
+async fn proxy_bytes(port: u16) -> u64 {
+    let url = format!("http://127.0.0.1:{port}/connections");
+    let body = request(&url, Method::GET, StatusCode::OK).await;
+    serde_json::from_slice::<Value>(&body).unwrap()["downloadTotal"]
+        .as_u64()
+        .unwrap()
+}
+
+fn start_instance(
+    config: String,
+    cwd: &std::path::Path,
+    ports: Vec<u16>,
+) -> clash_lib::Result<common::ClashInstance> {
+    common::ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(cwd.display().to_string()),
+            config_path: None,
+            rt: None,
+            log_file: None,
+        },
+        ports,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn geo_downloads_follow_live_routing_and_explicit_outbounds()
+-> anyhow::Result<()> {
+    let origin = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = origin.local_addr()?;
+    let site = format!("http://{addr}/site");
+    let assets = axum::Router::new()
+        .route(
+            "/start",
+            axum::routing::get(|| async {
+                axum::response::Redirect::temporary("/redirect")
+            }),
+        )
+        .route(
+            "/redirect",
+            axum::routing::get(move || async move {
+                axum::response::Redirect::temporary(&site)
+            }),
+        )
+        .route("/site", axum::routing::get(|| async { NEW }));
+    tokio::spawn(async move { axum::serve(origin, assets).await.unwrap() });
+
+    let socks_cwd = tempfile::tempdir()?;
+    let socks_listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let socks = socks_listener.local_addr()?.port();
+    let meter = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    drop(socks_listener);
+    let _proxy = start_instance(
+        format!(
+            "external-controller: 127.0.0.1:{meter}\nsocks-port: {socks}\nmode: \
+             direct"
+        ),
+        socks_cwd.path(),
+        vec![meter, socks],
+    )?;
+    let cwd = tempfile::tempdir()?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let api = format!("http://127.0.0.1:{port}");
+    let config = |file: &str, fragment: &str| {
+        format!(
+            r#"external-controller: 127.0.0.1:{port}
+mode: rule
+geosite: {file}
+geosite-download-url: 'http://localhost:{}/start{fragment}'
+proxies:
+  - {{name: upstream, type: socks5, server: 127.0.0.1, port: {socks}}}
+rules:
+  - DOMAIN,localhost,upstream
+  - IP-CIDR,127.0.0.1/32,REJECT,no-resolve
+  - MATCH,DIRECT"#,
+            addr.port()
+        )
+    };
+    let update = format!("{api}/configs/geo");
+    let configs = format!("{api}/configs");
+    let set_mode = |mode: &str| {
+        configure(
+            &configs,
+            Method::PATCH,
+            json!({"mode": mode}),
+            StatusCode::ACCEPTED,
+        )
+    };
+    let reload = |fragment: &str| {
+        configure(
+            &configs,
+            Method::PUT,
+            json!({"payload": config("replacement.dat", fragment)}),
+            StatusCode::NO_CONTENT,
+        )
+    };
+    let _client = start_instance(config("sites.dat", ""), cwd.path(), vec![port])?;
+    // Cold start has no router yet. The same download now reaches the proxy
+    // for localhost and matches REJECT for the redirect's IP literal.
+    assert_eq!(fs::read(cwd.path().join("sites.dat"))?, NEW);
+    assert_eq!(proxy_bytes(meter).await, 0);
+    let error =
+        request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert!(String::from_utf8_lossy(&error).contains("REJECT"));
+    let rule_bytes = proxy_bytes(meter).await;
+    assert!(rule_bytes > 0);
+
+    set_mode("direct").await;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    assert_eq!(proxy_bytes(meter).await, rule_bytes);
+
+    configure(
+        &format!("{api}/proxies/GLOBAL"),
+        Method::PUT,
+        json!({"name":"upstream"}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    set_mode("global").await;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    let global_bytes = proxy_bytes(meter).await;
+    assert!(global_bytes > rule_bytes);
+
+    // Loading a missing file during reload uses the still-active GLOBAL.
+    reload("").await;
+    assert!(proxy_bytes(meter).await > global_bytes);
+    // The new runtime is in rule mode. A named outbound overrides REJECT
+    // on the redirect, and overrides direct mode on the following update.
+    reload("#_clash_outbound=upstream").await;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    let before = proxy_bytes(meter).await;
+    set_mode("direct").await;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    assert!(proxy_bytes(meter).await > before);
+
+    reload("#_clash_outbound=missing").await;
+    let error =
+        request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert!(
+        String::from_utf8_lossy(&error).contains("outbound 'missing' not found")
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -72,18 +230,9 @@ rule-providers:
     type: inline
     behavior: classical
     payload: ['GEOSITE,TST', 'GEOIP,CN,no-resolve']
-rules: ['RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
+rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
     );
-    let _clash = common::ClashInstance::start(
-        Options {
-            config: Config::Str(config),
-            cwd: Some(cwd.path().display().to_string()),
-            config_path: None,
-            rt: None,
-            log_file: None,
-        },
-        vec![port],
-    )?;
+    let _clash = start_instance(config, cwd.path(), vec![port])?;
     let api = format!("http://127.0.0.1:{port}");
     let update = format!("{api}/configs/geo");
     assert!(matches(&api, "old.sample").await);

@@ -82,6 +82,26 @@ impl Dispatcher {
         *self.mode.read().await
     }
 
+    /// Dial a connection originating in the core using the active routing
+    /// policy.
+    pub(crate) async fn connect_internal(
+        &self,
+        mut sess: Session,
+    ) -> std::io::Result<super::BoxedInstrumentedStream> {
+        let (_, handler, _) = select_outbound(
+            &mut sess,
+            self.get_mode().await,
+            &self.router,
+            &self.outbound_manager,
+            None,
+        )
+        .await
+        .ok_or_else(|| {
+            std::io::Error::other("no outbound for internal connection")
+        })?;
+        handler.connect_stream(&sess, self.resolver.clone()).await
+    }
+
     #[instrument(skip(self, sess, lhs))]
     pub async fn dispatch_stream(&self, sess: Session, lhs: Box<dyn ProxyStream>) {
         self.dispatch_stream_to(sess, lhs, None).await;

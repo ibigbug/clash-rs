@@ -162,7 +162,7 @@ pub async fn download_to_temp(
                 .into());
             }
             max_redirects -= 1;
-            url = location.to_string();
+            url = url::Url::parse(url_no_fragment)?.join(location)?.into();
             continue;
         }
 
