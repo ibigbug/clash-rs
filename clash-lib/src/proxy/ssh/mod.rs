@@ -649,10 +649,7 @@ mod e2e {
             docker_runner::{
                 DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
             },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-                wait_for_tcp,
-            },
+            docker_utils::{alloc_port, clash_process_e2e_throughput, wait_for_tcp},
         },
         tests::initialize,
     };
@@ -808,13 +805,11 @@ rules:
             port = SSH_PORT,
             password = PASSWORD,
         );
-        let binary = find_clash_rs_binary();
 
         // Keep temp_dir alive until after the test
         let result = container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ssh-password",
                     socks_port,
@@ -839,15 +834,12 @@ rules:
         let test_config_dir = config_helper::test_config_base_dir();
         let temp_dir = prepare_ssh_config_dir(&test_config_dir).await?;
         let ssh_config_tmp_path = temp_dir.path().join("ssh");
-        // The container's init re-owns everything under the mounted config
-        // dir, so read the client key from a copy outside of it.
-        let private_key_path = temp_dir.path().join("client_ed25519");
-        tokio::fs::copy(
+        // Read before the container changes ownership. Both cores accept an
+        // inline key, including Mihomo with its isolated config directory.
+        let private_key = tokio::fs::read_to_string(
             ssh_config_tmp_path.join(".ssh").join("test_ed25519"),
-            &private_key_path,
         )
         .await?;
-        let private_key_path = private_key_path.to_str().unwrap().to_owned();
 
         let container = get_ssh_runner(ssh_config_tmp_path).await?;
         let server = container
@@ -875,7 +867,7 @@ proxies:
     server: {server}
     port: {port}
     username: linuxserver.io
-    private-key: "{private_key_path}"
+    private-key: {private_key}
 rules:
   - MATCH,proxy
 "#,
@@ -883,15 +875,13 @@ rules:
             mmdb = mmdb,
             server = server,
             port = SSH_PORT,
-            private_key_path = private_key_path,
+            private_key = serde_json::to_string(&private_key)?,
         );
-        let binary = find_clash_rs_binary();
 
         // Keep temp_dir alive until after the test
         let result = container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ssh-ed25519",
                     socks_port,

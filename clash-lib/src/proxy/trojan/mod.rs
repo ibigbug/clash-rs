@@ -463,7 +463,6 @@ mod e2e {
             },
             docker_utils::{
                 E2E_NETEM_PAYLOAD_BYTES, alloc_port, clash_process_e2e_throughput,
-                find_clash_rs_binary,
             },
         },
         tests::initialize,
@@ -614,12 +613,10 @@ rules:
 
         let extra = r#"    tls: true"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "trojan-tcp",
                     socks_port,
@@ -646,12 +643,10 @@ rules:
 
         let extra = r#"    tls: true"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "trojan-tcp-netem",
                     socks_port,
@@ -682,12 +677,10 @@ rules:
       headers:
         Host: example.org"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "trojan-ws",
                     socks_port,
@@ -716,12 +709,10 @@ rules:
     grpc-opts:
       grpc-service-name: example"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "trojan-grpc",
                     socks_port,

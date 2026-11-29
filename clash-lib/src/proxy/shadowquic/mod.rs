@@ -436,7 +436,6 @@ mod e2e {
             },
             docker_utils::{
                 E2E_NETEM_PAYLOAD_BYTES, alloc_port, clash_process_e2e_throughput,
-                find_clash_rs_binary,
             },
         },
         tests::initialize,
@@ -523,7 +522,8 @@ proxies:
     port: {port}
     password: "12345678"
     username: "87654321"
-    server-name: echo.free.beeceptor.com
+    server-name: &sni echo.free.beeceptor.com
+    sni: *sni
     alpn:
       - h3
     zero-rtt: true
@@ -535,12 +535,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "shadowquic-plain",
                     socks_port,
@@ -584,7 +582,8 @@ proxies:
     port: {port}
     password: "12345678"
     username: "87654321"
-    server-name: echo.free.beeceptor.com
+    server-name: &sni echo.free.beeceptor.com
+    sni: *sni
     alpn:
       - h3
     zero-rtt: true
@@ -596,12 +595,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "shadowquic-plain-netem",
                     socks_port,
@@ -659,11 +656,13 @@ proxies:
     port: {port}
     password: "12345678"
     username: "87654321"
-    server-name: echo.free.beeceptor.com
+    server-name: &sni echo.free.beeceptor.com
+    sni: *sni
     alpn:
       - h3
     zero-rtt: true
     over-stream: true
+    udp-over-stream: true
 rules:
   - MATCH,proxy
 "#,
@@ -672,12 +671,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "shadowquic-over-stream",
                     socks_port,

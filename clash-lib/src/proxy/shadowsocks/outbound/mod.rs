@@ -565,7 +565,6 @@ mod e2e {
             },
             docker_utils::{
                 E2E_NETEM_PAYLOAD_BYTES, alloc_port, clash_process_e2e_throughput,
-                find_clash_rs_binary,
             },
         },
         tests::initialize,
@@ -741,12 +740,10 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
         let config = ss_base_config(&server, container_port, socks_port, "");
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-plain",
                     socks_port,
@@ -772,12 +769,10 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
         let config = ss_base_config(&server, container_port, socks_port, "");
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-plain-netem",
                     socks_port,
@@ -819,7 +814,6 @@ rules:
       mode: http
       host: www.bing.com"#;
         let config = ss_base_config(&server, obfs_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);
@@ -827,7 +821,6 @@ rules:
         chained
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-obfs-http",
                     socks_port,
@@ -869,7 +862,6 @@ rules:
       mode: tls
       host: www.bing.com"#;
         let config = ss_base_config(&server, obfs_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);
@@ -877,7 +869,6 @@ rules:
         chained
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-obfs-tls",
                     socks_port,
@@ -905,17 +896,16 @@ rules:
         let plugin_yaml = r#"    plugin: v2ray-plugin
     plugin-opts:
       mode: websocket
+      mux: false
       tls: true
       host: example.org
       skip-cert-verify: true
       path: /"#;
         let config = ss_base_config(&server, ss_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-v2ray-plugin-ws-tls",
                     socks_port,
@@ -955,7 +945,6 @@ rules:
       password: password
       version: 3"#;
         let config = ss_base_config(&server, stls_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);
@@ -963,7 +952,6 @@ rules:
         chained
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "ss-shadow-tls-v3",
                     socks_port,

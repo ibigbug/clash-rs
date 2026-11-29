@@ -5,6 +5,7 @@ Usage:
     python3 bench/format_throughput.py results.json [--output comment.md]
 
 Each line of results.json must be a JSON object with:
+    core                – "clash-rs" or "mihomo" (legacy rows default to "clash-rs")
     label               – test name in "<protocol>-<transport>" format (e.g. "trojan-ws")
     upload_mbps         – upload throughput in Mbps (median across runs)
     download_mbps       – download throughput in Mbps (median across runs)
@@ -22,6 +23,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from itertools import groupby
 
 # Display name and canonical sort order for each protocol prefix.
 PROTOCOL_META = {
@@ -92,19 +94,85 @@ def fmt_mbps(value: float, stdev: float) -> str:
     return f"{value:.1f}"
 
 
-def render_table(rows: list, lines: list) -> None:
-    lines += [
-        "| Transport | Payload | Runs | Upload Mbps (±σ) | Download Mbps (±σ) |",
-        "|-----------|---------|:----:|:----------------:|:------------------:|",
-    ]
-    for r in rows:
-        _, transport = split_label(r.get("label", "?"))
-        payload_mb = r.get("total_bytes", 0) // (1024 * 1024)
-        runs = r.get("runs", 1)
-        upload = fmt_mbps(r.get("upload_mbps", 0.0), r.get("upload_stdev_mbps", 0.0))
-        download = fmt_mbps(r.get("download_mbps", 0.0), r.get("download_stdev_mbps", 0.0))
-        lines.append(f"| `{transport}` | {payload_mb} MB | {runs} | {upload} | {download} |")
-    lines.append("")
+def pair_results(rows):
+    pairs = defaultdict(dict)
+    for row in rows:
+        key = (row["label"], row["total_bytes"], row.get("runs", 1), row.get("netem"))
+        core = row.get("core", "clash-rs")
+        # Before core tagging, the harness divided bytes by 2**20 and
+        # recorded Mibit/s in the *_mbps fields. Normalize those archives.
+        if "core" not in row:
+            row = {k: v * (2**20 / 1_000_000) if k.endswith("_mbps") else v
+                   for k, v in row.items()}
+        if core not in ("clash-rs", "mihomo") or core in pairs[key]:
+            raise ValueError(f"Unexpected or duplicate core {core!r} for {key!r}")
+        pairs[key][core] = row
+    return pairs
+
+
+def direction_cells(pair, direction, comparison):
+    metric = f"{direction}_mbps"
+    cores = ("clash-rs", "mihomo") if comparison else ("clash-rs",)
+    cells = []
+    for core in cores:
+        row = pair.get(core)
+        cells.append(fmt_mbps(row[metric], row.get(f"{direction}_stdev_mbps", 0))
+                     if row else "—")
+    if comparison:
+        baseline = pair.get("mihomo", {}).get(metric, 0)
+        ratio = "—"
+        if "clash-rs" in pair and baseline > 0:
+            ratio = f"{pair['clash-rs'][metric] / baseline:.2f}×"
+        cells.append(ratio)
+    return cells
+
+
+def render_results(pairs, mihomo_version=None, clash_revision=None):
+    comparison = mihomo_version is not None or any("mihomo" in pair for pair in pairs.values())
+    lines = ["## 📊 Proxy Throughput Results", ""]
+    header = ["Transport", "Payload", "Runs"]
+    if comparison:
+        reference = f"Mihomo {mihomo_version}" if mihomo_version else "Mihomo"
+        candidate = f"ClashRS `{clash_revision}`" if clash_revision else "ClashRS"
+        lines += [
+            f"**{candidate} vs {reference}** · Mbps, median ± sample standard deviation.",
+            "Ratios are ClashRS / Mihomo. Above 1× means ClashRS was faster. "
+            "A dash means no comparable measurement is available.", "",
+        ]
+        header += ["ClashRS Upload", "Mihomo Upload", "Upload Ratio",
+                   "ClashRS Download", "Mihomo Download", "Download Ratio"]
+    else:
+        header += ["Upload Mbps (±σ)", "Download Mbps (±σ)"]
+
+    def sort_key(key):
+        label, size, runs, netem = key
+        proto, transport = split_label(label)
+        return (is_netem(label) or bool(netem), PROTOCOL_META.get(proto, ("", 99))[1],
+                proto, TRANSPORT_ORDER.get(normalize_transport(transport), 99),
+                transport, size, runs, netem or "")
+
+    if not pairs:
+        lines.append("_No results recorded._")
+    keys = sorted(pairs, key=sort_key)
+    for impaired, section in groupby(keys, key=lambda k: is_netem(k[0]) or bool(k[3])):
+        if impaired:
+            lines += ["### Netem Tests (50 ms delay, 1% packet loss)", ""]
+        for proto, variants in groupby(section, key=lambda k: split_label(k[0])[0]):
+            title = PROTOCOL_META.get(proto, (proto.upper(), 99))[0]
+            lines += [f"{'####' if impaired else '###'} {title}", "",
+                      "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+            for key in variants:
+                label, size, runs, _ = key
+                _, transport = split_label(label)
+                cells = [f"`{transport}`", f"{size / (1024 * 1024):g} MiB", str(runs)]
+                cells += direction_cells(pairs[key], "upload", comparison)
+                cells += direction_cells(pairs[key], "download", comparison)
+                lines.append("| " + " | ".join(cells) + " |")
+            lines.append("")
+    if comparison and pairs:
+        complete = sum(len(pair) == 2 for pair in pairs.values())
+        lines.append(f"Paired results for {complete} of {len(pairs)} recorded variants.")
+    return "\n".join(lines) + "\n"
 
 
 def main() -> None:
@@ -113,10 +181,14 @@ def main() -> None:
     parser.add_argument("--output", "-o", help="Write markdown to this file (default: stdout)")
     parser.add_argument("--run-url", help="URL to the GitHub Actions workflow run")
     parser.add_argument("--env-json", help="JSON string with test environment info")
+    parser.add_argument("--compare-mihomo", metavar="VERSION",
+                        help="Show both cores even if one produced no measurements")
+    parser.add_argument("--clash-revision", help="Git revision of the measured ClashRS checkout")
     args = parser.parse_args()
 
     rows = []
-    with open(args.results) as f:
+    invalid_json = False
+    with open(args.results, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -124,60 +196,11 @@ def main() -> None:
             try:
                 rows.append(json.loads(line))
             except json.JSONDecodeError as e:
+                invalid_json = True
                 print(f"Warning: skipping invalid JSON line: {e}", file=sys.stderr)
 
-    if not rows:
-        md = "## 📊 Proxy Throughput Results\n\n_No results recorded._\n"
-    else:
-        normal_rows = [r for r in rows if not is_netem(r.get("label", ""))]
-        netem_rows = [r for r in rows if is_netem(r.get("label", ""))]
-
-        # Group by protocol
-        def group_by_proto(row_list: list) -> dict[str, list]:
-            groups: dict[str, list] = defaultdict(list)
-            for r in row_list:
-                proto, _ = split_label(r.get("label", "?"))
-                groups[proto].append(r)
-            return groups
-
-        # Sort protocols by canonical order, unknowns at end alphabetically
-        def proto_sort_key(p: str) -> tuple:
-            meta = PROTOCOL_META.get(p)
-            return (0, meta[1], p) if meta else (1, 999, p)
-
-        lines = ["## 📊 Proxy Throughput Results", ""]
-
-        # Normal results
-        groups = group_by_proto(normal_rows)
-        total = 0
-        for proto in sorted(groups, key=proto_sort_key):
-            display_name, _ = PROTOCOL_META.get(proto, (proto.upper(), 99))
-            proto_rows = sorted(groups[proto], key=lambda r: (TRANSPORT_ORDER.get(normalize_transport(split_label(r.get("label", ""))[1]), 99), split_label(r.get("label", ""))[1]))
-            total += len(proto_rows)
-
-            lines += [f"### {display_name}", ""]
-            render_table(proto_rows, lines)
-
-        # Netem results in a separate section
-        if netem_rows:
-            lines += [
-                "### Netem Tests (50 ms delay, 1% packet loss)",
-                "",
-            ]
-            netem_groups = group_by_proto(netem_rows)
-            for proto in sorted(netem_groups, key=proto_sort_key):
-                display_name, _ = PROTOCOL_META.get(proto, (proto.upper(), 99))
-                proto_rows = sorted(netem_groups[proto], key=lambda r: (TRANSPORT_ORDER.get(normalize_transport(split_label(r.get("label", ""))[1]), 99), split_label(r.get("label", ""))[1]))
-                total += len(proto_rows)
-                lines += [f"#### {display_name}", ""]
-                render_table(proto_rows, lines)
-
-        lines.append(
-            f"_Ran {total} variant(s) in parallel; each direction transfers the full payload._"
-        )
-        lines.append("")
-
-        md = "\n".join(lines)
+    pairs = pair_results(rows)
+    md = render_results(pairs, args.compare_mihomo, args.clash_revision)
 
     # Append environment info table if provided
     if args.env_json:
@@ -210,11 +233,13 @@ def main() -> None:
         md = md.rstrip("\n") + f"\n\n[📎 View full workflow run and download artifacts]({args.run_url})\n"
 
     if args.output:
-        with open(args.output, "w") as f:
+        with open(args.output, "w", encoding="utf-8") as f:
             f.write(md)
         print(f"Written to {args.output}")
     else:
         print(md)
+    if args.compare_mihomo and (invalid_json or not pairs or any(len(pair) != 2 for pair in pairs.values())):
+        sys.exit("Incomplete throughput comparison. See the per-core logs.")
 
 
 if __name__ == "__main__":

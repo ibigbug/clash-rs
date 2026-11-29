@@ -56,6 +56,7 @@ pub fn alloc_port() -> u16 {
 #[cfg(throughput_test)]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThroughputResult {
+    pub core: &'static str,
     pub label: String,
     pub upload_mbps: f64,         // median across runs
     pub download_mbps: f64,       // median across runs
@@ -110,20 +111,28 @@ fn stdev_mbps(samples: &[std::time::Duration], mb: f64) -> f64 {
 
 // ── find_clash_rs_binary
 // ──────────────────────────────────────────────────────
-/// Locate the clash-rs binary.  Prefers the debug build (faster iteration) and
-/// falls back to the release build.  Panics if neither exists.
+/// Use the same Cargo target directory and profile as the running test.
 #[cfg(throughput_test)]
-pub fn find_clash_rs_binary() -> std::path::PathBuf {
-    let root = config_helper::root_dir();
-    let debug = root.join("target/debug/clash-rs");
-    let release = root.join("target/release/clash-rs");
-    if debug.exists() {
-        debug
-    } else if release.exists() {
-        release
-    } else {
-        panic!("clash-rs binary not found — run `cargo build -p clash-rs` first")
+fn find_clash_rs_binary() -> anyhow::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let profile = exe.ancestors().nth(2).ok_or_else(|| {
+        anyhow!(
+            "cannot locate the Cargo profile directory for {}",
+            exe.display()
+        )
+    })?;
+    let name = format!("clash-rs{}", std::env::consts::EXE_SUFFIX);
+    let binary = profile.join(&name);
+    if binary.is_file() {
+        return Ok(binary);
     }
+    // Keep supporting local runs where only the other profile was built.
+    let target = config_helper::root_dir().join("target");
+    ["debug", "release"]
+        .iter()
+        .map(|p| target.join(p).join(&name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| anyhow!("build the clash-rs binary at {}", binary.display()))
 }
 
 pub mod config_helper;
@@ -722,8 +731,8 @@ fn bypassed_proxy(peer: std::net::IpAddr, dest: &str) -> bool {
     peer.is_loopback() || dest.parse::<std::net::IpAddr>().is_ok_and(|d| d == peer)
 }
 
-/// Start clash-rs as a subprocess with `config_yaml`, then run a full-stack
-/// upload+download throughput test through its SOCKS5 inbound.
+/// Measure clash-rs (or the binary in `THROUGHPUT_MIHOMO_BIN`) through its
+/// SOCKS5 inbound with the same configuration and traffic generator.
 ///
 /// The echo server is bound locally on `echo_port`; the SOCKS5 CONNECT target
 /// is resolved using `destination_list(gateway_ip)` so docker containers can
@@ -735,7 +744,6 @@ fn bypassed_proxy(peer: std::net::IpAddr, dest: &str) -> bool {
 /// CI collection.
 #[cfg(all(docker_test, throughput_test))]
 pub async fn clash_process_e2e_throughput(
-    binary: &std::path::Path,
     config_yaml: &str,
     label: &str,
     socks_port: u16,
@@ -745,36 +753,28 @@ pub async fn clash_process_e2e_throughput(
 ) -> anyhow::Result<ThroughputResult> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // --- write config to a temp file ---
-    // Keep `cfg_file` alive for the entire function: Rust's async generator
-    // drops unused locals before the first `.await`, so if we only used
-    // `cfg_file` to obtain `cfg_path` the file would be deleted before
-    // clash-rs finishes reading it (a race that surfaces under load when the
-    // child process starts slowly).
-    let mut cfg_file = tempfile::NamedTempFile::new()?;
-    std::io::Write::write_all(&mut cfg_file, config_yaml.as_bytes())?;
-    let cfg_path = cfg_file.path().to_owned();
-
-    // --- spawn clash-rs subprocess ---
-    // Compatibility mode auto-sets `geosite = "geosite.dat"` which triggers a
-    // network download on CI when the file is absent, causing concurrent
-    // clash-rs instances to race-write the same file and corrupt it
-    // ("geosite decode failed: buffer underflow"). Tests set all required
-    // config values explicitly, so compatibility mode is not needed — and
-    // since the binary now defaults `--compatibility` to false, we just omit
-    // the flag entirely.
-    let mut child = tokio::process::Command::new(binary)
-        .arg("-c")
-        .arg(&cfg_path)
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.yaml");
+    std::fs::write(&config, config_yaml)?;
+    let (core, mut command) = match std::env::var_os("THROUGHPUT_MIHOMO_BIN") {
+        Some(binary) => {
+            let mut cmd = tokio::process::Command::new(binary);
+            cmd.arg("-d").arg(dir.path()).arg("-f");
+            ("mihomo", cmd)
+        }
+        None => {
+            let mut cmd = tokio::process::Command::new(find_clash_rs_binary()?);
+            cmd.arg("-c");
+            ("clash-rs", cmd)
+        }
+    };
+    let mut child = command
+        .arg(config)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to spawn clash-rs: {e}"))?;
-
-    // Retain `cfg_file` past the first `.await` below so the temp file is
-    // not deleted before the child process opens it.
-    let _cfg_file = cfg_file;
+        .map_err(|e| anyhow!("failed to spawn {core} for {label}: {e}"))?;
 
     // --- bind echo listener once; reuse across runs ---
     let echo_listener = std::sync::Arc::new(
@@ -791,18 +791,18 @@ pub async fn clash_process_e2e_throughput(
         match child.try_wait() {
             Ok(Some(status)) => {
                 eprintln!(
-                    "[clash-rs/{label}] exited early (status: {status}) before \
-                     SOCKS port {socks_port} became ready"
+                    "[{core}/{label}] exited early (status: {status}) before SOCKS \
+                     port {socks_port} became ready"
                 );
             }
             Ok(None) => {
                 eprintln!(
-                    "[clash-rs/{label}] still running after 90s but SOCKS port \
+                    "[{core}/{label}] still running after 90s but SOCKS port \
                      {socks_port} never became ready; killing"
                 );
             }
             Err(ref e2) => {
-                eprintln!("[clash-rs/{label}] try_wait failed: {e2}");
+                eprintln!("[{core}/{label}] try_wait failed: {e2}");
             }
         }
         child.start_kill().ok();
@@ -987,15 +987,15 @@ pub async fn clash_process_e2e_throughput(
         }
 
         if dest_ok {
-            let mb = payload_bytes as f64 / 1024.0 / 1024.0;
+            let mb = payload_bytes as f64 / 1_000_000.0;
             let upload_mbps = median_mbps(&upload_samples, mb);
             let download_mbps = median_mbps(&download_samples, mb);
             let upload_stdev = stdev_mbps(&upload_samples, mb);
             let download_stdev = stdev_mbps(&download_samples, mb);
 
             tracing::info!(
-                "e2e throughput [{}] ({} MB, {} runs): upload={:.1}±{:.1} Mbps  \
-                 download={:.1}±{:.1} Mbps",
+                "e2e throughput [{core}/{}] ({} MiB, {} runs): upload={:.1}±{:.1} \
+                 Mbps  download={:.1}±{:.1} Mbps",
                 label,
                 payload_bytes / 1024 / 1024,
                 RUNS,
@@ -1007,6 +1007,7 @@ pub async fn clash_process_e2e_throughput(
 
             child.start_kill().ok();
             let result = ThroughputResult {
+                core,
                 label: label.to_owned(),
                 upload_mbps,
                 download_mbps,

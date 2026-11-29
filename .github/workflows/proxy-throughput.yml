@@ -6,6 +6,8 @@ on:
     paths:
       - "clash-lib/src/proxy/**"
       - "clash-lib/src/app/**"
+      - "bench/format_throughput.py"
+      - "bench/test_format_throughput.py"
       - ".github/workflows/proxy-throughput.yml"
   workflow_dispatch:
 
@@ -20,6 +22,7 @@ concurrency:
 env:
   RUST_LOG: "clash_lib=info"
   RUST_TOOLCHAIN: "stable"
+  MIHOMO_VERSION: v1.19.34
   THROUGHPUT_RESULTS_FILE: ${{ github.workspace }}/throughput-results.json
 
 jobs:
@@ -86,52 +89,65 @@ jobs:
           fi
           echo "$images" | sort -u | xargs -n1 docker pull
 
-      # Download once so parallel clash-rs instances don't race to fetch it
+      # Make the same GeoIP fixture available throughout the suite.
       - name: Download Country.mmdb
         run: |
           mmdb_path="clash-bin/tests/data/config/Country.mmdb"
           curl -fL https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mmdb \
             -o "$mmdb_path"
 
-      - name: Run throughput tests
+      - name: Test comparison report
+        run: python3 -m unittest discover -s bench -p test_format_throughput.py
+
+      - name: Measure ClashRS throughput
+        id: clashrs
         env:
-          # Absolute path: cargo test -p clash-lib sets the test binary's CWD
-          # to clash-lib/, so a relative path would land there instead of the
-          # workspace root.  The workflow-level env sets an absolute path.
-          THROUGHPUT_RESULTS_FILE: ${{ env.THROUGHPUT_RESULTS_FILE }}
-          RUST_LOG: ${{ env.RUST_LOG }}
-          CLASH_RS_CI: "true"
-        run: |
+          THROUGHPUT_LOG: throughput-clash-rs.log
+        run: &measure_throughput |
           set -o pipefail
-          echo "Results will be written to: ${THROUGHPUT_RESULTS_FILE}"
-          RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --release --all-features \
-            e2e_throughput \
-            -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
+          CLASH_RS_CI=true RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
+            cargo test -p clash-lib --lib --release --all-features e2e_throughput \
+            -- --test-threads=1 --nocapture 2>&1 | tee "$THROUGHPUT_LOG"
+
+      - name: Install reference Mihomo core
+        id: install_mihomo
+        if: ${{ !cancelled() && (steps.clashrs.outcome == 'success' || steps.clashrs.outcome == 'failure') }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o mihomo.gz \
+            "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
+          echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
+          gzip -dc mihomo.gz > mihomo
+          chmod +x mihomo
+          ./mihomo -v
+
+      - name: Measure Mihomo throughput
+        id: mihomo
+        if: ${{ !cancelled() && steps.install_mihomo.outcome == 'success' }}
+        env:
+          THROUGHPUT_MIHOMO_BIN: ${{ runner.temp }}/mihomo
+          THROUGHPUT_LOG: throughput-mihomo.log
+        run: *measure_throughput
 
       - name: Format results as Markdown
         if: always()
         env:
           WORKFLOW_RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MEASUREMENTS_COMPLETE: ${{ steps.clashrs.outcome == 'success' && steps.mihomo.outcome == 'success' }}
         run: |
-          results_file="${{ env.THROUGHPUT_RESULTS_FILE }}"
-          ENV_JSON=$(python3 bench/collect_env.py)
-          if [ -f "$results_file" ]; then
-            python3 bench/format_throughput.py \
-              "$results_file" \
-              --output throughput-comment.md \
-              --run-url "${WORKFLOW_RUN_URL}" \
-              --env-json "$ENV_JSON"
-            # Also write to GitHub step summary
-            cat throughput-comment.md >> $GITHUB_STEP_SUMMARY
-          else
-            echo "## 📊 Proxy Throughput Results" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "⚠️ No results file found — tests may have failed before producing output." >> $GITHUB_STEP_SUMMARY
-            echo "## 📊 Proxy Throughput Results" > throughput-comment.md
-            echo "" >> throughput-comment.md
-            echo "⚠️ No results file found — tests may have failed before producing output." >> throughput-comment.md
+          touch "$THROUGHPUT_RESULTS_FILE"
+          status=0
+          python3 bench/format_throughput.py "$THROUGHPUT_RESULTS_FILE" \
+            --output throughput-comment.md \
+            --run-url "$WORKFLOW_RUN_URL" \
+            --env-json "$(python3 bench/collect_env.py)" \
+            --clash-revision "$(git rev-parse --short HEAD)" \
+            --compare-mihomo "$MIHOMO_VERSION" || status=$?
+          if [ "$MEASUREMENTS_COMPLETE" != true ]; then
+            echo -e '\n⚠️ Measurement did not complete successfully. See the per-core logs for failed cases.' >> throughput-comment.md
           fi
+          cat throughput-comment.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload result artifacts
         uses: actions/upload-artifact@v7
@@ -141,7 +157,8 @@ jobs:
           path: |
             ${{ env.THROUGHPUT_RESULTS_FILE }}
             throughput-comment.md
-            throughput-test.log
+            throughput-clash-rs.log
+            throughput-mihomo.log
           retention-days: 90
 
       - name: Post PR comment

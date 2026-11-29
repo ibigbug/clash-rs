@@ -544,9 +544,7 @@ mod e2e {
             docker_runner::{
                 DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
             },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
+            docker_utils::{alloc_port, clash_process_e2e_throughput},
         },
         tests::initialize,
     };
@@ -739,12 +737,10 @@ rules:
         let gateway_ip = container.docker_gateway_ip();
 
         let config = base_config(&server, CONTAINER_PORT, socks_port, "");
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vmess-tcp",
                     socks_port,
@@ -771,12 +767,10 @@ rules:
         let extra = r#"    tls: true
     skip-cert-verify: true"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vmess-tcp-tls",
                     socks_port,
@@ -808,12 +802,10 @@ rules:
       headers:
         Host: example.org"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vmess-ws",
                     socks_port,
@@ -843,12 +835,10 @@ rules:
     grpc-opts:
       grpc-service-name: "example!""#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vmess-grpc",
                     socks_port,
@@ -880,12 +870,10 @@ rules:
         - example.org
       path: /test"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vmess-h2",
                     socks_port,

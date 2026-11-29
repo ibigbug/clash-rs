@@ -4,8 +4,8 @@
 
 Each supported proxy protocol and transport combination has an automated
 end-to-end throughput test. Tests run against real Docker containers running
-the proxy server and measure actual upload and download throughput through the
-full clash-rs pipeline (outbound handler → proxy server → echo server).
+the proxy server. CI measures the ClashRS and Mihomo client cores with the
+same server fixtures, SOCKS5 client, payload and timing code.
 
 ### Architecture
 
@@ -14,7 +14,7 @@ full clash-rs pipeline (outbound handler → proxy server → echo server).
 │ test process                                         │
 │                                                      │
 │  ┌─────────────┐   SOCKS5   ┌──────────────────┐    │
-│  │ test client ├───────────►│ clash-rs process │    │
+│  │ test client ├───────────►│ core under test  │    │
 │  └─────────────┘            └────────┬─────────┘    │
 │         ▲                            │ proxy proto   │
 │         │ download                   ▼               │
@@ -26,7 +26,7 @@ full clash-rs pipeline (outbound handler → proxy server → echo server).
 ```
 
 The echo server is a local Tokio TCP listener. The proxy server runs in a
-Docker container. clash-rs is spawned as a subprocess with a SOCKS5 inbound.
+Docker container. The selected core runs as a subprocess with a SOCKS5 inbound.
 
 ### Measurement accuracy
 
@@ -62,41 +62,27 @@ No changes are needed to the proxy server Docker images.
 ### Running locally
 
 ```bash
-# build first (tests use the debug binary)
-cargo build -p clash-rs --all-features
+# From the repo root on Linux, with Docker running
+cargo build --release --bin clash-rs
+export RUSTFLAGS="--cfg docker_test --cfg throughput_test"
+export THROUGHPUT_RESULTS_FILE="$(mktemp)"
 
-# run all throughput tests for one protocol (e.g. tuic)
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  --test-threads=1 -- throughput_tuic
-
-# run every throughput test
-RUSTFLAGS="--cfg throughput_test" \
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  -- --test-threads=1 throughput
-
-# collect results to a JSON-lines file
-THROUGHPUT_RESULTS_FILE=results.jsonl \
-RUSTFLAGS="--cfg throughput_test" \
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  -- --test-threads=1 throughput
-
-# format results into Markdown tables
-python3 bench/format_throughput.py results.jsonl
+# Use the same filter in both runs (e.g. e2e_throughput_tuic for TUIC only)
+cargo test -p clash-lib --lib --release --all-features e2e_throughput -- --test-threads=1
+THROUGHPUT_MIHOMO_BIN=/absolute/path/to/mihomo \
+  cargo test -p clash-lib --lib --release --all-features e2e_throughput -- --test-threads=1
+python3 bench/format_throughput.py "$THROUGHPUT_RESULTS_FILE"
 ```
-
-> **Note:** tests are gated on `#[cfg(all(test, docker_test, throughput_test))]`.
-> Pass `--cfg throughput_test` via `RUSTFLAGS` (e.g. `RUSTFLAGS="--cfg throughput_test"`) to enable them — `cargo test` does not accept `--cfg` directly.
 
 ### CI workflow
 
-The workflow (`.github/workflows/proxy-throughput.yml`) triggers on PRs that
-touch proxy or transport code. It:
-
-1. Pre-pulls all required Docker images
-2. Builds clash-rs in debug mode
-3. Runs all throughput tests (including netem variants)
-4. Collects `THROUGHPUT_RESULTS_FILE` output
-5. Posts grouped per-protocol Markdown tables as a PR comment
+The workflow (`.github/workflows/proxy-throughput.yml`) builds ClashRS in
+release mode and verifies the pinned Linux amd64 Mihomo release against its
+SHA-256 checksum. Each core runs the enabled variants sequentially on the
+same runner, including netem cases. Each pass starts fresh proxy containers.
+The Actions summary and PR comment show each core's median and sample standard
+deviation in Mbps (10⁶ bits/s) and separate ClashRS/Mihomo ratios for upload
+and download. The artifact includes the JSON lines and a log for each core.
 
 ### Result format
 
@@ -104,6 +90,7 @@ Each completed test appends one JSON line to `THROUGHPUT_RESULTS_FILE`:
 
 ```json
 {
+  "core": "clash-rs",
   "label": "tuic-bbr",
   "upload_mbps": 9823.4,
   "download_mbps": 8901.2,
@@ -117,7 +104,10 @@ Each completed test appends one JSON line to `THROUGHPUT_RESULTS_FILE`:
 
 `format_throughput.py` groups results by protocol (first hyphen-delimited
 segment of the label) and renders one Markdown table per protocol, plus a
-separate **Netem Tests** section for labels ending in `-netem`.
+separate **Netem Tests** section for labels ending in `-netem`. The comparison
+pairs rows by label, payload, run count and netem settings. A missing peer is
+shown as a dash and CI flags the incomplete run. Files from older ClashRS-only
+runs can still be rendered.
 
 ### Adding a new test
 
@@ -134,14 +124,13 @@ async fn e2e_throughput_my_proto_tcp() -> anyhow::Result<()> {
     let container = get_my_proto_runner().await?;
     let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
     let gateway_ip = container.docker_gateway_ip();
-    let binary = find_clash_rs_binary();
     let config = format!(r#"
 socks-port: {socks_port}
 ...
 "#);
     container.run_and_cleanup(async move {
         clash_process_e2e_throughput(
-            &binary, &config, "my-proto-tcp",
+            &config, "my-proto-tcp",
             socks_port, echo_port, gateway_ip, E2E_PAYLOAD_BYTES,
         ).await.map(|_| ())
     }).await

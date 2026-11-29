@@ -512,9 +512,7 @@ mod e2e {
             docker_runner::{
                 DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
             },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
+            docker_utils::{alloc_port, clash_process_e2e_throughput},
         },
         tests::initialize,
     };
@@ -694,12 +692,10 @@ rules:
             port = CONTAINER_PORT,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vless-ws",
                     socks_port,
@@ -755,12 +751,10 @@ rules:
             port = CONTAINER_PORT,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vless-tcp",
                     socks_port,
@@ -819,12 +813,10 @@ rules:
             port = CONTAINER_PORT_XRAY,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vless-grpc",
                     socks_port,
@@ -885,12 +877,10 @@ rules:
             port = CONTAINER_PORT_XRAY,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "vless-h2",
                     socks_port,

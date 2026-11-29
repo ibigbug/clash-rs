@@ -808,7 +808,6 @@ mod e2e {
             },
             docker_utils::{
                 E2E_NETEM_PAYLOAD_BYTES, alloc_port, clash_process_e2e_throughput,
-                find_clash_rs_binary,
             },
         },
         tests::initialize,
@@ -916,12 +915,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "hysteria2-plain",
                     socks_port,
@@ -974,12 +971,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "hysteria2-plain-netem",
                     socks_port,
@@ -1034,12 +1029,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "hysteria2-salamander",
                     socks_port,

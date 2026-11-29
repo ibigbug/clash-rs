@@ -968,9 +968,7 @@ mod e2e {
             docker_runner::{
                 DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
             },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
+            docker_utils::{alloc_port, clash_process_e2e_throughput},
         },
         tests::initialize,
     };
@@ -1058,12 +1056,10 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
                 clash_process_e2e_throughput(
-                    &binary,
                     &config,
                     "anytls-tls",
                     socks_port,
