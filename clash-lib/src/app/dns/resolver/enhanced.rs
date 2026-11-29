@@ -34,6 +34,25 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{debug, error, instrument, trace, warn};
 
+struct ResponseCacheState {
+    entries: hickory_resolver::ResponseCache,
+    capacity: u64,
+    generation: u64,
+}
+
+impl ResponseCacheState {
+    fn new(capacity: u64) -> Self {
+        Self {
+            entries: hickory_resolver::ResponseCache::new(
+                capacity,
+                Default::default(),
+            ),
+            capacity,
+            generation: 0,
+        }
+    }
+}
+
 pub struct EnhancedResolver {
     ipv6: AtomicBool,
     hosts: Option<trie::StringTrie<net::IpAddr>>,
@@ -43,7 +62,7 @@ pub struct EnhancedResolver {
     fallback_domain_filters: Option<Vec<Box<dyn FallbackDomainFilter>>>,
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
-    lru_cache: Option<std::sync::RwLock<(hickory_resolver::ResponseCache, u64)>>,
+    lru_cache: Option<std::sync::RwLock<ResponseCacheState>>,
     policy: Option<trie::StringTrie<Vec<ThreadSafeDNSClient>>>,
 
     proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
@@ -264,13 +283,7 @@ impl EnhancedResolver {
             } else {
                 None
             },
-            lru_cache: Some(std::sync::RwLock::new((
-                hickory_resolver::ResponseCache::new(
-                    1024,
-                    hickory_resolver::TtlConfig::default(),
-                ),
-                1024,
-            ))),
+            lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
             policy: if !cfg.nameserver_policy.is_empty() {
                 let mut p = trie::StringTrie::new();
                 for (domain, ns) in &cfg.nameserver_policy {
@@ -411,30 +424,36 @@ impl EnhancedResolver {
 
         trace!(q = q.to_string(), "start");
 
-        // Cache hit — return early
-        if let Some(lru_lock) = &self.lru_cache
+        let cache_generation = if let Some(lru_lock) = &self.lru_cache
             && let Ok(guard) = lru_lock.read()
-            && let Some(Ok(cached)) = guard.0.get(q, Instant::now()).map(|c| {
-                c.inspect_err(|x| warn!("failed to get cached message: {}", x))
-            })
         {
-            trace!(
-                q = q.to_string(),
-                "cache hit for DNS query, returning cached response",
-            );
-            let mut reply = build_dns_response_message(message, true, false);
-            reply.add_answers(cached.answers.iter().cloned());
-            return Ok(reply);
-        }
+            if let Some(Ok(cached)) = guard.entries.get(q, Instant::now()).map(|c| {
+                c.inspect_err(|x| warn!("failed to get cached message: {}", x))
+            }) {
+                trace!(
+                    q = q.to_string(),
+                    "cache hit for DNS query, returning cached response",
+                );
+                let mut reply = build_dns_response_message(message, true, false);
+                reply.add_answers(cached.answers.iter().cloned());
+                return Ok(reply);
+            }
+            Some(guard.generation)
+        } else {
+            None
+        };
 
         trace!(q = q.to_string(), "querying resolver");
-        let res = self.exchange_no_cache(message).await.map(|mut r| {
-            if let Some(edns) = r.edns.as_mut() {
-                // Remove only padding options, keep everything else
-                edns.options_mut().remove(rr::rdata::opt::EdnsCode::Padding);
-            }
-            r
-        });
+        let res =
+            self.exchange_no_cache(message, cache_generation)
+                .await
+                .map(|mut r| {
+                    if let Some(edns) = r.edns.as_mut() {
+                        // Remove only padding options, keep everything else
+                        edns.options_mut().remove(rr::rdata::opt::EdnsCode::Padding);
+                    }
+                    r
+                });
         trace!(q = q.to_string(), "query completed");
         res
     }
@@ -442,6 +461,7 @@ impl EnhancedResolver {
     async fn exchange_no_cache(
         &self,
         message: &op::Message,
+        cache_generation: Option<u64>,
     ) -> anyhow::Result<op::Message> {
         let q = message.queries.first().unwrap();
 
@@ -460,6 +480,7 @@ impl EnhancedResolver {
         let rv = query.await;
 
         if let Ok(msg) = &rv
+            && let Some(generation) = cache_generation
             && let Some(lru_lock) = &self.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
@@ -472,8 +493,11 @@ impl EnhancedResolver {
                 ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified())
             }
             && let Ok(guard) = lru_lock.read()
+            && guard.generation == generation
         {
-            guard.0.insert(q.clone(), Ok(msg.clone()), Instant::now());
+            guard
+                .entries
+                .insert(q.clone(), Ok(msg.clone()), Instant::now());
         }
 
         rv
@@ -782,10 +806,11 @@ impl ClashResolver for EnhancedResolver {
         if let Some(lru_lock) = &self.lru_cache
             && let Ok(mut guard) = lru_lock.write()
         {
-            guard.0 = hickory_resolver::ResponseCache::new(
-                guard.1,
-                hickory_resolver::TtlConfig::default(),
+            guard.entries = hickory_resolver::ResponseCache::new(
+                guard.capacity,
+                Default::default(),
             );
+            guard.generation = guard.generation.wrapping_add(1);
             trace!("lru_cache cleared due to memory pressure");
         }
     }
@@ -904,13 +929,8 @@ mod tests {
 
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main.clear(); // ensure cache miss would fail deterministically
-        resolver.lru_cache = Some(std::sync::RwLock::new((
-            hickory_resolver::ResponseCache::new(
-                16,
-                hickory_resolver::TtlConfig::default(),
-            ),
-            16,
-        )));
+        resolver.lru_cache =
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
 
         let mut request = op::Message::query();
         let mut query = op::Query::new();
@@ -936,7 +956,7 @@ mod tests {
         lru_lock
             .read()
             .unwrap()
-            .0
+            .entries
             .insert(q, Ok(cached), Instant::now());
 
         let response = resolver
@@ -948,6 +968,64 @@ mod tests {
             rr::RData::A(a) => assert_eq!(a.0, ip),
             other => panic!("expected A record, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn clear_cache_during_exchange_preserves_new_response() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Debug, Default)]
+        struct Upstream {
+            calls: AtomicUsize,
+            release_first: Notify,
+        }
+
+        const OLD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const NEW: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+        #[async_trait::async_trait]
+        impl crate::dns::Client for Upstream {
+            fn id(&self) -> String {
+                "test".into()
+            }
+
+            async fn exchange(
+                &self,
+                msg: &op::Message,
+            ) -> anyhow::Result<op::Message> {
+                let ip = if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.release_first.notified().await;
+                    OLD
+                } else {
+                    NEW
+                };
+                let mut response =
+                    op::Message::response(msg.metadata.id, op::OpCode::Query);
+                response.add_answer(rr::Record::from_rdata(
+                    msg.queries[0].name().clone(),
+                    60,
+                    rr::RData::A(rr::rdata::A(ip)),
+                ));
+                Ok(response)
+            }
+        }
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        let upstream = Arc::new(Upstream::default());
+        resolver.main = vec![upstream.clone()];
+        resolver.lru_cache =
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+
+        let lookup = || resolver.resolve_v4("cache.test.", false);
+        let mut old_query = std::pin::pin!(lookup());
+        assert!(futures::poll!(&mut old_query).is_pending());
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
+        resolver.clear_cache().await;
+        assert_eq!(lookup().await.unwrap(), Some(NEW));
+        upstream.release_first.notify_one();
+        assert_eq!(old_query.await.unwrap(), Some(OLD));
+        assert_eq!(lookup().await.unwrap(), Some(NEW));
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
