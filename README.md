@@ -143,8 +143,6 @@ Options:
 
 In compatibility mode, ClashRS resolves relative GeoData paths against `-d` (the working directory if omitted). When the configuration omits `mmdb` or `geosite`, it uses `Country.mmdb` or `geosite.dat`, respectively. The same defaults apply on reload.
 
-Use the controller's `POST /configs/geo` (also available as `POST /upgrade/geo`) to refresh the configured `mmdb`, `geosite` and `asn-mmdb` without restarting ClashRS. Each uses its corresponding `*-download-url`. With no GeoSite URL override, manual updates fetch the latest Loyalsoldier release. A `204` response means the validated databases and active rules have switched. If an update fails, the controller returns an error with a JSON `message` and continues serving the previous databases.
-
 ## FFI
 
 ### Compile for apple platforms
