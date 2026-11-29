@@ -3,7 +3,11 @@ use crate::common::{
     wait_port_ready,
 };
 use bytes::{Buf, Bytes};
-use clash_lib::{Config, Options};
+use clash_lib::{
+    Config, Options,
+    app::logging::{EventCollector, setup_logging},
+    config::def::LogLevel,
+};
 use http_body_util::BodyExt;
 use std::{path::PathBuf, time::Duration};
 
@@ -311,6 +315,8 @@ proxies:
 #[tokio::test(flavor = "current_thread")]
 async fn test_config_reload_same_controller_hot_swap_immediately_available() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    // The host already owns the subscriber when Clash tries to install its own.
+    setup_logging(LogLevel::Info, EventCollector::new(vec![]), ".", None);
     let wd =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
 

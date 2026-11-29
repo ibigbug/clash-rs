@@ -93,7 +93,7 @@ static LOGGING: OnceLock<anyhow::Result<LoggingGuard>> = OnceLock::new();
 
 /// Embedders using `start` can install their own subscriber.
 pub(crate) fn manages_log_level() -> bool {
-    LOGGING.get().is_some()
+    LOGGING.get().is_some_and(Result::is_ok)
 }
 
 pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
