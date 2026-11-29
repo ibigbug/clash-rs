@@ -80,8 +80,10 @@ where
     }
 }
 
+type LogFilter = Box<dyn Layer<Registry> + Send + Sync>;
+
 struct LoggingGuard {
-    filter: reload::Handle<EnvFilter, Registry>,
+    filter: reload::Handle<LogFilter, Registry>,
     runtime_base: EnvFilter,
     _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
     #[cfg(feature = "telemetry")]
@@ -103,15 +105,9 @@ pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow!("log filter is managed by the host"))?
         .as_ref()
         .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
-    let clash = format!("clash={level}").parse()?;
-    let core = format!("clash_lib={level}").parse()?;
-    guard.filter.reload(
-        guard
-            .runtime_base
-            .clone()
-            .add_directive(clash)
-            .add_directive(core),
-    )?;
+    guard
+        .filter
+        .reload(runtime_log_filter(&guard.runtime_base, level)?)?;
     Ok(())
 }
 
@@ -245,7 +241,7 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    let (filter, filter_handle) = reload::Layer::new(filter);
+    let (filter, filter_handle) = reload::Layer::new(filter.boxed());
     let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let subscriber = subscriber.with(console_subscriber::spawn());
@@ -318,6 +314,29 @@ fn setup_logging_inner(
     })
 }
 
+fn is_core_target(target: &str) -> bool {
+    target == "clash_lib" || target.starts_with("clash_lib::")
+}
+
+fn runtime_log_filter(
+    base: &EnvFilter,
+    level: LogLevel,
+) -> anyhow::Result<LogFilter> {
+    let filter = base
+        .clone()
+        .add_directive(format!("clash={level}").parse()?)
+        .add_directive(format!("clash_lib={level}").parse()?);
+    let threshold = LevelFilter::from(level);
+    // A matching span can enable events above EnvFilter's target directive.
+    // Keep the span itself available for dependency events in the same scope.
+    let core_events = filter_fn(move |meta| {
+        !meta.is_event()
+            || !is_core_target(meta.target())
+            || *meta.level() <= threshold
+    });
+    Ok(filter.and_then(core_events).boxed())
+}
+
 fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
     // The Tokio console needs both directives at startup and after a reload.
     #[cfg(all(feature = "telemetry", tokio_unstable))]
@@ -331,7 +350,7 @@ fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)>
             let target = directive
                 .split_once(['[', '='])
                 .map_or(*directive, |(target, _)| target);
-            target != "clash_lib" && !target.starts_with("clash_lib::")
+            !is_core_target(target)
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -415,7 +434,7 @@ impl tracing::field::Visit for EventVisitor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventCollector, LogLevel, parse_log_filters};
+    use super::{EventCollector, LogLevel, parse_log_filters, runtime_log_filter};
     use tokio::sync::broadcast;
     use tracing_subscriber::{layer::SubscriberExt, registry};
 
@@ -431,6 +450,16 @@ mod tests {
         let (expected, _) = parse_log_filters(retained).unwrap();
         assert_ne!(startup.to_string(), expected.to_string());
         assert_eq!(runtime_base.to_string(), expected.to_string());
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Info).unwrap();
+        tracing::subscriber::with_default(registry().with(filter), || {
+            use tracing::{Level, event_enabled};
+            assert!(!event_enabled!(target: "clash_lib_extra", Level::TRACE));
+            let _span =
+                tracing::debug_span!(target: "hyper", "request", active = true)
+                    .entered();
+            assert!(event_enabled!(target: "clash_lib_extra", Level::TRACE));
+            assert!(!event_enabled!(target: "clash_lib::app", Level::DEBUG));
+        });
     }
 
     #[test]

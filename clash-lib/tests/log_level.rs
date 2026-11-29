@@ -6,7 +6,7 @@ use clash_lib::{
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::net::TcpListener;
+use std::{net::TcpListener, process::Command, time::Duration};
 use tokio::sync::broadcast;
 
 mod common;
@@ -21,11 +21,7 @@ async fn request(
         .uri(url)
         .method(method)
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        })
+        .body(body.to_string())
         .unwrap();
     let res = common::send_http_request(url.parse().unwrap(), req)
         .await
@@ -36,26 +32,43 @@ async fn request(
 
 async fn check_level(
     url: &str,
+    proxy: &reqwest::Client,
     events: &broadcast::Sender<LogEvent>,
     expected: &str,
 ) -> Value {
-    let body = request(url, Method::GET, Value::Null, StatusCode::OK).await;
+    let mut rx = events.subscribe();
+    let response = proxy.get(url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.bytes().await.unwrap();
     let config: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(config["log-level"], expected);
 
-    let mut rx = events.subscribe();
-    tracing::debug!(target: "clash_lib::app::dispatcher", "debug probe");
     tracing::info!(target: "clash_lib", "info probe");
     let mut debug_seen = false;
     loop {
         match rx.try_recv().unwrap().msg.as_str() {
-            "debug probe" => debug_seen = true,
+            msg if msg.starts_with("dispatching ") => debug_seen = true,
             "info probe" => break,
             _ => {}
         }
     }
-    assert_eq!(debug_seen, expected == "debug");
+    assert_eq!(
+        debug_seen,
+        expected == "debug",
+        "dispatcher debug event at {expected}"
+    );
     config
+}
+
+#[test]
+fn config_api_overrides_dispatch_stream_span() {
+    // Set RUST_LOG before the child installs its process-wide subscriber.
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "config_api_updates_running_log_filter"])
+        .env("RUST_LOG", "warn,[dispatch_stream]=trace")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 // Use a separate integration test executable because the subscriber is
@@ -64,12 +77,17 @@ async fn check_level(
 async fn config_api_updates_running_log_filter() {
     let cwd = tempfile::tempdir().unwrap();
     let path = cwd.path().join("config.yaml");
+    let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
     let port = TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    let config = format!("external-controller: 127.0.0.1:{port}\nlog-level: info\n");
+    let config = format!(
+        "external-controller: 127.0.0.1:{port}\nbind-address: \
+         127.0.0.1\nsocks-port: {proxy_port}\nlog-level: info\n"
+    );
     std::fs::write(&path, &config).unwrap();
 
     let (events, _) = broadcast::channel(256);
@@ -79,6 +97,7 @@ async fn config_api_updates_running_log_filter() {
         cwd.path().to_str().unwrap(),
         None,
     );
+    drop(proxy_listener);
     let _clash = common::ClashInstance::start(
         Options {
             config: Config::File(path.to_str().unwrap().into()),
@@ -87,10 +106,19 @@ async fn config_api_updates_running_log_filter() {
             log_file: None,
             config_path: None,
         },
-        vec![port],
+        vec![port, proxy_port],
     )
     .unwrap();
     let url = format!("http://127.0.0.1:{port}/configs");
+    let proxy = reqwest::Client::builder()
+        .proxy(
+            reqwest::Proxy::all(format!("socks5h://127.0.0.1:{proxy_port}"))
+                .unwrap(),
+        )
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
 
     // Set a known baseline even when the test runner provides RUST_LOG.
     request(
@@ -100,7 +128,10 @@ async fn config_api_updates_running_log_filter() {
         StatusCode::ACCEPTED,
     )
     .await;
-    assert_eq!(check_level(&url, &events, "info").await["mode"], "global");
+    assert_eq!(
+        check_level(&url, &proxy, &events, "info").await["mode"],
+        "global"
+    );
 
     std::fs::write(&path, config.replace("log-level: info", "log-level: debug"))
         .unwrap();
@@ -111,7 +142,8 @@ async fn config_api_updates_running_log_filter() {
         StatusCode::NO_CONTENT,
     )
     .await;
-    check_level(&url, &events, "debug").await;
+    common::wait_port_ready(proxy_port).unwrap();
+    check_level(&url, &proxy, &events, "debug").await;
 
     // The YAML parses, but the missing MMDB has no usable download URL.
     let invalid =
@@ -123,7 +155,7 @@ async fn config_api_updates_running_log_filter() {
         StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    check_level(&url, &events, "debug").await;
+    check_level(&url, &proxy, &events, "debug").await;
 
     request(
         &url,
@@ -132,5 +164,5 @@ async fn config_api_updates_running_log_filter() {
         StatusCode::ACCEPTED,
     )
     .await;
-    check_level(&url, &events, "info").await;
+    check_level(&url, &proxy, &events, "info").await;
 }
