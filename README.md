@@ -42,6 +42,8 @@ Full user documentation — including features, supported platforms, installatio
 
   In Clash Verge, select the ClashRS core and enable TUN in the TUN settings. All stack options use the same ClashRS network stack.
 
+  When using Clash Verge Service, keep configuration files and referenced assets inside the service runtime directory.
+
   For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
 
 ## 🍎 FFI (Apple Platforms)
