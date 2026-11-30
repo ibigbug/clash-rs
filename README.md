@@ -168,6 +168,7 @@ This command will generate a `clashrs.xcframework` file in the `build` directory
 ## 🤝 Contributing
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
+- [Windows TUN debugging with QEMU](.github/docs/tun-dev/README.md)
 - [Telegram User Group](https://t.me/thisisnotclash)
 
 ## ❤️ Inspired By
