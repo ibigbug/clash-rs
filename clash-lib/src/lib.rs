@@ -97,6 +97,14 @@ pub struct StartupOverrides {
 }
 
 impl StartupOverrides {
+    fn profile_cache_name(&self) -> &'static str {
+        if self.compatibility {
+            "clash-rs-cache.db"
+        } else {
+            "cache.db"
+        }
+    }
+
     fn apply(&self, config: &mut InternalConfig) {
         let general = &mut config.general;
         if let Some(ipc) = &self.controller_ipc {
@@ -348,7 +356,9 @@ async fn start_with_overrides(
     // things we need to clone before consuming config
     let controller_cfg = config.general.controller.clone();
 
-    let components = create_components(cwd.clone(), config, None).await?;
+    let cache_name = overrides.profile_cache_name();
+    let components =
+        create_components(cwd.clone(), cache_name, config, None).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
@@ -420,6 +430,7 @@ async fn start_with_overrides(
             let old_components = shared_components.read().unwrap().clone();
             let new_components = match create_components(
                 cwd_clone.clone(),
+                cache_name,
                 config,
                 Some(old_components.dispatcher.clone()),
             )
@@ -532,6 +543,7 @@ impl RuntimeComponents {
 
 async fn create_components(
     cwd: PathBuf,
+    cache_name: &str,
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
@@ -545,7 +557,7 @@ async fn create_components(
 
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::new(
-        cwd.join("cache.db").as_path().to_str().unwrap(),
+        cwd.join(cache_name).as_path().to_str().unwrap(),
         config.profile.store_selected,
     );
 
@@ -822,6 +834,8 @@ mod tests {
             controller_pipe_sddl: None,
             compatibility: true,
         };
+        assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
+        assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");
         let mut custom = Config::Str(
             "external-controller: ''\nexternal-controller-ipc: from-yaml\nmmdb: \
              custom.mmdb\ngeosite: custom.dat"

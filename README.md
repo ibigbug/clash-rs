@@ -141,7 +141,7 @@ Options:
   -h, --help                       Print help
 ```
 
-In compatibility mode, ClashRS resolves relative GeoData paths against `-d` (the working directory if omitted). When the configuration omits `mmdb` or `geosite`, it uses `Country.mmdb` or `geosite.dat`, respectively. The same defaults apply on reload.
+In compatibility mode, ClashRS uses `clash-rs-cache.db` so it can share a directory with Mihomo. It resolves relative GeoData paths against `-d` (the working directory if omitted). When the configuration omits `mmdb` or `geosite`, it uses `Country.mmdb` or `geosite.dat`, respectively. The same defaults apply on reload.
 
 ## FFI
 

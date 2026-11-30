@@ -18,6 +18,7 @@ docs
 ignore*.yaml
 config.yaml
 cache.db
+clash-rs-cache.db
 Country.mmdb
 ruleset/
 geosite.dat
