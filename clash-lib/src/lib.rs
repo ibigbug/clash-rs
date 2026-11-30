@@ -459,6 +459,20 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
+            #[cfg(feature = "tun")]
+            let restore_tun = async || {
+                if let Err(e) = old_components.tun_runner.start().await {
+                    error!("failed to restore previous TUN: {e}");
+                }
+            };
+            // Release Wintun routes before DNS bootstrap when disabling the
+            // TUN.
+            #[cfg(feature = "tun")]
+            let stop_tun_before_bootstrap = cfg!(windows) && !config.tun.enable;
+            #[cfg(feature = "tun")]
+            if stop_tun_before_bootstrap {
+                old_components.tun_runner.stop().await;
+            }
             let new_components = match create_components(
                 cwd_clone.clone(),
                 cache_name,
@@ -469,6 +483,10 @@ async fn start_with_overrides(
             {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
+                    #[cfg(feature = "tun")]
+                    if stop_tun_before_bootstrap {
+                        restore_tun().await;
+                    }
                     error!("failed to reload config: {}", e);
                     let _ = done.send(Err(e));
                     continue;
@@ -476,10 +494,15 @@ async fn start_with_overrides(
             };
 
             #[cfg(feature = "tun")]
-            old_components.tun_runner.stop().await;
+            if !stop_tun_before_bootstrap {
+                old_components.tun_runner.stop().await;
+            }
             let activation = async {
                 #[cfg(feature = "tun")]
-                new_components.tun_runner.start().await?;
+                new_components
+                    .tun_runner
+                    .start_after(Some(&old_components.tun_runner))
+                    .await?;
                 if logging::manages_log_level() {
                     logging::set_log_level(log_level)?;
                 }
@@ -490,9 +513,7 @@ async fn start_with_overrides(
                 #[cfg(feature = "tun")]
                 {
                     new_components.tun_runner.stop().await;
-                    if let Err(restore) = old_components.tun_runner.start().await {
-                        error!("failed to restore previous TUN: {restore}");
-                    }
+                    restore_tun().await;
                 }
                 error!("failed to activate reloaded config: {e}");
                 let _ = done.send(Err(e));
