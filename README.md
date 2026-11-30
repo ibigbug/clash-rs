@@ -67,7 +67,7 @@ A custom protocol, rule based network proxy software.
 - Android ([clash-android](https://github.com/rust-proxy/clash-android))
 - macOS
 - Windows
-  - You need to copy the [wintun.dll](https://wintun.net/) file which matches your architecture to the same directory as your executable and run your program as administrator.
+  - Run TUN as administrator. By default, place the matching [wintun.dll](https://wintun.net/) beside the executable. To bundle Wintun in a Windows MSVC build, run `cargo build -p clash-rs --release --features wintun-embed`.
 - iOS / iPadOS
   - [ChocLite](https://apps.apple.com/app/id6467517938), the official iOS client built on clash-rs:
 
