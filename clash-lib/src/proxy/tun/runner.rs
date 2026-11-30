@@ -9,9 +9,8 @@
 //!            tun_to_stack
 //! ```
 //!
-//! When any loop ends or the runner is cancelled, the runner drops the other
-//! loops, including the UDP forwarding session. Accepted TCP streams run in
-//! separate tasks until their own I/O ends.
+//! Ending any loop cancels UDP forwarding and intercepted DNS exchanges.
+//! Dispatched TCP streams finish independently.
 
 use std::{
     sync::Arc,
@@ -151,7 +150,6 @@ async fn run(
             cfg.so_mark,
             resolver.clone(),
             cfg.dns_hijack.clone(),
-            cancellation_token.clone(),
         ) => Err(e),
         () = handle_inbound_datagram(
             udp_socket,
@@ -293,9 +291,16 @@ async fn accept_tcp(
     so_mark: Option<crate::app::net::SocketMark>,
     resolver: ThreadSafeDNSResolver,
     dns_hijack: crate::config::config::TunDnsHijack,
-    cancel: CancellationToken,
 ) -> Error {
-    while let Some(stream) = listener.next().await {
+    let mut dns_sessions = futures::stream::FuturesUnordered::new();
+    loop {
+        let stream = tokio::select! {
+            next = listener.next() => match next {
+                Some(stream) => stream,
+                None => return stopped("TCP listener"),
+            },
+            _ = dns_sessions.next(), if !dns_sessions.is_empty() => continue,
+        };
         debug!(
             "new tun TCP connection: {} -> {}",
             stream.local_addr(),
@@ -303,13 +308,9 @@ async fn accept_tcp(
         );
         if dns_hijack.matches(stream.remote_addr(), true) {
             let resolver = resolver.clone();
-            let stop = cancel.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    result = super::dns::serve_tcp(stream, &resolver) => {
-                        if let Err(e) = result { debug!("TUN TCP DNS session ended: {e}"); }
-                    }
-                    () = stop.cancelled() => {}
+            dns_sessions.push(async move {
+                if let Err(e) = super::dns::serve_tcp(stream, &resolver).await {
+                    debug!("TUN TCP DNS session ended: {e}");
                 }
             });
             continue;
@@ -321,7 +322,6 @@ async fn accept_tcp(
             so_mark,
         ));
     }
-    stopped("TCP listener")
 }
 
 /// Drive a sink operation (readiness or flush) past TUN backpressure.
