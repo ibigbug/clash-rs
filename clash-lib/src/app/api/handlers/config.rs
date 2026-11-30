@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::Path,
     sync::{Arc, RwLock},
 };
 
@@ -22,7 +22,7 @@ use crate::{
         inbound::manager::{InboundEndpoint, Ports},
         logging,
     },
-    config::{def, internal::config::BindAddress},
+    config::{def, internal::config::BindAddress, service_paths::ServicePaths},
 };
 
 #[derive(Serialize)]
@@ -185,25 +185,32 @@ async fn update_configs(
 
         // Non-empty explicit path: validate and reload from that file.
         (Some(p), None) if !p.is_empty() => {
-            let mut path = p.to_string();
-            if !PathBuf::from(&path).is_absolute() {
-                path = PathBuf::from(&cwd).join(path).to_string_lossy().to_string();
-            }
-            if !PathBuf::from(&path).exists() {
+            let path = if let Some(root) = ServicePaths::current() {
+                match root.config_file(Path::new(p)) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        return (StatusCode::BAD_REQUEST, err.to_string())
+                            .into_response();
+                    }
+                }
+            } else {
+                Path::new(&cwd).join(p)
+            };
+            if !path.exists() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("config file {path} not found"),
+                    format!("config file {} not found", path.display()),
                 )
                     .into_response();
             }
-            if PathBuf::from(&path).is_dir() {
+            if path.is_dir() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("config path {path} is a directory"),
+                    format!("config path {} is a directory", path.display()),
                 )
                     .into_response();
             }
-            crate::Config::File(path)
+            crate::Config::File(path.to_string_lossy().into_owned())
         }
 
         // Empty path or no path: reload from the startup config file.

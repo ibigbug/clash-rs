@@ -143,6 +143,8 @@ Options:
 
 To use ClashRS as a drop-in replacement for Mihomo, see [Mihomo compatibility](COMPATIBILITY.md).
 
+When using Clash Verge Service, keep configuration files and referenced assets inside the service runtime directory.
+
 ## FFI
 
 ### Compile for apple platforms

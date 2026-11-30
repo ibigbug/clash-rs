@@ -409,6 +409,15 @@ pub struct InboundHttpProvider {
     pub path: Option<String>,
 }
 
+impl InboundHttpProvider {
+    pub(crate) fn cache_path(&mut self) -> &mut String {
+        self.path.get_or_insert_with(|| {
+            let hash = crate::common::utils::md5_str(self.url.as_bytes());
+            format!("inbound_providers/{hash}.yaml")
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct InboundFileProvider {

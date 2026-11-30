@@ -50,7 +50,13 @@ impl InboundSetProvider {
                 serde_yaml::from_slice(input).map_err(|e| {
                     anyhow::anyhow!("inbound provider {n} parse error: {e}")
                 })?;
-            let opts = scheme.listeners.unwrap_or_default();
+            let mut opts = scheme.listeners.unwrap_or_default();
+            if let Some(root) = crate::config::service_paths::ServicePaths::current()
+            {
+                for listener in &mut opts {
+                    root.inbound(listener)?;
+                }
+            }
             Ok(opts)
         });
 

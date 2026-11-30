@@ -5,6 +5,13 @@ use axum::{Json, response::IntoResponse};
 use serde_json::Map;
 
 pub async fn handle() -> impl IntoResponse {
+    if crate::config::service_paths::ServicePaths::current().is_some() {
+        return (
+            http::StatusCode::CONFLICT,
+            "restart the managed core through its service",
+        )
+            .into_response();
+    }
     match std::env::current_exe() {
         Ok(exec) => {
             let mut map = Map::new();

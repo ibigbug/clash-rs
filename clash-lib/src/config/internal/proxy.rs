@@ -811,6 +811,15 @@ pub struct OutboundHttpProvider {
     pub health_check: Option<HealthCheck>,
 }
 
+impl OutboundHttpProvider {
+    pub(crate) fn cache_path(&mut self) -> &mut String {
+        self.path.get_or_insert_with(|| {
+            let hash = crate::common::utils::md5_str(self.url.as_bytes());
+            format!("proxy_providers/{hash}.yaml")
+        })
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundFileProvider {

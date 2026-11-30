@@ -15,8 +15,7 @@ use crate::{
     config::internal::{
         config::BindAddress,
         listener::{
-            InboundFileProvider, InboundHttpProvider, InboundOpts,
-            InboundProviderDef, InboundUser,
+            InboundFileProvider, InboundOpts, InboundProviderDef, InboundUser,
         },
     },
     runner::Runner,
@@ -167,30 +166,21 @@ impl InboundManager {
                 Arc<dyn crate::app::remote_content_manager::providers::ProviderVehicle + Send + Sync>,
                 Duration,
             ) = match def {
-                InboundProviderDef::Http(InboundHttpProvider {
-                    url,
-                    path,
-                    interval,
-                    ..
-                }) => {
-                    let uri = match url.parse::<hyper::Uri>() {
+                InboundProviderDef::Http(mut http) => {
+                    let uri = match http.url.parse::<hyper::Uri>() {
                         Ok(u) => u,
                         Err(e) => {
                             error!(provider = %name, "invalid inbound provider URL: {e}");
                             continue;
                         }
                     };
-                    let path = path.unwrap_or_else(|| {
-                        let md5 = crate::common::utils::md5_str(url.as_bytes());
-                        format!("inbound_providers/{md5}.yaml")
-                    });
                     let v = http_vehicle::Vehicle::new(
                         uri,
-                        path,
-                        Some(cwd.clone()),
+                        http.cache_path().as_str(),
+                        Some(cwd.as_str()),
                         dns_resolver.clone(),
                     );
-                    (Arc::new(v), Duration::from_secs(interval.unwrap_or(86400)))
+                    (Arc::new(v), Duration::from_secs(http.interval.unwrap_or(86400)))
                 }
                 InboundProviderDef::File(InboundFileProvider { path, interval, .. }) => {
                     let v = file_vehicle::Vehicle::new(&path);
