@@ -188,7 +188,7 @@ async fn update_configs(
         // Non-empty explicit path: validate and reload from that file.
         (Some(p), None) if !p.is_empty() => {
             let path = if let Some(root) = SafePaths::current() {
-                match root.asset_path(Path::new(p)) {
+                match root.config_file(Path::new(p)) {
                     Ok(file) => file,
                     Err(err) => {
                         return (StatusCode::BAD_REQUEST, err.to_string())

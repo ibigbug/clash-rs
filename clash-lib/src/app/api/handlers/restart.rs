@@ -20,6 +20,16 @@ pub(super) fn refuse_if_embedded(
 }
 
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // A managed core is restarted by its service, not by itself.
+    if crate::config::safe_paths::SafePaths::current()
+        .is_some_and(|paths| paths.is_managed())
+    {
+        return (
+            http::StatusCode::CONFLICT,
+            "restart the managed core through its service",
+        )
+            .into_response();
+    }
     let control = &state.process;
     if let Some(response) = refuse_if_embedded(control) {
         return response;

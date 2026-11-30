@@ -31,6 +31,9 @@ pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
 pub enum InterfaceSelection {
     Explicit(Interface),
     Detect,
+    /// Resolve the default route again for each new flow.
+    #[cfg(windows)]
+    FollowDefaultRoute,
     Disabled,
 }
 
@@ -39,6 +42,8 @@ impl InterfaceSelection {
         match self {
             Self::Explicit(interface) => interface.resolve(),
             Self::Detect => get_outbound_interface(),
+            #[cfg(windows)]
+            Self::FollowDefaultRoute => Some(OutboundInterface::auto_detect()),
             Self::Disabled => None,
         }
     }
@@ -271,7 +276,6 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
 
 #[cfg(windows)]
 impl OutboundInterface {
-    #[cfg_attr(not(any(test, feature = "shadowquic")), allow(dead_code))]
     pub(crate) fn auto_detect() -> Self {
         Self {
             follow_default_route: true,
