@@ -42,6 +42,8 @@ Full user documentation — including features, supported platforms, installatio
 
   For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
 
+  When using Clash Verge Service, keep configuration files and referenced assets inside the service runtime directory.
+
 ## 🍎 FFI (Apple Platforms)
 
 To build an XCFramework for iOS and macOS:

@@ -174,6 +174,11 @@ struct Cli {
     )]
     compatibility: bool,
 
+    /// Confine configuration paths to the runtime directory prepared by the
+    /// service.
+    #[clap(long, requires = "directory", conflicts_with = "log_file")]
+    service_mode: bool,
+
     #[clap(
         long,
         help = "Reject configuration files that contain unrecognised fields. By \
@@ -217,11 +222,9 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let mut cli = Cli::parse_from(args);
 
-    // Either `--compatibility` OR `CLASH_RS_COMPATIBILITY_MODE=1|true` enables
-    // compatibility mode. The env var is useful when the command line is fixed
-    // (containers, init systems, GUI launchers).
-    cli.compatibility =
-        cli.compatibility || env_truthy("CLASH_RS_COMPATIBILITY_MODE");
+    cli.compatibility = cli.service_mode
+        || cli.compatibility
+        || env_truthy("CLASH_RS_COMPATIBILITY_MODE");
 
     if cli.version {
         println!(
@@ -232,12 +235,50 @@ fn main() -> anyhow::Result<()> {
         exit(0)
     }
 
+    // Older Verge services omit the confinement flag.
+    if !cli.service_mode
+        && let Some(parent) = std::env::current_exe()?.parent()
+        && parent
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cores"))
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|s| s.eq_ignore_ascii_case("clash-verge-service"))
+    {
+        anyhow::bail!("the Verge service must launch this core with --service-mode");
+    }
+
     let directory =
         std::path::absolute(cli.directory.as_deref().unwrap_or(Path::new(".")))?;
-    clash::config::safe_paths::SafePaths::install(&directory, cli.compatibility)?;
-    let file = directory.join(cli.config).to_string_lossy().to_string();
+    let paths = clash::config::safe_paths::SafePaths::install(
+        &directory,
+        cli.service_mode,
+        cli.compatibility,
+    )?;
+    let file = if cli.service_mode {
+        anyhow::ensure!(
+            cli.test_config
+                || cli.controller_ipc.as_deref().is_some_and(|p| !p.is_empty()),
+            "service mode requires a controller IPC endpoint"
+        );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            cli.test_config
+                || cli
+                    .controller_pipe_sddl
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+            "service mode requires a named pipe security descriptor"
+        );
+        paths.config_file(&cli.config)?
+    } else {
+        directory.join(cli.config)
+    }
+    .to_string_lossy()
+    .into_owned();
 
-    if !Path::new(&file).exists() {
+    if !cli.service_mode && !Path::new(&file).exists() {
         let default_config = "port: 7890";
         let mut config_file = match std::fs::File::create(&file) {
             Ok(config_file) => config_file,
@@ -306,7 +347,7 @@ fn main() -> anyhow::Result<()> {
             "Compatibility mode enabled. This may cause some issues, but it is \
              recommended to enable this if you are using clash verge."
         );
-        if cli.directory.is_some() {
+        if cli.directory.is_some() && !cli.service_mode {
             // A restart returns to the launch directory, as relative
             // command-line arguments refer to it.
             launch_dir = std::env::current_dir().ok();

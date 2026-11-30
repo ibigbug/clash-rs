@@ -17,7 +17,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::restart::refuse_if_embedded;
+use super::restart::refuse_executable_control;
 use crate::{
     app::{
         api::AppState,
@@ -58,7 +58,7 @@ pub async fn handle(
     Query(query): Query<UpgradeQuery>,
 ) -> axum::response::Response {
     let control = state.process.clone();
-    if let Some(response) = refuse_if_embedded(&control) {
+    if let Some(response) = refuse_executable_control(&control) {
         return response;
     }
     match query

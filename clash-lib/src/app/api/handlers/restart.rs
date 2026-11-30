@@ -7,9 +7,20 @@ use crate::app::{api::AppState, process};
 
 /// Like Mihomo, refuse to touch the executable of an application that embeds
 /// the library: it is not clash-rs.
-pub(super) fn refuse_if_embedded(
+pub(super) fn refuse_executable_control(
     process: &process::ProcessControl,
 ) -> Option<axum::response::Response> {
+    if crate::config::safe_paths::SafePaths::current()
+        .is_some_and(|paths| paths.is_managed())
+    {
+        return Some(
+            (
+                http::StatusCode::CONFLICT,
+                Json(json!({"message": "manage this core through its service"})),
+            )
+                .into_response(),
+        );
+    }
     (!process.standalone()).then(|| {
         (
             http::StatusCode::NOT_FOUND,
@@ -21,7 +32,7 @@ pub(super) fn refuse_if_embedded(
 
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let control = &state.process;
-    if let Some(response) = refuse_if_embedded(control) {
+    if let Some(response) = refuse_executable_control(control) {
         return response;
     }
     // Held until the restart is scheduled, so that no upgrade starts in
