@@ -283,16 +283,7 @@ async fn handle_inbound_datagram(
     dns_resolver: Option<ThreadSafeDNSResolver>,
     dns_hijack: bool,
 ) -> std::io::Result<()> {
-    // dispatcher <-> tproxy communications
-    let (l_tx, l_rx) = tokio::sync::mpsc::channel(32);
-
-    // forward packets from tproxy to dispatcher
-    let (d_tx, d_rx) = tokio::sync::mpsc::channel(32);
-
-    // for dispatcher - the dispatcher would receive packets from this channel,
-    // which is from the stack and send back packets to this channel, which is
-    // to the tproxy
-    let udp_stream = ChannelDatagram::new(l_tx, d_rx);
+    let (udp_stream, requests, reply_rx) = ChannelDatagram::channel(32);
 
     let sess = Session {
         network: Network::Udp,
@@ -309,7 +300,7 @@ async fn handle_inbound_datagram(
     }
 
     // dispatcher -> tproxy
-    let replies = handle_packet_from_dispatcher(l_rx, &reply_sockets);
+    let replies = handle_packet_from_dispatcher(reply_rx, &reply_sockets);
 
     // tproxy -> dispatcher
     let incoming = async {
@@ -410,7 +401,7 @@ async fn handle_inbound_datagram(
                         }
 
                         trace!("tproxy -> dispatcher: {:?}", pkt);
-                        match d_tx.send(pkt).await {
+                        match requests.send(pkt).await {
                             Ok(_) => {}
                             Err(e) => {
                                 warn!("failed to send udp packet to proxy: {}", e);

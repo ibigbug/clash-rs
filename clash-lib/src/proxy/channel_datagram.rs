@@ -15,6 +15,16 @@ pub struct ChannelDatagram {
 }
 
 impl ChannelDatagram {
+    /// Connect a dispatcher datagram to the inbound's request sender and reply
+    /// receiver.
+    pub fn channel(
+        capacity: usize,
+    ) -> (Self, mpsc::Sender<UdpPacket>, mpsc::Receiver<UdpPacket>) {
+        let (requests, incoming) = mpsc::channel(capacity);
+        let (outgoing, replies) = mpsc::channel(capacity);
+        (Self::new(outgoing, incoming), requests, replies)
+    }
+
     pub fn new(tx: mpsc::Sender<UdpPacket>, rx: mpsc::Receiver<UdpPacket>) -> Self {
         Self {
             rx,

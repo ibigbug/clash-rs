@@ -20,9 +20,7 @@ pub(crate) async fn handle_inbound_datagram(
 ) {
     let (mut reader, mut writer) = socket.split();
     let mut dns_writer = writer.clone();
-    let (reply_tx, mut replies) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-    let (requests, request_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-    let udp_stream = ChannelDatagram::new(reply_tx, request_rx);
+    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(32);
 
     let sess = Session {
         network: Network::Udp,
