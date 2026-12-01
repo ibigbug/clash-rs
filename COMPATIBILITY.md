@@ -1,4 +1,4 @@
-# Compatibility mode
+# Mihomo compatibility
 
 Enable compatibility mode to use ClashRS as a drop-in replacement for Mihomo.
 Launchers such as Clash Verge can reuse the same data directory and GeoData

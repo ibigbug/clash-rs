@@ -141,7 +141,7 @@ Options:
   -h, --help                       Print help
 ```
 
-To use ClashRS as a drop-in replacement for Mihomo, see [Compatibility mode](COMPATIBILITY.md).
+To use ClashRS as a drop-in replacement for Mihomo, see [Mihomo compatibility](COMPATIBILITY.md).
 
 ## FFI
 
