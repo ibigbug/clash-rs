@@ -9,16 +9,20 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 concurrency:
-  # An out-of-order label event must not cancel the other matrix mode.
+  # Isolate ignored labels and keep delayed events on their own PR revision.
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request'
-        && format('{0}-{1}', github.event.pull_request.number, contains(github.event.pull_request.labels.*.name, 'ci:full') && 'full' || 'reduced')
+    ${{ github.workflow }}-${{ (github.event.label.name && github.event.label.name != 'ci:full' && github.run_id)
+        || (github.event_name == 'pull_request'
+            && format('{0}-{1}-{2}', github.event.pull_request.number, github.event.pull_request.head.sha,
+                      contains(github.event.pull_request.labels.*.name, 'ci:full') && 'full' || 'reduced'))
         || github.ref }}
   cancel-in-progress: true
 
 jobs:
   compile:
-    name: Coverage
+    # A skipped label event gets its own check name.
+    name: ${{ github.event.label.name && github.event.label.name != 'ci:full' && 'Unrelated label' || 'Coverage' }}
+    if: ${{ !github.event.label.name || github.event.label.name == 'ci:full' }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
