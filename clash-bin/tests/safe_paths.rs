@@ -15,7 +15,16 @@ fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
     )?;
 
     let check = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_clash-rs"));
+        let binary = env!("CARGO_BIN_EXE_clash-rs");
+        let runner = std::env::var("CROSS_TARGET_RUNNER").unwrap_or_default();
+        let mut args = runner.split_ascii_whitespace();
+        let mut command = if let Some(program) = args.next() {
+            let mut command = Command::new(program);
+            command.args(args).arg(binary);
+            command
+        } else {
+            Command::new(binary)
+        };
         command
             .arg("-d")
             .arg(&home)
@@ -29,7 +38,8 @@ fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
     };
     let denied = check().output()?;
     assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("SAFE_PATHS"));
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("SAFE_PATHS"), "{stderr}");
     for (key, value) in [
         ("SAFE_PATHS", shared.as_os_str()),
         ("SKIP_SAFE_PATH_CHECK", "true".as_ref()),
