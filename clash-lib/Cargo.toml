@@ -157,7 +157,7 @@ tar = "0.4"
 rust-embed = { version = "8", optional = true }
 
 # TUN
-tun-rs = { version = "2", features = ["async", "async_framed"], optional = true }
+tun-rs = { version = "2.8.19", features = ["async", "async_framed"], optional = true }
 watfaq-netstack = { path = "../clash-netstack", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 

@@ -46,7 +46,6 @@ redundant_clone = "deny"
 needless_collect = "deny"
 
 [patch.crates-io]
-tun-rs = { git = "https://github.com/rust-proxy/tun-rs.git", rev = "0a30957d1fe1503d0b97fd3fe310d6c802b020b2" }
 rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.45" }
 tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
 # tailscale-rs 0.6.1 from git, until the next tailscale release:

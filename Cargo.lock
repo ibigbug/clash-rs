@@ -4759,9 +4759,9 @@ dependencies = [
 
 [[package]]
 name = "memory-module"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb939b27a6a8e8ad3f5473d269cfa90240d54791b0a60c545d51a0c3da0e489"
+checksum = "84d6c44d17f3c6692985111580f2506c4f81abc6a97b618d7263abd9a3b29fc1"
 dependencies = [
  "iced-x86",
  "libc",
@@ -11174,8 +11174,9 @@ dependencies = [
 
 [[package]]
 name = "tun-rs"
-version = "2.8.18"
-source = "git+https://github.com/rust-proxy/tun-rs.git?rev=0a30957d1fe1503d0b97fd3fe310d6c802b020b2#0a30957d1fe1503d0b97fd3fe310d6c802b020b2"
+version = "2.8.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1109518d69ec2bf2097a9c7f80a998be8510a5e945d936d2cbcde163409c737"
 dependencies = [
  "ahash",
  "blocking",
