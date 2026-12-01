@@ -530,50 +530,47 @@ async fn test_config_reload_rejects_empty_or_directory_path_without_panicking() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_config_reload_via_empty_path_uses_stored_config_path() {
-    let wd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
-
-    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
-    let config_str = make_client_config_str(port_base);
-
-    // Write config to a temp file so we can pass a real config_path.
-    let tmp = tempfile::NamedTempFile::new().expect("Failed to create temp file");
-    std::fs::write(tmp.path(), &config_str).expect("Failed to write config");
-    let config_file = tmp.path().to_string_lossy().to_string();
+async fn test_config_reload_explicit_and_stored_paths() {
+    let wd = tempfile::tempdir().unwrap();
+    let config_file = wd.path().join("reload.yaml");
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config_str = format!("external-controller: 127.0.0.1:{port}\n");
+    std::fs::write(&config_file, &config_str).unwrap();
 
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(config_str),
-            cwd: Some(wd.to_string_lossy().to_string()),
+            cwd: Some(wd.path().to_str().unwrap().into()),
             rt: None,
             log_file: None,
-            config_path: Some(config_file),
+            config_path: Some(config_file.to_str().unwrap().into()),
         },
-        client_ports_without_dns(port_base),
+        vec![port],
     )
     .expect("Failed to start clash");
 
-    let configs_url = format!("http://127.0.0.1:{}/configs", port_base);
+    let configs_url = format!("http://127.0.0.1:{port}/configs");
 
-    // PUT /configs with empty path should reload from the stored config_path
-    // and return 204 No Content (not 400).
-    let req = hyper::Request::builder()
-        .uri(&configs_url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PUT)
-        .body("{\"path\":\"\"}".into())
-        .expect("Failed to build PUT /configs request");
-
-    let res = send_http_request::<String>(configs_url.parse().unwrap(), req)
-        .await
-        .expect("Failed to send PUT /configs request");
-    assert_eq!(
-        res.status(),
-        http::StatusCode::NO_CONTENT,
-        "PUT /configs with empty path and a stored config_path should succeed"
-    );
+    for (path, expected) in [
+        (config_file.to_str().unwrap(), http::StatusCode::BAD_REQUEST),
+        ("reload.yaml", http::StatusCode::NO_CONTENT),
+        ("", http::StatusCode::NO_CONTENT),
+    ] {
+        let req = hyper::Request::builder()
+            .uri(&configs_url)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .method(http::method::Method::PUT)
+            .body(serde_json::json!({ "path": path }).to_string())
+            .expect("Failed to build PUT /configs request");
+        let res = send_http_request::<String>(configs_url.parse().unwrap(), req)
+            .await
+            .expect("Failed to send PUT /configs request");
+        assert_eq!(res.status(), expected, "reload path {path:?}");
+    }
 }
 
 #[cfg(feature = "shadowsocks")]

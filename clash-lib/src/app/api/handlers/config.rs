@@ -193,6 +193,9 @@ async fn update_configs(
                             .into_response();
                     }
                 }
+            } else if Path::new(p).is_absolute() {
+                return (StatusCode::BAD_REQUEST, "config path must be relative")
+                    .into_response();
             } else {
                 Path::new(&cwd).join(p)
             };
