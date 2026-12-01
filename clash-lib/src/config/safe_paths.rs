@@ -1,5 +1,4 @@
-//! Paths supplied to a privileged core must stay in its service-owned runtime
-//! directory.
+//! File access policy for configuration-supplied paths in the CLI core.
 use std::{
     path::{Component, Path, PathBuf},
     sync::OnceLock,
@@ -18,30 +17,101 @@ use crate::{
     },
 };
 
-static ROOT: OnceLock<ServicePaths> = OnceLock::new();
+static ROOT: OnceLock<SafePaths> = OnceLock::new();
 
-pub struct ServicePaths {
+struct AllowedRoot {
     directory: PathBuf,
     canonical: PathBuf,
 }
 
-impl ServicePaths {
-    pub fn install(directory: &Path) -> Result<&'static Self> {
-        let root = Self::new(directory)?;
-        ROOT.set(root).map_err(|_| {
-            Error::InvalidConfig("service directory already set".into())
-        })?;
+pub struct SafePaths {
+    home: AllowedRoot,
+    extra_roots: Vec<AllowedRoot>,
+    skip_check: bool,
+    managed: bool,
+    compatibility: bool,
+}
+
+// Return the cleaned spelling to the caller so the filesystem sees the same
+// components used to select the allowed root.
+fn clean_absolute(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            Component::CurDir => (),
+            part => cleaned.push(part.as_os_str()),
+        }
+    }
+    cleaned
+}
+
+impl SafePaths {
+    pub fn install(
+        directory: &Path,
+        managed: bool,
+        compatibility: bool,
+    ) -> Result<&'static Self> {
+        let policy = Self::from_settings(
+            directory,
+            managed,
+            compatibility,
+            &std::env::var_os("SAFE_PATHS").unwrap_or_default(),
+            &std::env::var("SKIP_SAFE_PATH_CHECK").unwrap_or_default(),
+        )?;
+        ROOT.set(policy)
+            .map_err(|_| Error::InvalidConfig("path policy already set".into()))?;
         ROOT.get()
-            .ok_or_else(|| Error::Operation("missing service path policy".into()))
+            .ok_or_else(|| Error::Operation("missing path policy".into()))
     }
 
-    fn new(directory: &Path) -> Result<Self> {
+    fn from_settings(
+        directory: &Path,
+        managed: bool,
+        compatibility: bool,
+        safe_paths: &std::ffi::OsStr,
+        skip_check: &str,
+    ) -> Result<Self> {
         let directory = std::path::absolute(directory)?;
         let canonical = std::fs::canonicalize(&directory)?;
+        let extra_roots = std::env::split_paths(safe_paths)
+            .map(|path| match path.to_str() {
+                Some(s) => PathBuf::from(s.trim()),
+                None => path,
+            })
+            .filter(|p| p.is_absolute())
+            .map(|p| {
+                let directory = clean_absolute(&p);
+                // A configured provider cache directory may not exist yet.
+                let canonical = std::fs::canonicalize(&directory)
+                    .unwrap_or_else(|_| directory.clone());
+                AllowedRoot {
+                    directory,
+                    canonical,
+                }
+            })
+            .collect();
         Ok(Self {
-            directory,
-            canonical,
+            home: AllowedRoot {
+                directory: clean_absolute(&directory),
+                canonical,
+            },
+            extra_roots,
+            // Go's strconv.ParseBool treats all other values as false or
+            // invalid.
+            skip_check: matches!(
+                skip_check,
+                "1" | "t" | "T" | "true" | "TRUE" | "True"
+            ),
+            managed,
+            compatibility,
         })
+    }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.managed
     }
 
     pub(crate) fn current() -> Option<&'static Self> {
@@ -52,30 +122,42 @@ impl ServicePaths {
     fn resolve(&self, path: &Path, config_file: bool) -> Result<PathBuf> {
         let invalid = || {
             Error::InvalidConfig(
-                "path must name a file or directory below the service runtime \
-                 directory"
-                    .into(),
+                "path must be inside the working directory or SAFE_PATHS".into(),
             )
         };
-        let relative = if path.is_absolute() {
-            path.strip_prefix(&self.directory)
-                .or_else(|_| path.strip_prefix(&self.canonical))
-                .map_err(|_| invalid())?
-        } else {
-            path
-        };
-        let mut resolved = self.canonical.clone();
+        if self.skip_check {
+            return Ok(self.home.directory.join(path));
+        }
+        if !path.is_absolute()
+            && (path.has_root()
+                || matches!(path.components().next(), Some(Component::Prefix(_))))
+        {
+            return Err(invalid());
+        }
+        let absolute = clean_absolute(&self.home.directory.join(path));
+        let (root, relative) = std::iter::once(&self.home)
+            .chain(&self.extra_roots)
+            .find_map(|root| {
+                let relative = absolute
+                    .strip_prefix(&root.directory)
+                    .or_else(|_| absolute.strip_prefix(&root.canonical))
+                    .ok()?;
+                Some((root, relative))
+            })
+            .ok_or_else(invalid)?;
+        let mut resolved = root.canonical.clone();
         for component in relative.components() {
             let part = match component {
                 Component::CurDir => continue,
                 Component::Normal(name) => name.to_str().ok_or_else(invalid)?,
                 _ => return Err(invalid()),
             };
-            if part.to_ascii_lowercase().contains(".staging-")
-                || (resolved == self.canonical
-                    && (part.eq_ignore_ascii_case(".runtime-manifest.json")
-                        || (!config_file
-                            && part.eq_ignore_ascii_case("config.yaml"))))
+            if self.managed
+                && (part.to_ascii_lowercase().contains(".staging-")
+                    || (resolved == self.home.canonical
+                        && (part.eq_ignore_ascii_case(".runtime-manifest.json")
+                            || (!config_file
+                                && part.eq_ignore_ascii_case("config.yaml")))))
             {
                 return Err(invalid());
             }
@@ -133,7 +215,7 @@ impl ServicePaths {
                 Err(e) => return Err(e.into()),
             }
         }
-        if resolved == self.canonical {
+        if resolved == root.canonical {
             return Err(invalid());
         }
         Ok(resolved)
@@ -151,7 +233,9 @@ impl ServicePaths {
         *value = self
             .asset_path(Path::new(value))?
             .to_str()
-            .ok_or_else(|| Error::InvalidConfig("service path is not UTF-8".into()))?
+            .ok_or_else(|| {
+                Error::InvalidConfig("configuration path is not UTF-8".into())
+            })?
             .to_owned();
         Ok(())
     }
@@ -186,11 +270,14 @@ impl ServicePaths {
             Proxy::Tuic(p) => (&mut p.tls_cert, &mut p.tls_key),
             #[cfg(feature = "naive")]
             Proxy::Naive(p) => {
-                if p.cronet_lib_path.is_some() {
+                if self.managed && p.cronet_lib_path.is_some() {
                     return Err(Error::InvalidConfig(
                         "custom Cronet libraries are unavailable in service mode"
                             .into(),
                     ));
+                }
+                if !self.skip_check {
+                    self.optional(&mut p.cronet_lib_path)?;
                 }
                 return self.pem(&mut p.ca_cert);
             }
@@ -230,7 +317,11 @@ impl ServicePaths {
     }
 
     pub(crate) fn validate(&self, config: &mut InternalConfig) -> Result<()> {
-        self.asset_path(Path::new(StartupOverrides::COMPAT_CACHE))?;
+        let overrides = StartupOverrides {
+            compatibility: self.compatibility,
+            ..Default::default()
+        };
+        self.asset_path(Path::new(overrides.profile_cache_name()))?;
         let general = &mut config.general;
         for (path, default) in [
             (&mut general.mmdb, StartupOverrides::COMPAT_MMDB),
@@ -238,7 +329,7 @@ impl ServicePaths {
         ] {
             if let Some(path) = path {
                 self.asset(path)?;
-            } else {
+            } else if self.compatibility {
                 // Startup supplies this path after validation.
                 self.asset_path(Path::new(default))?;
             }
@@ -289,7 +380,10 @@ impl ServicePaths {
                 InboundProviderDef::File(p) => self.asset(&mut p.path)?,
             }
         }
-        if url::Url::parse(&config.tun.device_id).is_ok_and(|u| u.scheme() == "fd") {
+        if self.managed
+            && url::Url::parse(&config.tun.device_id)
+                .is_ok_and(|u| u.scheme() == "fd")
+        {
             return Err(Error::InvalidConfig(
                 "inherited TUN descriptors are unavailable in service mode".into(),
             ));
@@ -302,10 +396,61 @@ impl ServicePaths {
 mod tests {
     use super::*;
 
+    fn service_policy(directory: &Path) -> Result<SafePaths> {
+        SafePaths::from_settings(directory, true, true, "".as_ref(), "")
+    }
+
+    #[test]
+    fn path_list_and_skip_switch_apply_independently_of_service_mode() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home)?;
+        let shared = temp.path().join("shared files");
+        let other = temp.path().join("second");
+        std::fs::create_dir(&shared)?;
+        let excluded = temp.path().join("shared files sibling");
+        let list =
+            std::env::join_paths([shared.as_path(), Path::new(""), &other]).unwrap();
+        for managed in [false, true] {
+            let policy =
+                SafePaths::from_settings(&home, managed, managed, &list, "invalid")?;
+            for root in [&shared, &shared.canonicalize()?] {
+                assert_eq!(
+                    policy.asset_path(&root.join("new.yaml"))?,
+                    shared.canonicalize()?.join("new.yaml")
+                );
+            }
+            assert_eq!(
+                policy.asset_path(&other.join("new.yaml"))?,
+                other.join("new.yaml")
+            );
+            assert!(policy.asset_path(Path::new("../second/new.yaml")).is_ok());
+            assert!(policy.asset_path(&excluded.join("new.yaml")).is_err());
+            for value in ["1", "t", "T", "true", "TRUE", "True"] {
+                let policy =
+                    SafePaths::from_settings(&home, managed, managed, &list, value)?;
+                assert!(
+                    policy.asset_path(&excluded.join("new.yaml")).is_ok(),
+                    "{value}"
+                );
+            }
+            for value in ["", "false", "0", "TrUe", " true ", "yes"] {
+                let policy =
+                    SafePaths::from_settings(&home, managed, managed, &list, value)?;
+                assert!(
+                    policy.asset_path(&excluded.join("new.yaml")).is_err(),
+                    "{value}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn service_paths_confine_existing_and_new_assets() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = ServicePaths::new(dir.path())?;
+        let root = service_policy(dir.path())?;
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "{}")?;
         assert_eq!(root.config_file(&config)?, config.canonicalize()?);
@@ -346,7 +491,7 @@ mod tests {
     #[test]
     fn service_dashboard_directory_is_optional_and_below_root() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = ServicePaths::new(dir.path())?;
+        let root = service_policy(dir.path())?;
         for yaml in ["external-ui: ''", "external-ui: '   '"] {
             let mut config = crate::Config::Str(yaml.into()).try_parse()?;
             root.validate(&mut config)?;
@@ -358,7 +503,7 @@ mod tests {
         root.validate(&mut config)?;
         assert_eq!(
             Path::new(config.general.controller.external_ui.as_deref().unwrap()),
-            root.canonical.join("site/ui")
+            root.home.canonical.join("site/ui")
         );
         Ok(())
     }
@@ -366,7 +511,7 @@ mod tests {
     #[test]
     fn service_provider_cache_paths_match_runtime_defaults() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = ServicePaths::new(dir.path())?;
+        let root = service_policy(dir.path())?;
         for (override_path, filename) in [
             ("", "3a21b9726a70febf6cf8252c654f8b61.yaml"),
             (", path: custom.yaml", "custom.yaml"),
@@ -392,9 +537,9 @@ mod tests {
                 ("inbound_providers", &inbound.path),
             ] {
                 let base = if override_path.is_empty() {
-                    root.canonical.join(directory)
+                    root.home.canonical.join(directory)
                 } else {
-                    root.canonical.clone()
+                    root.home.canonical.clone()
                 };
                 assert_eq!(
                     path.as_deref().map(Path::new),
@@ -409,7 +554,7 @@ mod tests {
     #[test]
     fn service_checks_only_selected_geodata_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = ServicePaths::new(dir.path())?;
+        let root = service_policy(dir.path())?;
         let data = dir.path().join("custom.dat");
         std::fs::write(&data, [])?;
         for name in [
@@ -433,13 +578,13 @@ mod tests {
     #[test]
     fn service_paths_validate_each_replacement_before_installation() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = ServicePaths::new(dir.path())?;
+        let root = service_policy(dir.path())?;
         let mut config =
             crate::Config::Str("mmdb: geo/data.mmdb".into()).try_parse()?;
         root.validate(&mut config)?;
         assert_eq!(
             Path::new(config.general.mmdb.as_deref().unwrap()),
-            root.canonical.join("geo/data.mmdb")
+            root.home.canonical.join("geo/data.mmdb")
         );
         for yaml in [
             "mmdb: ../other",

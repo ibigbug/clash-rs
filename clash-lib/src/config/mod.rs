@@ -1,6 +1,6 @@
 pub mod def;
 pub mod internal;
-pub mod service_paths;
+pub mod safe_paths;
 mod tunnel;
 mod utils;
 pub use def::DNSListen;

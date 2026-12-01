@@ -1445,6 +1445,7 @@ dependencies = [
  "dhat",
  "human-panic",
  "sentry",
+ "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
 ]

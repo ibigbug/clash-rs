@@ -43,22 +43,38 @@ If you previously ran ClashRS in compatibility mode with `cache.db`, reselect
 your proxies on the first run after upgrading. ClashRS saves those selections
 in `clash-rs-cache.db` and leaves the old file available to Mihomo.
 
+## Safe paths
+
+The CLI checks configuration-supplied paths by default, including GeoData,
+provider files and caches, certificates, dashboard files, and explicit profile
+paths sent to the reload API. Relative paths resolve from `-d` (the current
+directory when omitted). Safe paths apply in both normal and compatibility
+modes. A standalone caller can explicitly select a startup profile outside this
+directory with `-f`. Reloading that same profile with an empty API request
+keeps the startup selection.
+
+Set `SAFE_PATHS` in the core process environment to allow additional absolute
+directories. Separate entries with `;` on Windows or `:` on Unix. For example,
+on Linux, `SAFE_PATHS=/srv/providers:/srv/geodata` allows configuration files
+to reference assets under either directory. Existing symlinks and Windows
+reparse points below the selected root are rejected.
+
+Set `SKIP_SAFE_PATH_CHECK=true` to allow paths outside the configured roots.
+The values `1`, `t`, `T`, `true`, `TRUE`, and `True` enable this switch.
+The core reads both environment variables at startup.
+
 ## Clash Verge Service
 
-When a service launches ClashRS, pass `--service-mode -d <runtime-directory>`.
-This enables Mihomo compatibility and checks that the profile and referenced
-files, including provider caches and GeoData, stay inside that directory.
-The same checks apply to replacement profiles on reload.
+A core installed under `clash-verge-service/cores` automatically enables
+Mihomo compatibility and service-managed startup. Verge supplies its prepared
+runtime directory with `-d`, its profile with `-f`, and the controller endpoint
+with `-ext-ctl-pipe` or `-ext-ctl-unix`. On Windows the service supplies the
+named pipe security descriptor through `LISTEN_NAMEDPIPE_SDDL`. The service
+owns process restarts. Other launchers can opt into the same behavior with
+`--service-mode`.
 
-The service must supply its controller IPC endpoint with `--controller-ipc`.
-On Windows it must also supply the named pipe security descriptor through
-`--controller-pipe-sddl` or `LISTEN_NAMEDPIPE_SDDL`. A core installed under
-`clash-verge-service/cores` requires a launcher that passes `--service-mode`.
-
-Use `-t` to validate a prepared profile before starting the service.
+To validate a prepared profile without opening the controller, run:
 
 ```sh
-clash-rs --service-mode -d ./runtime -f config.yaml -t
+clash-rs -d ./runtime -f config.yaml -t
 ```
-
-This check runs without opening a controller or starting the core.

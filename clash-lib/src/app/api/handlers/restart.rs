@@ -5,7 +5,9 @@ use axum::{Json, response::IntoResponse};
 use serde_json::Map;
 
 pub async fn handle() -> impl IntoResponse {
-    if crate::config::service_paths::ServicePaths::current().is_some() {
+    if crate::config::safe_paths::SafePaths::current()
+        .is_some_and(|paths| paths.is_managed())
+    {
         return (
             http::StatusCode::CONFLICT,
             "restart the managed core through its service",

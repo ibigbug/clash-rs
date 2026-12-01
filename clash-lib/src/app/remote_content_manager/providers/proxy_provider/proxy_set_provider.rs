@@ -21,7 +21,7 @@ use crate::{
         },
     },
     common::errors::map_io_error,
-    config::{internal::proxy::OutboundProxyProtocol, service_paths::ServicePaths},
+    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths},
     proxy::{
         AnyOutboundHandler, anytls,
         direct::{self},
@@ -171,7 +171,7 @@ impl ProxySetProvider {
                 let proxies = scheme.proxies.ok_or_else(|| {
                     Error::InvalidConfig(format!("{n}: proxies is empty"))
                 })?;
-                let policy = ServicePaths::current();
+                let policy = SafePaths::current();
                 proxies
                     .into_iter()
                     .filter_map(|x| match OutboundProxyProtocol::try_from(x) {

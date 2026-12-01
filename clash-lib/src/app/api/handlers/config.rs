@@ -22,7 +22,7 @@ use crate::{
         inbound::manager::{InboundEndpoint, Ports},
         logging,
     },
-    config::{def, internal::config::BindAddress, service_paths::ServicePaths},
+    config::{def, internal::config::BindAddress, safe_paths::SafePaths},
 };
 
 #[derive(Serialize)]
@@ -185,7 +185,7 @@ async fn update_configs(
 
         // Non-empty explicit path: validate and reload from that file.
         (Some(p), None) if !p.is_empty() => {
-            let path = if let Some(root) = ServicePaths::current() {
+            let path = if let Some(root) = SafePaths::current() {
                 match root.config_file(Path::new(p)) {
                     Ok(file) => file,
                     Err(err) => {

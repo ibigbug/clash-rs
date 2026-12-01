@@ -55,3 +55,6 @@ human-panic = "2.0"
 
 
 aws-lc-rs = { version = "1.16", optional = true, default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

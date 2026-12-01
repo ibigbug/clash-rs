@@ -139,14 +139,14 @@ pub enum Config {
 impl Config {
     fn file_path(file: String) -> Result<PathBuf> {
         let path = PathBuf::from(file);
-        match config::service_paths::ServicePaths::current() {
-            Some(root) => root.config_file(&path),
-            None => Ok(path),
+        match config::safe_paths::SafePaths::current() {
+            Some(root) if root.is_managed() => root.config_file(&path),
+            _ => Ok(path),
         }
     }
 
     fn checked(mut config: InternalConfig) -> Result<InternalConfig> {
-        if let Some(root) = config::service_paths::ServicePaths::current() {
+        if let Some(root) = config::safe_paths::SafePaths::current() {
             root.validate(&mut config)?;
         }
         Ok(config)

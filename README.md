@@ -138,9 +138,13 @@ Options:
       --help-improve               Enable crash report to help improve clash
       --controller-ipc <IPC_PATH>  Specify the IPC path for the controller [aliases: --ext-ctl-pipe, --ext-ctl-unix]
       --compatibility              Enable compatibility mode for mihomo-consistent behavior
-      --service-mode               Confine configuration paths to the service runtime directory
+      --service-mode               Use service-managed startup (automatic for Verge Service)
   -h, --help                       Print help
 ```
+
+Configuration-supplied file paths are checked against the working directory by
+default. Use `SAFE_PATHS` to allow additional directories or
+`SKIP_SAFE_PATH_CHECK=true` to disable the check. See [Safe paths](COMPATIBILITY.md#safe-paths).
 
 To use ClashRS as a drop-in replacement for Mihomo, see [Mihomo compatibility](COMPATIBILITY.md).
 
