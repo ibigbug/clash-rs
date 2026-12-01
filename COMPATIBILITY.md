@@ -17,8 +17,8 @@ directory. If you omit `-d`, ClashRS uses the current directory.
 
 For a launcher with a fixed command line, set `CLASH_RS_COMPATIBILITY_MODE=1`
 in the core process environment. The value `true` also enables the mode,
-regardless of case. For a standalone core, turn it off by restarting with the
-variable unset and omitting `--compatibility`.
+regardless of case. To turn it off, restart the core with the variable unset
+and omit `--compatibility`.
 
 ## GeoData paths
 
@@ -49,7 +49,7 @@ The CLI checks configuration-supplied paths by default, including GeoData,
 provider files and caches, certificates, dashboard files, and explicit profile
 paths sent to the reload API. Relative paths resolve from `-d` (the current
 directory when omitted). Safe paths apply in both normal and compatibility
-modes. A standalone caller can explicitly select a startup profile outside this
+modes. You can explicitly select a startup profile outside this
 directory with `-f`. Reloading that same profile with an empty API request
 keeps the startup selection.
 
@@ -64,19 +64,3 @@ each path below that root and rejects further symlinks or Windows reparse points
 Set `SKIP_SAFE_PATH_CHECK=true` to allow paths outside the configured roots.
 The values `1`, `t`, `T`, `true`, `TRUE`, and `True` enable this switch.
 The core reads both environment variables at startup.
-
-## Clash Verge Service
-
-A core installed under `clash-verge-service/cores` automatically enables
-Mihomo compatibility and service-managed startup. Verge supplies its prepared
-runtime directory with `-d`, its profile with `-f`, and the controller endpoint
-with `-ext-ctl-pipe` or `-ext-ctl-unix`. On Windows the service supplies the
-named pipe security descriptor through `LISTEN_NAMEDPIPE_SDDL`. The service
-owns process restarts. Other launchers can opt into the same behavior with
-`--service-mode`.
-
-To validate a prepared profile without opening the controller, run:
-
-```sh
-clash-rs -d ./runtime -f config.yaml -t
-```

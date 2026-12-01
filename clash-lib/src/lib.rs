@@ -137,14 +137,6 @@ pub enum Config {
 }
 
 impl Config {
-    fn file_path(file: String) -> Result<PathBuf> {
-        let path = PathBuf::from(file);
-        match config::safe_paths::SafePaths::current() {
-            Some(root) if root.is_managed() => root.config_file(&path),
-            _ => Ok(path),
-        }
-    }
-
     fn checked(mut config: InternalConfig) -> Result<InternalConfig> {
         if let Some(root) = config::safe_paths::SafePaths::current() {
             root.validate(&mut config)?;
@@ -157,7 +149,7 @@ impl Config {
             Config::Def(c) => c.try_into(),
             Config::Internal(c) => Ok(c),
             Config::File(file) => {
-                TryInto::<def::Config>::try_into(Self::file_path(file)?)?.try_into()
+                TryInto::<def::Config>::try_into(PathBuf::from(file))?.try_into()
             }
             Config::Str(s) => s.parse::<def::Config>()?.try_into(),
         }?;
@@ -171,7 +163,7 @@ impl Config {
     /// Enable this via the `--strict-config` CLI flag.
     pub fn try_parse_strict(self) -> Result<InternalConfig> {
         let yaml = match self {
-            Config::File(file) => std::fs::read_to_string(Self::file_path(file)?)?,
+            Config::File(file) => std::fs::read_to_string(file)?,
             Config::Str(s) => s,
             // Def/Internal are already structured Rust values — no YAML to
             // check for unknown fields.

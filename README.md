@@ -138,7 +138,6 @@ Options:
       --help-improve               Enable crash report to help improve clash
       --controller-ipc <IPC_PATH>  Specify the IPC path for the controller [aliases: --ext-ctl-pipe, --ext-ctl-unix]
       --compatibility              Enable compatibility mode for mihomo-consistent behavior
-      --service-mode               Use service-managed startup (automatic for Verge Service)
   -h, --help                       Print help
 ```
 

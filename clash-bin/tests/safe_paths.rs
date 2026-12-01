@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 
 #[test]
 fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
@@ -14,59 +14,32 @@ fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
         "proxy-providers: {p: {type: file, path: '../shared files/nodes.yaml'}}",
     )?;
 
-    let check = |exe: &Path, file: &Path| {
-        let mut command = Command::new(exe);
+    let check = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clash-rs"));
         command
             .arg("-d")
             .arg(&home)
             .arg("-f")
-            .arg(file)
+            .arg(&profile)
             .arg("-t")
             .env_remove("SAFE_PATHS")
             .env_remove("SKIP_SAFE_PATH_CHECK")
             .env_remove("CLASH_RS_COMPATIBILITY_MODE");
         command
     };
-    let exe = Path::new(env!("CARGO_BIN_EXE_clash-rs"));
-    let denied = check(exe, &profile).output()?;
+    let denied = check().output()?;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("SAFE_PATHS"));
     for (key, value) in [
         ("SAFE_PATHS", shared.as_os_str()),
         ("SKIP_SAFE_PATH_CHECK", "true".as_ref()),
     ] {
-        let output = check(exe, &profile).env(key, value).output()?;
+        let output = check().env(key, value).output()?;
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    // Reproduce the service's installation layout without installing a service.
-    let cores = temp.path().join("clash-verge-service/cores");
-    fs::create_dir_all(&cores)?;
-    let managed = cores.join(exe.file_name().unwrap());
-    fs::copy(exe, &managed)?;
-    let external_profile = check(&managed, &profile)
-        .env("SAFE_PATHS", &shared)
-        .output()?;
-    assert!(!external_profile.status.success());
-    assert!(
-        String::from_utf8_lossy(&external_profile.stderr).contains("SAFE_PATHS")
-    );
-    let prepared = home.join("config.yaml");
-    fs::copy(&profile, &prepared)?;
-    let denied = check(&managed, &prepared).output()?;
-    assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("SAFE_PATHS"));
-    let output = check(&managed, &prepared)
-        .env("SAFE_PATHS", shared)
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     Ok(())
 }

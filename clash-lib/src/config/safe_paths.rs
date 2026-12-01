@@ -28,7 +28,6 @@ pub struct SafePaths {
     home: AllowedRoot,
     extra_roots: Vec<AllowedRoot>,
     skip_check: bool,
-    managed: bool,
     compatibility: bool,
 }
 
@@ -55,14 +54,9 @@ fn invalid_path() -> Error {
 }
 
 impl SafePaths {
-    pub fn install(
-        directory: &Path,
-        managed: bool,
-        compatibility: bool,
-    ) -> Result<&'static Self> {
+    pub fn install(directory: &Path, compatibility: bool) -> Result<&'static Self> {
         let policy = Self::from_settings(
             directory,
-            managed,
             compatibility,
             &std::env::var_os("SAFE_PATHS").unwrap_or_default(),
             &std::env::var("SKIP_SAFE_PATH_CHECK").unwrap_or_default(),
@@ -75,7 +69,6 @@ impl SafePaths {
 
     fn from_settings(
         directory: &Path,
-        managed: bool,
         compatibility: bool,
         safe_paths: &std::ffi::OsStr,
         skip_check: &str,
@@ -111,13 +104,8 @@ impl SafePaths {
                 skip_check,
                 "1" | "t" | "T" | "true" | "TRUE" | "True"
             ),
-            managed,
             compatibility,
         })
-    }
-
-    pub(crate) fn is_managed(&self) -> bool {
-        self.managed
     }
 
     pub(crate) fn current() -> Option<&'static Self> {
@@ -125,7 +113,7 @@ impl SafePaths {
     }
 
     // Check existing ancestors even when the final asset has yet to be created.
-    fn resolve(&self, path: &Path, config_file: bool) -> Result<PathBuf> {
+    pub(crate) fn asset_path(&self, path: &Path) -> Result<PathBuf> {
         if self.skip_check {
             return Ok(self.home.directory.join(path));
         }
@@ -148,17 +136,17 @@ impl SafePaths {
             })
             .min_by_key(|(_, suffix)| suffix.components().count());
         if let Some((root, suffix)) = alias {
-            // Apply reserved-name rules to the configured spelling too.
-            self.check_path(&absolute, config_file, false)?;
-            return self.check_path(&root.canonical.join(suffix), config_file, true);
+            // Validate the configured spelling before following the declared
+            // alias.
+            self.check_path(&absolute, false)?;
+            return self.check_path(&root.canonical.join(suffix), true);
         }
-        self.check_path(&absolute, config_file, true)
+        self.check_path(&absolute, true)
     }
 
     fn check_path(
         &self,
         absolute: &Path,
-        config_file: bool,
         check_filesystem: bool,
     ) -> Result<PathBuf> {
         let (root, relative) = std::iter::once(&self.home)
@@ -178,15 +166,6 @@ impl SafePaths {
                 Component::Normal(name) => name.to_str().ok_or_else(invalid_path)?,
                 _ => return Err(invalid_path()),
             };
-            if self.managed
-                && (part.to_ascii_lowercase().contains(".staging-")
-                    || (resolved == self.home.canonical
-                        && (part.eq_ignore_ascii_case(".runtime-manifest.json")
-                            || (!config_file
-                                && part.eq_ignore_ascii_case("config.yaml")))))
-            {
-                return Err(invalid_path());
-            }
             #[cfg(windows)]
             {
                 // DOS devices, alternate streams and short-name aliases also
@@ -250,14 +229,6 @@ impl SafePaths {
         Ok(resolved)
     }
 
-    pub fn config_file(&self, path: &Path) -> Result<PathBuf> {
-        self.resolve(path, true)
-    }
-
-    pub(crate) fn asset_path(&self, path: &Path) -> Result<PathBuf> {
-        self.resolve(path, false)
-    }
-
     fn asset(&self, value: &mut String) -> Result<()> {
         *value = self
             .asset_path(Path::new(value))?
@@ -299,12 +270,6 @@ impl SafePaths {
             Proxy::Tuic(p) => (&mut p.tls_cert, &mut p.tls_key),
             #[cfg(feature = "naive")]
             Proxy::Naive(p) => {
-                if self.managed && p.cronet_lib_path.is_some() {
-                    return Err(Error::InvalidConfig(
-                        "custom Cronet libraries are unavailable in service mode"
-                            .into(),
-                    ));
-                }
                 if !self.skip_check {
                     self.optional(&mut p.cronet_lib_path)?;
                 }
@@ -409,14 +374,6 @@ impl SafePaths {
                 InboundProviderDef::File(p) => self.asset(&mut p.path)?,
             }
         }
-        if self.managed
-            && url::Url::parse(&config.tun.device_id)
-                .is_ok_and(|u| u.scheme() == "fd")
-        {
-            return Err(Error::InvalidConfig(
-                "inherited TUN descriptors are unavailable in service mode".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -425,12 +382,12 @@ impl SafePaths {
 mod tests {
     use super::*;
 
-    fn service_policy(directory: &Path) -> Result<SafePaths> {
-        SafePaths::from_settings(directory, true, true, "".as_ref(), "")
+    fn compatibility_policy(directory: &Path) -> Result<SafePaths> {
+        SafePaths::from_settings(directory, true, "".as_ref(), "")
     }
 
     #[test]
-    fn path_list_and_skip_switch_apply_independently_of_service_mode() -> Result<()>
+    fn path_list_and_skip_switch_apply_independently_of_compatibility() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
@@ -441,9 +398,9 @@ mod tests {
         let excluded = temp.path().join("shared files sibling");
         let list =
             std::env::join_paths([shared.as_path(), Path::new(""), &other]).unwrap();
-        for managed in [false, true] {
+        for compatibility in [false, true] {
             let policy =
-                SafePaths::from_settings(&home, managed, managed, &list, "invalid")?;
+                SafePaths::from_settings(&home, compatibility, &list, "invalid")?;
             for root in [&shared, &shared.canonicalize()?] {
                 assert_eq!(
                     policy.asset_path(&root.join("new.yaml"))?,
@@ -458,7 +415,7 @@ mod tests {
             assert!(policy.asset_path(&excluded.join("new.yaml")).is_err());
             for value in ["1", "t", "T", "true", "TRUE", "True"] {
                 let policy =
-                    SafePaths::from_settings(&home, managed, managed, &list, value)?;
+                    SafePaths::from_settings(&home, compatibility, &list, value)?;
                 assert!(
                     policy.asset_path(&excluded.join("new.yaml")).is_ok(),
                     "{value}"
@@ -466,7 +423,7 @@ mod tests {
             }
             for value in ["", "false", "0", "TrUe", " true ", "yes"] {
                 let policy =
-                    SafePaths::from_settings(&home, managed, managed, &list, value)?;
+                    SafePaths::from_settings(&home, compatibility, &list, value)?;
                 assert!(
                     policy.asset_path(&excluded.join("new.yaml")).is_err(),
                     "{value}"
@@ -492,8 +449,7 @@ mod tests {
         symlink(&shared, &alias)?;
         symlink(&versions, shared.join("versions"))?;
 
-        let policy =
-            SafePaths::from_settings(&home, true, true, alias.as_os_str(), "")?;
+        let policy = SafePaths::from_settings(&home, true, alias.as_os_str(), "")?;
         assert_eq!(
             policy.asset_path(Path::new("assets/nodes.yaml"))?,
             shared.canonicalize()?.join("nodes.yaml")
@@ -507,41 +463,30 @@ mod tests {
         let nested = alias.join("versions");
         for roots in [[&alias, &nested], [&nested, &alias]] {
             let list = std::env::join_paths(roots).unwrap();
-            let policy = SafePaths::from_settings(&home, true, true, &list, "")?;
+            let policy = SafePaths::from_settings(&home, true, &list, "")?;
             assert_eq!(
                 policy.asset_path(&nested.join("nodes.yaml"))?,
                 versions.canonicalize()?.join("nodes.yaml")
             );
         }
 
-        let reserved = home.join(".assets.staging-1");
-        symlink(shared, &reserved)?;
-        let policy =
-            SafePaths::from_settings(&home, true, true, reserved.as_os_str(), "")?;
-        assert!(policy.asset_path(&reserved.join("nodes.yaml")).is_err());
         Ok(())
     }
 
     #[test]
-    fn service_paths_confine_existing_and_new_assets() -> Result<()> {
+    fn paths_confine_existing_and_new_assets() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = service_policy(dir.path())?;
+        let root = compatibility_policy(dir.path())?;
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "{}")?;
-        assert_eq!(root.config_file(&config)?, config.canonicalize()?);
-        for path in [
-            "../other.yaml",
-            ".",
-            ".runtime-manifest.json",
-            ".config.yaml.staging-1",
-        ] {
-            assert!(root.config_file(Path::new(path)).is_err(), "{path}");
+        assert_eq!(root.asset_path(&config)?, config.canonicalize()?);
+        for path in ["../other.yaml", "."] {
+            assert!(root.asset_path(Path::new(path)).is_err(), "{path}");
         }
-        assert!(root.asset_path(Path::new("./config.yaml")).is_err());
         assert!(root.asset_path(Path::new("providers/config.yaml")).is_ok());
         assert!(root.asset_path(Path::new("vendors~main.js")).is_ok());
         assert!(
-            root.config_file(&dir.path().with_extension("other"))
+            root.asset_path(&dir.path().with_extension("other"))
                 .is_err()
         );
         #[cfg(windows)]
@@ -564,9 +509,9 @@ mod tests {
     }
 
     #[test]
-    fn service_dashboard_directory_is_optional_and_below_root() -> Result<()> {
+    fn dashboard_directory_is_optional_and_below_root() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = service_policy(dir.path())?;
+        let root = compatibility_policy(dir.path())?;
         for yaml in ["external-ui: ''", "external-ui: '   '"] {
             let mut config = crate::Config::Str(yaml.into()).try_parse()?;
             root.validate(&mut config)?;
@@ -584,9 +529,9 @@ mod tests {
     }
 
     #[test]
-    fn service_provider_cache_paths_match_runtime_defaults() -> Result<()> {
+    fn provider_cache_paths_match_runtime_defaults() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = service_policy(dir.path())?;
+        let root = compatibility_policy(dir.path())?;
         for (override_path, filename) in [
             ("", "3a21b9726a70febf6cf8252c654f8b61.yaml"),
             (", path: custom.yaml", "custom.yaml"),
@@ -627,9 +572,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn service_checks_only_selected_geodata_paths() -> Result<()> {
+    fn checks_only_selected_geodata_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = service_policy(dir.path())?;
+        let root = compatibility_policy(dir.path())?;
         let data = dir.path().join("custom.dat");
         std::fs::write(&data, [])?;
         for name in [
@@ -651,9 +596,9 @@ mod tests {
     }
 
     #[test]
-    fn service_paths_validate_each_replacement_before_installation() -> Result<()> {
+    fn paths_validate_each_replacement_before_installation() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = service_policy(dir.path())?;
+        let root = compatibility_policy(dir.path())?;
         let mut config =
             crate::Config::Str("mmdb: geo/data.mmdb".into()).try_parse()?;
         root.validate(&mut config)?;
@@ -664,7 +609,6 @@ mod tests {
         for yaml in [
             "mmdb: ../other",
             "external-ui: ../ui",
-            "tun: {enable: false, device: FD://3}",
             "proxy-providers: {p: {type: file, path: ../nodes}}",
         ] {
             let mut replacement = crate::Config::Str(yaml.into()).try_parse()?;
