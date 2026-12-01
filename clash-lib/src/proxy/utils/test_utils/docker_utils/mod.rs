@@ -764,6 +764,8 @@ pub async fn clash_process_e2e_throughput(
     // since the binary now defaults `--compatibility` to false, we just omit
     // the flag entirely.
     let mut child = tokio::process::Command::new(binary)
+        // The generated profiles reference the shared MMDB and TLS fixtures.
+        .env("SAFE_PATHS", config_helper::test_config_base_dir())
         .arg("-c")
         .arg(&cfg_path)
         .kill_on_drop(true)
