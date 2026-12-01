@@ -182,29 +182,31 @@ skip-test = true
 
 # macOS
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-apple-darwin"
 extra-args = "-F plus,naive-static,naive-download"
 
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
 target = "aarch64-apple-darwin"
 release-name = "aarch64-apple-darwin"
+skip-test = true
 extra-args = "-F plus,naive-static,naive-download"
 
 # macOS static-crt
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-apple-darwin-static-crt"
 extra-args = "-F plus,naive-static,naive-download"
 rustflags = "-Ctarget-feature=+crt-static --cfg tokio_unstable"
 
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
 target = "aarch64-apple-darwin"
 release-name = "aarch64-apple-darwin-static-crt"
+skip-test = true
 tool = "cargo"
 extra-args = "-F plus,naive-static,naive-download"
 rustflags = "-Ctarget-feature=+crt-static --cfg tokio_unstable"

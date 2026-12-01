@@ -50,7 +50,14 @@ extra-args = "-F plus,naive-static,naive-download"
 nasm = true
 
 [[target]]
-os = "macos-latest"
+os = "macos-15-intel"
+target = "x86_64-apple-darwin"
+release-name = "x86_64-apple-darwin"
+extra-args = "-F plus,naive-static,naive-download"
+
+[[target]]
+os = "macos-15-intel"
 target = "aarch64-apple-darwin"
 release-name = "aarch64-apple-darwin"
+skip-test = true
 extra-args = "-F plus,naive-static,naive-download"
