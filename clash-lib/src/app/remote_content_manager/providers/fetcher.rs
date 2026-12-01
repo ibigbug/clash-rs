@@ -170,7 +170,10 @@ where
             // check). Doing it to a watched `File` vehicle would re-trigger the
             // watcher in an endless read→touch→event loop.
             if vehicle.typ() != ProviderVehicleType::File {
-                filetime::set_file_times(vehicle.path(), now.into(), now.into())?;
+                fs::set_times(
+                    vehicle.path(),
+                    fs::FileTimes::new().set_accessed(now).set_modified(now),
+                )?;
             }
             return Ok((proxies, true));
         }

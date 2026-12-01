@@ -1326,7 +1326,6 @@ dependencies = [
  "erased-serde",
  "etherparse 0.21.1",
  "eyre",
- "filetime",
  "flate2",
  "futures",
  "generic-array 1.4.2",
@@ -7533,8 +7532,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+source = "git+https://github.com/Watfaq/rustls.git?branch=watfaq%2F0.23.46#e2812c48a982a3db6a2abec62377ff7ff285046b"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -7543,6 +7541,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
+ "x25519-dalek 2.0.1",
  "zeroize",
 ]
 
@@ -12640,8 +12639,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "rustls"
-version = "0.23.45"
-source = "git+https://github.com/Watfaq/rustls.git?branch=watfaq%2F0.23.45#63d10d50f2308478f366f14f9f81e378f5911e3c"
