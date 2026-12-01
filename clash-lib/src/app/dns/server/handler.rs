@@ -2,7 +2,7 @@ use super::DEFAULT_DNS_SERVER_TTL;
 use crate::app::dns::{ThreadSafeDNSResolver, helper::build_dns_response_message};
 use hickory_proto::{
     op::{Message, ResponseCode},
-    rr::{RData, Record, rdata::A},
+    rr::{RData, Record, RecordType, rdata::A},
 };
 use tracing::debug;
 
@@ -11,8 +11,8 @@ pub async fn exchange_with_resolver<'a>(
     req: &'a Message,
     enhanced: bool,
 ) -> Result<Message, watfaq_dns::DNSError> {
-    if req.queries.first().map(|q| q.query_type())
-        == Some(hickory_proto::rr::RecordType::AAAA)
+    let query = req.queries.first();
+    if query.is_some_and(|q| q.query_type() != RecordType::A)
         || !resolver.fake_ip_enabled()
     {
         return match resolver.exchange(req).await {
@@ -24,24 +24,20 @@ pub async fn exchange_with_resolver<'a>(
         };
     }
 
-    let name = req
-        .queries
-        .first()
-        .ok_or(watfaq_dns::DNSError::InvalidOpQuery(
-            "malformed query message".to_string(),
-        ))?
+    let name = query
+        .ok_or_else(|| {
+            watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
+        })?
         .name()
         .clone();
-
-    let host = req
-        .queries
-        .first()
-        .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
-        .unwrap();
+    let host = name.to_ascii();
 
     let mut res = build_dns_response_message(req, false, false);
 
-    match resolver.resolve_v4(&host, enhanced).await {
+    match resolver
+        .resolve_v4(host.trim_end_matches('.'), enhanced)
+        .await
+    {
         Ok(resp) => match resp {
             Some(ip) => {
                 let rdata = RData::A(A(ip));
@@ -63,5 +59,45 @@ pub async fn exchange_with_resolver<'a>(
             debug!("dns resolve error: {}", e);
             Err(watfaq_dns::DNSError::QueryFailed(e.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+    use hickory_proto::{
+        op::Query,
+        rr::{Name, RecordType, rdata::TXT},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn fake_ip_preserves_upstream_txt_answer() {
+        let mut request = Message::query();
+        let name = Name::from_ascii("example.test.").unwrap();
+        request.add_query(Query::query(name.clone(), RecordType::TXT));
+        let answer = Record::from_rdata(
+            name,
+            60,
+            RData::TXT(
+                TXT::try_new(std::iter::once(b"example".as_slice())).unwrap(),
+            ),
+        );
+        let mut upstream = build_dns_response_message(&request, true, false);
+        upstream.add_answer(answer);
+        let expected = upstream.clone();
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver
+            .expect_exchange()
+            .withf(|req| req.queries[0].query_type() == RecordType::TXT)
+            .once()
+            .return_once(move |_| Ok(upstream));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let response = exchange_with_resolver(&resolver, &request, true)
+            .await
+            .unwrap();
+        assert_eq!(response, expected);
     }
 }
