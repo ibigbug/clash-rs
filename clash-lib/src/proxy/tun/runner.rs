@@ -9,10 +9,9 @@
 //!            tun_to_stack
 //! ```
 //!
-//! All four loops run in one task; whichever ends first (or cancellation)
-//! stops the runner. Per-connection tasks they spawned (TCP streams, UDP
-//! forwarding) are not joined or cancelled here; they run until their own
-//! I/O ends.
+//! When any loop ends or the runner is cancelled, the runner drops the other
+//! loops, including the UDP forwarding session. Accepted TCP streams run in
+//! separate tasks until their own I/O ends.
 
 use std::{
     sync::Arc,
