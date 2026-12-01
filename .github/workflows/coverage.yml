@@ -21,7 +21,7 @@ concurrency:
 jobs:
   compile:
     # A skipped label event gets its own check name.
-    name: ${{ github.event.label.name && github.event.label.name != 'ci:full' && 'Unrelated label' || 'Coverage' }}
+    name: ${{ github.event.label.name && github.event.label.name != 'ci:full' && 'Unrelated label' || format('Coverage ({0})', matrix.os) }}
     if: ${{ !github.event.label.name || github.event.label.name == 'ci:full' }}
     runs-on: ${{ matrix.os }}
     strategy:
