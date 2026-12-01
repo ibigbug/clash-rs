@@ -138,12 +138,11 @@ Options:
       --help-improve               Enable crash report to help improve clash
       --controller-ipc <IPC_PATH>  Specify the IPC path for the controller [aliases: --ext-ctl-pipe, --ext-ctl-unix]
       --compatibility              Enable compatibility mode for mihomo-consistent behavior
+      --service-mode               Confine configuration paths to the service runtime directory
   -h, --help                       Print help
 ```
 
 To use ClashRS as a drop-in replacement for Mihomo, see [Mihomo compatibility](COMPATIBILITY.md).
-
-When using Clash Verge Service, keep configuration files and referenced assets inside the service runtime directory.
 
 ## FFI
 
