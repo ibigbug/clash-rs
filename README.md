@@ -141,7 +141,7 @@ Options:
   -h, --help                       Print help
 ```
 
-See [Compatibility mode](.github/docs/compatibility/README.md) for using ClashRS with Clash Verge or sharing a data directory with Mihomo.
+To use ClashRS as a drop-in replacement for Mihomo, see [Compatibility mode](COMPATIBILITY.md).
 
 ## FFI
 

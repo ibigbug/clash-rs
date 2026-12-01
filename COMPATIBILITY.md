@@ -1,8 +1,8 @@
 # Compatibility mode
 
-Use compatibility mode when running ClashRS from Clash Verge or when switching
-between ClashRS and Mihomo in the same data directory. The cores can share
-GeoData files while keeping their saved proxy selections separate.
+Enable compatibility mode to use ClashRS as a drop-in replacement for Mihomo.
+Launchers such as Clash Verge can reuse the same data directory and GeoData
+files. ClashRS keeps its saved proxy selections in a separate cache.
 
 ## Enable the mode
 
