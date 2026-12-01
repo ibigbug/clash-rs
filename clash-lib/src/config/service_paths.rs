@@ -230,22 +230,20 @@ impl ServicePaths {
     }
 
     pub(crate) fn validate(&self, config: &mut InternalConfig) -> Result<()> {
-        // Startup applies these defaults after validation.
-        for path in [
-            StartupOverrides::COMPAT_MMDB,
-            StartupOverrides::COMPAT_GEOSITE,
-            StartupOverrides::COMPAT_CACHE,
-        ] {
-            self.asset_path(Path::new(path))?;
-        }
+        self.asset_path(Path::new(StartupOverrides::COMPAT_CACHE))?;
         let general = &mut config.general;
-        for path in [
-            &mut general.mmdb,
-            &mut general.asn_mmdb,
-            &mut general.geosite,
+        for (path, default) in [
+            (&mut general.mmdb, StartupOverrides::COMPAT_MMDB),
+            (&mut general.geosite, StartupOverrides::COMPAT_GEOSITE),
         ] {
-            self.optional(path)?;
+            if let Some(path) = path {
+                self.asset(path)?;
+            } else {
+                // Startup supplies this path after validation.
+                self.asset_path(Path::new(default))?;
+            }
         }
+        self.optional(&mut general.asn_mmdb)?;
         let ui = &mut general.controller.external_ui;
         if ui.as_ref().is_some_and(|path| path.trim().is_empty()) {
             *ui = None;
@@ -403,6 +401,31 @@ mod tests {
                     Some(base.join(filename).as_path())
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_checks_only_selected_geodata_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = ServicePaths::new(dir.path())?;
+        let data = dir.path().join("custom.dat");
+        std::fs::write(&data, [])?;
+        for name in [
+            StartupOverrides::COMPAT_MMDB,
+            StartupOverrides::COMPAT_GEOSITE,
+        ] {
+            std::os::unix::fs::symlink(&data, dir.path().join(name))?;
+        }
+
+        let mut explicit =
+            crate::Config::Str("mmdb: custom.mmdb\ngeosite: custom.dat".into())
+                .try_parse()?;
+        root.validate(&mut explicit)?;
+        for yaml in ["mmdb: custom.mmdb", "geosite: custom.dat"] {
+            let mut config = crate::Config::Str(yaml.into()).try_parse()?;
+            assert!(root.validate(&mut config).is_err(), "{yaml}");
         }
         Ok(())
     }
