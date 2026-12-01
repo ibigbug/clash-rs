@@ -48,6 +48,12 @@ fn clean_absolute(path: &Path) -> PathBuf {
     cleaned
 }
 
+fn invalid_path() -> Error {
+    Error::InvalidConfig(
+        "path must be inside the working directory or SAFE_PATHS".into(),
+    )
+}
+
 impl SafePaths {
     pub fn install(
         directory: &Path,
@@ -120,11 +126,6 @@ impl SafePaths {
 
     // Check existing ancestors even when the final asset has yet to be created.
     fn resolve(&self, path: &Path, config_file: bool) -> Result<PathBuf> {
-        let invalid = || {
-            Error::InvalidConfig(
-                "path must be inside the working directory or SAFE_PATHS".into(),
-            )
-        };
         if self.skip_check {
             return Ok(self.home.directory.join(path));
         }
@@ -132,9 +133,34 @@ impl SafePaths {
             && (path.has_root()
                 || matches!(path.components().next(), Some(Component::Prefix(_))))
         {
-            return Err(invalid());
+            return Err(invalid_path());
         }
         let absolute = clean_absolute(&self.home.directory.join(path));
+        // An explicitly named root can itself be a link. Use the destination
+        // captured at startup even when a broader root also matches its name.
+        let alias = self
+            .extra_roots
+            .iter()
+            .filter(|root| root.directory != root.canonical)
+            .filter_map(|root| {
+                let suffix = absolute.strip_prefix(&root.directory).ok()?;
+                Some((root, suffix))
+            })
+            .min_by_key(|(_, suffix)| suffix.components().count());
+        if let Some((root, suffix)) = alias {
+            // Apply reserved-name rules to the configured spelling too.
+            self.check_path(&absolute, config_file, false)?;
+            return self.check_path(&root.canonical.join(suffix), config_file, true);
+        }
+        self.check_path(&absolute, config_file, true)
+    }
+
+    fn check_path(
+        &self,
+        absolute: &Path,
+        config_file: bool,
+        check_filesystem: bool,
+    ) -> Result<PathBuf> {
         let (root, relative) = std::iter::once(&self.home)
             .chain(&self.extra_roots)
             .find_map(|root| {
@@ -144,13 +170,13 @@ impl SafePaths {
                     .ok()?;
                 Some((root, relative))
             })
-            .ok_or_else(invalid)?;
+            .ok_or_else(invalid_path)?;
         let mut resolved = root.canonical.clone();
         for component in relative.components() {
             let part = match component {
                 Component::CurDir => continue,
-                Component::Normal(name) => name.to_str().ok_or_else(invalid)?,
-                _ => return Err(invalid()),
+                Component::Normal(name) => name.to_str().ok_or_else(invalid_path)?,
+                _ => return Err(invalid_path()),
             };
             if self.managed
                 && (part.to_ascii_lowercase().contains(".staging-")
@@ -159,7 +185,7 @@ impl SafePaths {
                             || (!config_file
                                 && part.eq_ignore_ascii_case("config.yaml")))))
             {
-                return Err(invalid());
+                return Err(invalid_path());
             }
             #[cfg(windows)]
             {
@@ -194,10 +220,13 @@ impl SafePaths {
                                 || matches!(n, "¹" | "²" | "³")
                         })
                 {
-                    return Err(invalid());
+                    return Err(invalid_path());
                 }
             }
             resolved.push(part);
+            if !check_filesystem {
+                continue;
+            }
             match std::fs::symlink_metadata(&resolved) {
                 Ok(metadata) => {
                     #[cfg(windows)]
@@ -205,10 +234,10 @@ impl SafePaths {
                         & 0x400
                         != 0
                     {
-                        return Err(invalid());
+                        return Err(invalid_path());
                     }
                     if !metadata.is_file() && !metadata.is_dir() {
-                        return Err(invalid());
+                        return Err(invalid_path());
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -216,7 +245,7 @@ impl SafePaths {
             }
         }
         if resolved == root.canonical {
-            return Err(invalid());
+            return Err(invalid_path());
         }
         Ok(resolved)
     }
@@ -444,6 +473,52 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicitly_listed_link_roots_keep_checks_below_the_root() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let shared = temp.path().join("shared");
+        let versions = temp.path().join("versions");
+        for dir in [&home, &shared, &versions] {
+            std::fs::create_dir(dir)?;
+        }
+        let alias = home.join("assets");
+        symlink(&shared, &alias)?;
+        symlink(&versions, shared.join("versions"))?;
+
+        let policy =
+            SafePaths::from_settings(&home, true, true, alias.as_os_str(), "")?;
+        assert_eq!(
+            policy.asset_path(Path::new("assets/nodes.yaml"))?,
+            shared.canonicalize()?.join("nodes.yaml")
+        );
+        assert!(
+            policy
+                .asset_path(Path::new("assets/versions/nodes.yaml"))
+                .is_err()
+        );
+
+        let nested = alias.join("versions");
+        for roots in [[&alias, &nested], [&nested, &alias]] {
+            let list = std::env::join_paths(roots).unwrap();
+            let policy = SafePaths::from_settings(&home, true, true, &list, "")?;
+            assert_eq!(
+                policy.asset_path(&nested.join("nodes.yaml"))?,
+                versions.canonicalize()?.join("nodes.yaml")
+            );
+        }
+
+        let reserved = home.join(".assets.staging-1");
+        symlink(shared, &reserved)?;
+        let policy =
+            SafePaths::from_settings(&home, true, true, reserved.as_os_str(), "")?;
+        assert!(policy.asset_path(&reserved.join("nodes.yaml")).is_err());
         Ok(())
     }
 

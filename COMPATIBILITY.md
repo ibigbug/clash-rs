@@ -56,8 +56,10 @@ keeps the startup selection.
 Set `SAFE_PATHS` in the core process environment to allow additional absolute
 directories. Separate entries with `;` on Windows or `:` on Unix. For example,
 on Linux, `SAFE_PATHS=/srv/providers:/srv/geodata` allows configuration files
-to reference assets under either directory. Existing symlinks and Windows
-reparse points below the selected root are rejected.
+to reference assets under either directory. An explicitly listed directory can
+be a symbolic link or Windows junction. ClashRS resolves it at startup. When
+listed link roots overlap, the most specific match applies. ClashRS checks
+each path below that root and rejects further symlinks or Windows reparse points.
 
 Set `SKIP_SAFE_PATH_CHECK=true` to allow paths outside the configured roots.
 The values `1`, `t`, `T`, `true`, `TRUE`, and `True` enable this switch.
