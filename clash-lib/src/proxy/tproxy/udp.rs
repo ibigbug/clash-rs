@@ -213,9 +213,25 @@ mod tests {
                     continue;
                 }
                 let sender = UdpSocket::bind(SocketAddr::new(dst.ip(), 0)).await?;
-                sender.send_to(b"oversized", dst).await?;
-                sender.send_to(b"ok", dst).await?;
                 let mut buf = [0; 4];
+                sender.send_to(b"oversized", dst).await?;
+                // Keep GRO from merging the two datagrams into one read.
+                let recv_one = if bind_addr.is_ipv4() {
+                    recv::<SockaddrIn>
+                } else {
+                    recv::<SockaddrIn6>
+                };
+                let fd = receiver.socket.as_raw_fd();
+                let truncated = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    receiver.socket.async_io(Interest::READABLE, || {
+                        recv_one(fd, &mut buf, &mut receiver.control)
+                    }),
+                )
+                .await??;
+                assert!(truncated.is_none());
+
+                sender.send_to(b"ok", dst).await?;
                 let meta = tokio::time::timeout(
                     Duration::from_secs(5),
                     receiver.recv_msg(&mut buf),
