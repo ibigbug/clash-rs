@@ -186,12 +186,12 @@ rand = "0.10"
 tracing = "0.1"
 
 shadowsocks = { version = "1.25", optional = true, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.32"
+maxminddb = "0.33"
 public-suffix = "0.1"
 murmur3 = "0.5"
 
-arti-client = { version = "0.47", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
-tor-rtcompat = { version = "0.47", optional = true, default-features = false, features = ["tokio", "rustls"] }
+arti-client = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
+tor-rtcompat = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls"] }
 
 
 # Keep all Wind crates on the same exact revision.
@@ -219,7 +219,7 @@ criterion = { version = "0.8", features = ["html_reports", "async_tokio"], optio
 memory-stats = "1.0.0"
 
 # ssh
-russh = { version = "0.62.7", default-features = false, features = ["async-trait","rsa"], optional = true }
+russh = { version = "0.64.1", default-features = false, features = ["async-trait","rsa"], optional = true }
 dirs = { version = "7.0", optional = true }
 totp-rs = { version = "^5.7", features = ["serde_support"], optional = true }
 
@@ -234,7 +234,7 @@ aws-lc-rs = { version = "1", default-features = false, optional = true }
 # tproxy
 etherparse = {version = "0.21", optional = true }
 tempfile = "3.27"
-notify = "8"
+notify = "9"
 percent-encoding = "2.3.2"
 radix_trie = "0.3"
 aho-corasick = "1.1"
@@ -274,7 +274,7 @@ sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
 hyperlocal = { version = "0.9", features = ["client"] }
 
 [target.'cfg(any(target_os="linux", target_os="android"))'.dependencies]
-nix = { version = "0.31.4", features = ["net", "uio"], optional = true }
+nix = { version = "0.32.0", features = ["net", "uio"], optional = true }
 
 [target.'cfg(macos)'.dependencies]
 security-framework = "3.7.0"
