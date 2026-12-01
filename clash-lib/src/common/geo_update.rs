@@ -1,7 +1,6 @@
 use super::{
     geodata::{
-        DEFAULT_GEOSITE_DOWNLOAD_URL, DEFAULT_GEOSITE_UPDATE_URL, GeoData,
-        GeoDataLookup, GeoDataLookupTrait,
+        DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData, GeoDataLookup, GeoDataLookupTrait,
     },
     http::HttpClient,
     mmdb::{
@@ -34,7 +33,7 @@ pub(crate) enum Database {
 struct Source {
     kind: Database,
     path: PathBuf,
-    url: String,
+    urls: Vec<String>,
 }
 
 #[derive(Default)]
@@ -67,12 +66,6 @@ impl GeoDatabases {
                 DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL,
             ),
             (
-                Database::GeoSite,
-                &config.geosite,
-                &config.geosite_download_url,
-                DEFAULT_GEOSITE_DOWNLOAD_URL,
-            ),
-            (
                 Database::Asn,
                 &config.asn_mmdb,
                 &config.asn_mmdb_download_url,
@@ -82,27 +75,30 @@ impl GeoDatabases {
             let Some(path) = path else { continue };
             let path = cwd.join(path);
             let download_url = url.as_deref().unwrap_or(default_url).to_owned();
-            match kind {
-                Database::GeoSite => {
-                    snapshot.sites = Some(
-                        GeoData::new(&path, download_url.clone(), client.clone())
-                            .await?,
-                    )
-                }
-                _ => {
-                    snapshot.mmdb.insert(
-                        kind,
-                        Mmdb::new(&path, download_url.clone(), client.clone())
-                            .await?,
-                    );
-                }
-            }
-            let url = if kind == Database::GeoSite && url.is_none() {
-                DEFAULT_GEOSITE_UPDATE_URL.into()
-            } else {
-                download_url
-            };
-            sources.push(Source { kind, path, url });
+            snapshot.mmdb.insert(
+                kind,
+                Mmdb::new(&path, download_url.clone(), client.clone()).await?,
+            );
+            sources.push(Source {
+                kind,
+                path,
+                urls: vec![download_url],
+            });
+        }
+        if let Some(path) = &config.geosite {
+            let path = cwd.join(path);
+            let urls = config.geosite_download_url.clone().unwrap_or_else(|| {
+                DEFAULT_GEOSITE_DOWNLOAD_URLS
+                    .iter()
+                    .map(|&url| url.to_owned())
+                    .collect()
+            });
+            snapshot.sites = Some(GeoData::new(&path, &urls, client).await?);
+            sources.push(Source {
+                kind: Database::GeoSite,
+                path,
+                urls,
+            });
         }
         Ok(Self {
             sources,
@@ -133,7 +129,7 @@ impl GeoDatabases {
     }
 
     pub async fn update(&self, client: &HttpClient) -> anyhow::Result<()> {
-        let files = tokio::time::timeout(
+        let mut files = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             self.stage_downloads(client),
         )
@@ -143,14 +139,15 @@ impl GeoDatabases {
         let live = self.live.clone();
         tokio::task::spawn_blocking(move || {
             let mut next = Snapshot::default();
-            for file in &files {
+            for file in &mut files {
                 for &kind in &file.kinds {
                     let candidate = file.data.path();
                     match kind {
                         Database::GeoSite => {
-                            let sites = GeoData::decode(&fs::read(candidate)?)?;
-                            sites.validate()?;
-                            next.sites = Some(sites);
+                            next.sites = Some(match file.sites.take() {
+                                Some(sites) => sites,
+                                None => GeoData::open_verified(candidate)?,
+                            });
                         }
                         _ => {
                             let mmdb = Mmdb::open_verified(candidate).with_context(
@@ -194,7 +191,7 @@ impl GeoDatabases {
                 Err(e) => return Err(e.into()),
             };
             if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
-                if existing.url != source.url {
+                if existing.urls != source.urls {
                     bail!(
                         "conflicting GeoData download URLs for {}",
                         path.display()
@@ -203,12 +200,22 @@ impl GeoDatabases {
                 existing.kinds.push(source.kind);
             } else {
                 let parent = path.parent().context("GeoData path has no parent")?;
-                let data = download_to_temp(&source.url, parent, client)
-                    .await
-                    .with_context(|| format!("downloading {:?}", source.kind))?;
+                let (data, sites) = if source.kind == Database::GeoSite {
+                    let (data, sites) =
+                        GeoData::download(&source.urls, parent, client)
+                            .await
+                            .context("downloading GeoSite")?;
+                    (data, Some(sites))
+                } else {
+                    let data = download_to_temp(&source.urls[0], parent, client)
+                        .await
+                        .with_context(|| format!("downloading {:?}", source.kind))?;
+                    (data, None)
+                };
                 files.push(StagedFile {
                     path,
-                    url: source.url.clone(),
+                    urls: source.urls.clone(),
+                    sites,
                     kinds: vec![source.kind],
                     data,
                 });
@@ -282,7 +289,8 @@ impl DomainGroupMatcher for LiveGroup {
 struct StagedFile {
     kinds: Vec<Database>,
     path: PathBuf,
-    url: String,
+    urls: Vec<String>,
+    sites: Option<GeoData>,
     data: NamedTempFile,
 }
 
@@ -366,7 +374,8 @@ mod tests {
                 path,
                 data,
                 kinds: vec![],
-                url: String::new(),
+                urls: vec![],
+                sites: None,
             })
         };
         let first = staged(path.clone())?;

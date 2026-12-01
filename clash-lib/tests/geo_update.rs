@@ -192,6 +192,46 @@ rules:
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn geosite_mirrors_follow_configured_order() -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let remote = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let assets = axum::Router::new().fallback_service(ServeDir::new(remote.path()));
+    tokio::spawn(async move { axum::serve(listener, assets).await.unwrap() });
+
+    let primary = remote.path().join("primary");
+    let fallback = remote.path().join("fallback");
+    fs::write(&fallback, OLD)?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let config = format!(
+        "external-controller: 127.0.0.1:{port}
+geosite: sites.dat
+geosite-download-url: ['{origin}/primary', '{origin}/fallback']
+rules: ['GEOSITE,TST,DIRECT', 'MATCH,DIRECT']"
+    );
+    let _clash = start_instance(config, cwd.path(), vec![port])?;
+    let path = cwd.path().join("sites.dat");
+    let update = format!("http://127.0.0.1:{port}/configs/geo");
+    assert_eq!(fs::read(&path)?, OLD); // The primary returned 404 at startup.
+
+    fs::write(&primary, b"invalid database")?;
+    fs::write(&fallback, NEW)?;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    assert_eq!(fs::read(&path)?, NEW);
+
+    fs::write(&primary, OLD)?;
+    request(&update, Method::POST, StatusCode::NO_CONTENT).await;
+    assert_eq!(fs::read(&path)?, OLD);
+
+    fs::remove_file(&primary)?;
+    fs::remove_file(&fallback)?;
+    request(&update, Method::POST, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(fs::read(path)?, OLD);
+    Ok(())
+}
+
 #[tokio::test]
 async fn geo_update_switches_live_rules_and_preserves_the_last_good_batch()
 -> anyhow::Result<()> {

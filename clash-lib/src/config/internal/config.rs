@@ -109,7 +109,7 @@ pub struct General {
     pub asn_mmdb_download_url: Option<String>,
 
     pub geosite: Option<String>,
-    pub geosite_download_url: Option<String>,
+    pub geosite_download_url: Option<Vec<String>>,
 }
 
 pub struct Profile {

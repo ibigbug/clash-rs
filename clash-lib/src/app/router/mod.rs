@@ -516,7 +516,7 @@ mod tests {
     use crate::{
         app::dns::{MockClashResolver, SystemResolver},
         common::{
-            geodata::{DEFAULT_GEOSITE_DOWNLOAD_URL, GeoData},
+            geodata::{DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData},
             http::new_http_client,
             mmdb::{DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb},
         },
@@ -745,9 +745,9 @@ mod tests {
         let client = new_http_client(real_resolver.clone(), None).unwrap();
 
         let geodata = GeoData::new(
-            temp_dir.path().join("geodata.geodata"),
-            DEFAULT_GEOSITE_DOWNLOAD_URL.to_string(),
-            client,
+            &temp_dir.path().join("geodata.geodata"),
+            DEFAULT_GEOSITE_DOWNLOAD_URLS,
+            &client,
         )
         .await
         .unwrap();

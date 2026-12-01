@@ -130,12 +130,16 @@ mod tests {
         Error,
         app::dns::SystemResolver,
         common::{
-            geodata::{DEFAULT_GEOSITE_DOWNLOAD_URL, GeoData},
+            geodata::geodata_proto::{
+                Domain, GeoSite, GeoSiteList,
+                domain::{Attribute, Type},
+            },
             http::new_http_client,
-            utils::download,
         },
         tests::initialize,
     };
+    use httpmock::MockServer;
+    use prost::Message;
 
     struct TestSuite<'a> {
         country_code: &'a str,
@@ -155,9 +159,43 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir()?;
         let out_path = dir.path().join("geosite.dat");
-        download(DEFAULT_GEOSITE_DOWNLOAD_URL, &out_path, &client).await?;
-
-        let loader = GeoData::from_file(&out_path).await?;
+        // Domain membership changes in the daily release. Exercise the matcher
+        // against a known database served through the normal download path.
+        let group = |country_code: &str, entries: &[(&str, &[&str])]| GeoSite {
+            country_code: country_code.into(),
+            domain: entries
+                .iter()
+                .map(|(name, attrs)| Domain {
+                    r#type: Type::Domain.into(),
+                    value: (*name).into(),
+                    attribute: attrs
+                        .iter()
+                        .map(|&key| Attribute {
+                            key: key.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let bytes = GeoSiteList {
+            entry: vec![
+                group("CN", &[("bilibili.com", &[]), ("baidu.com", &[])]),
+                group(
+                    "MICROSOFT",
+                    &[("microsoft.com", &["cn"]), ("bing.com", &[])],
+                ),
+                group("YOUTUBE", &[("youtube.com", &[])]),
+            ],
+        }
+        .encode_to_vec();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/geosite.dat");
+            then.status(200).body(bytes);
+        });
+        let loader =
+            GeoData::new(&out_path, &[server.url("/geosite.dat")], &client).await?;
 
         let suites = [
             TestSuite {
@@ -174,6 +212,7 @@ mod tests {
                 expected_results: vec![
                     ("www.microsoft.com", true),
                     ("dcg.microsoft.com", true),
+                    ("www.bing.com", false),
                     ("www.bilibili.com", false),
                 ],
             },
@@ -197,7 +236,12 @@ mod tests {
             let matcher_group = loader.compile(suite.country_code).unwrap();
 
             for (domain, expected) in suite.expected_results.iter() {
-                assert_eq!(matcher_group.apply(domain), *expected);
+                assert_eq!(
+                    matcher_group.apply(domain),
+                    *expected,
+                    "{}: {domain}",
+                    suite.country_code
+                );
             }
         }
 

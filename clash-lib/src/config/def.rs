@@ -430,8 +430,10 @@ pub struct Config {
     pub asn_mmdb_download_url: Option<String>,
     /// Geosite database path relative to the $CWD
     pub geosite: Option<String>,
-    /// Geosite database download url
-    pub geosite_download_url: Option<String>,
+    /// GeoSite download mirrors, in preference order. Also accepts a single
+    /// URL.
+    #[serde(default, deserialize_with = "super::utils::deserialize_download_urls")]
+    pub geosite_download_url: Option<Vec<String>>,
 
     // these options has default vals,
     // and needs extra processing

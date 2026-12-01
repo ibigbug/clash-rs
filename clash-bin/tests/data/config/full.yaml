@@ -83,7 +83,11 @@ asn-mmdb: Country-asn.mmdb   # ASN database (optional)
 # asn-mmdb-download-url: "https://github.com/Loyalsoldier/geoip/releases/download/.../Country-asn.mmdb"
 
 geosite: geosite.dat    # GeoSite database for GEOSITE rules (optional)
-# geosite-download-url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/.../geosite.dat"
+# Initial downloads and updates try these mirrors in order for the latest
+# GeoSite database. A single URL is also accepted.
+# geosite-download-url:
+#   - "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
+#   - "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 
 # ── Profile ───────────────────────────────────────────────────────────────────
 profile:
