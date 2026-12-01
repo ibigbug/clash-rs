@@ -11,5 +11,7 @@
 
 ### Checklist
 
+<!-- Maintainers can add the ci:full label to run the full build and coverage matrices. -->
+
 - [ ] Tests added or not needed
 - [ ] Docs updated or not needed

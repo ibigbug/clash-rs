@@ -6,6 +6,7 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 concurrency:
@@ -31,7 +32,9 @@ jobs:
     with:
       rust-toolchain: "1.99.1"
       packages: "clash-rs"
-      target-config-file: ${{ github.event_name == 'pull_request' && '.github/target-pr.toml' || '.github/target.toml' }}
+      target-config-file: >-
+        ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+            && '.github/target-pr.toml' || '.github/target.toml' }}
       rustflags: ""
       enable-tmate: false
       enable-sccache: true
