@@ -51,6 +51,8 @@ fn server_failure(query: &Message) -> Message {
 pub(crate) struct DnsHijacker {
     resolver: ThreadSafeDNSResolver,
     tasks: JoinSet<()>,
+    /// Set while queries are being dropped, so a burst logs one warning.
+    saturated: bool,
 }
 
 impl DnsHijacker {
@@ -58,6 +60,7 @@ impl DnsHijacker {
         Self {
             resolver,
             tasks: JoinSet::new(),
+            saturated: false,
         }
     }
 
@@ -70,9 +73,16 @@ impl DnsHijacker {
     {
         while self.tasks.try_join_next().is_some() {}
         if self.tasks.len() >= MAX_IN_FLIGHT {
-            warn!("too many in-flight hijacked dns queries, dropping query");
+            if !self.saturated {
+                self.saturated = true;
+                warn!(
+                    "{MAX_IN_FLIGHT} hijacked dns queries in flight, dropping new \
+                     queries until some finish"
+                );
+            }
             return false;
         }
+        self.saturated = false;
         let resolver = self.resolver.clone();
         self.tasks.spawn(async move {
             match exchange(&resolver, &query).await {
@@ -172,10 +182,47 @@ mod tests {
     async fn spawn_drops_queries_past_the_limit() {
         let mut hijacker = DnsHijacker::new(txt_resolver());
         let query = txt_query().to_vec().unwrap();
-        // Replies that never finish keep every query in flight.
+        // Replies that never finish keep every query in flight. Yielding lets
+        // each task resolve and park on its reply before the next spawn.
         for _ in 0..MAX_IN_FLIGHT {
             assert!(hijacker.spawn(query.clone(), |_| std::future::pending()));
+            tokio::task::yield_now().await;
         }
-        assert!(!hijacker.spawn(query, |_| std::future::pending()));
+        assert!(!hijacker.spawn(query.clone(), |_| std::future::pending()));
+    }
+
+    #[tokio::test]
+    async fn finished_queries_free_their_slots() {
+        let mut hijacker = DnsHijacker::new(txt_resolver());
+        let query = txt_query().to_vec().unwrap();
+        for _ in 0..MAX_IN_FLIGHT * 2 {
+            assert!(hijacker.spawn(query.clone(), |_| async {}));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_hijacker_releases_in_flight_queries() {
+        let resolver = txt_resolver();
+        let weak = Arc::downgrade(&resolver);
+        let mut hijacker = DnsHijacker::new(resolver);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(hijacker.spawn(
+            txt_query().to_vec().unwrap(),
+            move |_| async move {
+                let _ = rx.await;
+            }
+        ));
+        tokio::task::yield_now().await;
+        drop(hijacker);
+        // Aborted tasks drop their futures when the runtime next polls them.
+        for _ in 0..16 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(tx.is_closed());
     }
 }
