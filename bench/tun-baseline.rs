@@ -225,7 +225,7 @@ mod tests {
     const SERVER: &str = "https://github.com";
 
     fn current() -> Value {
-        json!({"tun": {"throughput_bps": 2_000_000_000_u64, "bytes_transferred": 1000, "duration_seconds": 10}})
+        json!({"build_profile": "dev", "tun": {"throughput_bps": 2_000_000_000_u64, "bytes_transferred": 1000, "duration_seconds": 10}})
     }
 
     fn comment(gist: Option<Result<Vec<u8>>>) -> Result<String> {
@@ -266,6 +266,15 @@ mod tests {
         assert!(report.contains("Comparison with Baseline (master)"));
         assert!(report.contains("+100.0%"));
         assert!(report.contains("/actions/runs/7"));
+
+        data.as_object_mut()
+            .context("expected measurement object")?
+            .remove("build_profile");
+        let gist = json!({"files": {(FILE): {"content": data.to_string()}}});
+        let report = comment(Some(Ok(serde_json::to_vec(&gist)?)))?;
+        assert!(report.contains("2.00 Gbps"));
+        assert!(report.contains("Skipped comparison with the `release` baseline."));
+        assert!(!report.contains("Comparison with Baseline"));
         Ok(())
     }
 

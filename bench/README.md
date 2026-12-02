@@ -250,7 +250,7 @@ The project includes automated TUN throughput benchmarking that runs on every PR
 
 3. **Execution**:
    - Creates a veth pair (veth0 <-> veth1 @ namespace) with TEST-NET-1 IPs
-   - Builds the PR code in release mode
+   - Builds the benchmarked revision with the Cargo dev profile
    - Runs TUN benchmark with traffic routing through TUN device
    - Compares with the master result in the Gist
    - Posts results as a PR comment
@@ -261,6 +261,9 @@ The project includes automated TUN throughput benchmarking that runs on every PR
    - Performance difference percentage
    - Warning if regression exceeds 5%
    - Clash-rs logs available as downloadable artifact
+
+CI uses Cargo dev builds for PR and master throughput benchmarks. Reports compare
+only measurements from the same profile. Older CI measurements used release.
 
 ### Test Methodology
 
@@ -281,9 +284,9 @@ The benchmark uses **veth pairs with network namespaces** to ensure traffic actu
 ### Running Benchmarks Locally
 
 ```bash
-# Build clash-rs (default features, same as CI; --all-features enables
-# telemetry, which slows the data path far below normal)
-cargo build --release --bin clash-rs
+# Use the same dev build and default features as CI.
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --bin clash-rs
+export CLASH_BINARY="$PWD/target/debug/clash-rs"
 
 # Run the benchmark (includes baseline test)
 python3 bench/run_tun_benchmark.py \
@@ -302,7 +305,7 @@ python3 bench/run_tun_benchmark.py \
 TUN_BENCHMARK_GIST_ID=$(gh variable get TUN_BENCHMARK_GIST_ID)
 gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
 python3 bench/compare_results.py \
-  --current results.json \
+  --current <(jq '.build_profile = "dev"' results.json) \
   --baseline master.json \
   --output comment.md
 ```

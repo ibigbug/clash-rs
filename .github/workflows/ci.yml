@@ -25,7 +25,7 @@ env:
 jobs:
   build:
     name: Build
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@feac6acc6dbea654a0dbbbad888dae320ba901d4
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@b662c8715350dc868ca2057c84b7f0155816cbe0
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
@@ -38,12 +38,13 @@ jobs:
       enable-tmate: false
       enable-sccache: true
       sccache-max-size: "500M"
+      build-release: &publishes-release ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) }}
       only-clippy-tests-on-pr: true
       cross-docker-tests: true
 
   release-watfaq:
     name: Release (Watfaq)
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+    if: *publishes-release
     needs: [build]
     uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
     secrets:
@@ -55,7 +56,7 @@ jobs:
 
   release-local:
     name: Release (local)
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+    if: *publishes-release
     needs: [build]
     uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
     secrets:
@@ -69,7 +70,7 @@ jobs:
     name: Docker
     # Multi-arch image builds are slow and only consume cache/minutes on PRs
     # without publishing anything useful.
-    if: github.event_name != 'pull_request'
+    if: *publishes-release
     needs: [build]
     uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@8f9f159e4bbdd0f33e6f1cb6868977e5c924a0b7
     with:

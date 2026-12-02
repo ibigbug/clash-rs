@@ -245,8 +245,16 @@ def main():
         print("Error: Could not load current results", file=sys.stderr)
         return 1
 
-    # Generate comment
+    # Historical CI results used release and did not record their profile.
+    profile = current.get("build_profile", "release")
+    baseline_profile = baseline.get("build_profile", "release") if baseline else None
+    if baseline and baseline_profile != profile:
+        baseline = None
+
     comment = generate_comment(current, baseline)
+    comment += f"\n\nCargo profile: `{profile}`."
+    if baseline_profile and baseline_profile != profile:
+        comment += f" Skipped comparison with the `{baseline_profile}` baseline."
 
     # Write to file
     with open(args.output, "w") as f:
