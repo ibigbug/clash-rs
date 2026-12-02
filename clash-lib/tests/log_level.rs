@@ -158,13 +158,20 @@ async fn config_api_updates_running_log_filter() {
     // The YAML parses, but the missing MMDB has no usable download URL.
     let invalid =
         format!("{config}mmdb: missing.mmdb\nmmdb-download-url: 'not a URI'\n");
-    request(
+    let response = request(
         &url,
         Method::PUT,
         json!({"payload": invalid}),
         StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
+    let error: Value = serde_json::from_slice(&response).unwrap();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("mmdb download failed")
+    );
     check_level(&url, &proxy, &events, "debug").await;
 
     request(

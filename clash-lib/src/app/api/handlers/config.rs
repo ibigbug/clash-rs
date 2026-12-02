@@ -232,7 +232,12 @@ async fn update_configs(
         .await
     {
         Ok(_) => match wait.await {
-            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Err(e)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message": e.to_string()})),
+            )
+                .into_response(),
             Err(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config reload did not complete",

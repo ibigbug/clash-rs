@@ -174,7 +174,7 @@ impl Config {
 }
 
 enum ConfigCommand {
-    Reload(Box<Config>, oneshot::Sender<()>),
+    Reload(Box<Config>, oneshot::Sender<Result<()>>),
     UpdateGeo(oneshot::Sender<anyhow::Result<()>>),
 }
 
@@ -433,6 +433,7 @@ async fn start_with_overrides(
                 Ok(c) => c,
                 Err(e) => {
                     error!("failed to reload config: {}", e);
+                    let _ = done.send(Err(e));
                     continue;
                 }
             };
@@ -453,6 +454,7 @@ async fn start_with_overrides(
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     error!("failed to reload config: {}", e);
+                    let _ = done.send(Err(e));
                     continue;
                 }
             };
@@ -462,6 +464,7 @@ async fn start_with_overrides(
                 && let Err(e) = logging::set_log_level(log_level)
             {
                 error!("failed to reload log filter: {e}");
+                let _ = done.send(Err(e.into()));
                 continue;
             }
 
@@ -495,7 +498,7 @@ async fn start_with_overrides(
                 current_controller_cfg = new_controller_cfg;
             }
 
-            let _ = done.send(());
+            let _ = done.send(Ok(()));
         }
         Ok::<(), Error>(())
     });
