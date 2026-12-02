@@ -458,18 +458,21 @@ mod tests {
             serde_json::from_value(cfg["listeners"].clone())?;
         let labels: HashSet<_> =
             listeners.iter().map(|l| l.proxy.as_str()).collect();
-        assert_eq!(labels.len(), 33);
+        assert_eq!(listeners.len(), 32);
+        assert_eq!(labels.len(), listeners.len());
+        assert!(labels.contains("shadowquic-plain"));
+        assert!(labels.contains("shadowquic-plain-netem"));
+        assert!(!labels.contains("shadowquic-over-stream"));
         assert_eq!(
             listeners
                 .iter()
                 .map(|l| l.port)
                 .collect::<HashSet<_>>()
                 .len(),
-            33
+            listeners.len()
         );
-        assert_eq!(listeners.len(), 33);
         let proxies = cfg["proxies"].as_array().unwrap();
-        assert_eq!(proxies.len(), 33);
+        assert_eq!(proxies.len(), listeners.len());
         assert_eq!(
             labels,
             proxies

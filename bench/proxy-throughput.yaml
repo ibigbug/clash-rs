@@ -213,14 +213,6 @@ listeners:
     target: $iperf3_target
     proxy: shadowquic-plain
 
-  - name: in-shadowquic-over-stream
-    type: tunnel
-    network: [tcp]
-    listen: 127.0.0.1
-    port: 20026
-    target: $iperf3_target
-    proxy: shadowquic-over-stream
-
   - name: in-ssh-password
     type: tunnel
     network: [tcp]
@@ -558,19 +550,6 @@ proxies:
     zero-rtt: true
     username: bench
     password: $password
-
-  - name: shadowquic-over-stream
-    type: shadowquic
-    server: $docker.shadowquic
-    port: 10002
-    server-name: echo.free.beeceptor.com
-    sni: echo.free.beeceptor.com
-    alpn: [h3]
-    zero-rtt: true
-    username: bench
-    password: $password
-    over-stream: true
-    udp-over-stream: true
 
   - name: ssh-password
     type: ssh
