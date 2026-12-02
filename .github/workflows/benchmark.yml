@@ -1,6 +1,13 @@
 name: TUN Throughput Benchmark
 
 on:
+  push:
+    branches: ["master"]
+    paths:
+      - 'clash-lib/src/proxy/tun/**'
+      - 'clash-netstack/**'
+      - 'bench/**'
+      - '.github/workflows/benchmark.yml'
   pull_request:
     branches: ["master"]
     paths:
@@ -16,9 +23,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  TUN_BENCHMARK_GIST_ID: ${{ vars.TUN_BENCHMARK_GIST_ID }}
   RUST_TOOLCHAIN: "stable"
   BENCH_DURATION: "10"  # Duration in seconds for each benchmark run
 
@@ -28,11 +36,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout PR branch
+      - name: Checkout benchmark revision
         uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Full history for comparison
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # An older PR head can predate the action used by this workflow.
       - name: Checkout cache action from workflow revision
@@ -81,7 +89,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
 
-      - name: Run benchmark on PR code
+      - name: Run TUN benchmark
         id: pr_benchmark
         run: |
           echo "Starting TUN benchmark..."
@@ -122,30 +130,11 @@ jobs:
           path: clash-rs-bench.log
           retention-days: 30
 
-      # Check for committed baseline file
-      - name: Check for baseline file
-        id: check_baseline
-        run: |
-          if [ -f "bench/baseline-tun-benchmark.json" ]; then
-            echo "baseline_exists=true" >> $GITHUB_OUTPUT
-            echo "✓ Found committed baseline file"
-            cat bench/baseline-tun-benchmark.json | head -20
-          else
-            echo "baseline_exists=false" >> $GITHUB_OUTPUT
-            echo "⚠️  No baseline file found - comparison will be skipped"
-            echo "To create a baseline, run the benchmark on master and commit the result."
-          fi
-
-      - name: Compare results and generate comment
-        id: compare
-        if: steps.check_baseline.outputs.baseline_exists == 'true'
-        run: |
-          echo "Using committed baseline file"
-          python3 bench/compare_results.py \
-            --current benchmark-pr.json \
-            --baseline bench/baseline-tun-benchmark.json \
-            --output benchmark-comment.md
-        continue-on-error: true
+      - name: Compare with the latest master benchmark
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash bench/tun-baseline.sh compare
 
       - name: Post PR comment
         if: github.event_name == 'pull_request'
@@ -155,27 +144,7 @@ jobs:
           script: |
             const fs = require('fs');
 
-            // Read comment from file or generate fallback
-            let commentBody;
-            if (fs.existsSync('benchmark-comment.md')) {
-              commentBody = fs.readFileSync('benchmark-comment.md', 'utf8');
-            } else if ('${{ steps.check_baseline.outputs.baseline_exists }}' === 'false') {
-              commentBody = '## ⚠️ TUN Throughput Benchmark Results\n\n';
-              commentBody += '**No baseline file found** - comparison skipped.\n\n';
-              commentBody += 'To enable benchmark comparisons:\n';
-              commentBody += '1. Run the benchmark script on the master branch\n';
-              commentBody += '2. Commit the generated `bench/baseline-tun-benchmark.json` file\n';
-              commentBody += '3. Future PRs will compare against this baseline\n\n';
-              commentBody += '### PR Benchmark\n';
-              if (fs.existsSync('benchmark-pr.json')) {
-                const prData = fs.readFileSync('benchmark-pr.json', 'utf8');
-                commentBody += '```json\n' + prData + '\n```\n';
-              } else {
-                commentBody += '❌ PR benchmark failed - check workflow logs\n';
-              }
-            } else {
-              commentBody = '⚠️ Benchmark comparison failed - check workflow logs for details.';
-            }
+            const commentBody = fs.readFileSync('benchmark-comment.md', 'utf8');
 
             if (context.payload.pull_request.head.repo.full_name !== process.env.GITHUB_REPOSITORY) {
               await core.summary.addRaw(commentBody).write();
@@ -225,7 +194,8 @@ jobs:
             clash-rs-bench.log
           retention-days: 30
 
-      - name: Note on performance comparison
-        if: steps.compare.outcome == 'failure'
-        run: |
-          echo "::notice::Performance comparison detected a change (>10%) — see benchmark artifacts for details"
+      - name: Publish master benchmark to Gist
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.TUN_BENCHMARK_GIST_TOKEN }}
+        run: bash bench/tun-baseline.sh publish

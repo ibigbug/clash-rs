@@ -242,24 +242,22 @@ The project includes automated TUN throughput benchmarking that runs on every PR
    - `bench/**`
    - `.github/workflows/benchmark.yml`
 
-2. **Baseline Comparison**:
-   - The repo includes a committed baseline file (`bench/baseline-tun-benchmark.json`)
-   - This baseline represents the performance of the latest master branch
-   - PRs are compared against this baseline (no need to rebuild master every time)
-   - When a PR with good performance is merged, update the baseline for future comparisons
+2. **Baseline comparison**: Successful runs on `master` publish the complete
+   benchmark result to a Gist. PRs read the latest result and link to its source
+   run. An empty Gist produces a report with only the current measurements.
 
 3. **Execution**:
    - Creates a veth pair (veth0 <-> veth1 @ namespace) with TEST-NET-1 IPs
    - Builds the PR code in release mode
    - Runs TUN benchmark with traffic routing through TUN device
-   - Compares with committed baseline file
+   - Compares with the master result in the Gist
    - Posts results as a PR comment
 
 4. **Results**: The workflow posts a comment showing:
    - Current PR throughput performance
    - Comparison with baseline (master branch)
    - Performance difference percentage
-   - Warning if regression exceeds 10%
+   - Warning if regression exceeds 5%
    - Clash-rs logs available as downloadable artifact
 
 ### Test Methodology
@@ -291,53 +289,39 @@ python3 bench/run_tun_benchmark.py \
   --duration 10 \
   --output results.json
 
-# Run TUN-only benchmark (skip baseline, like CI)
+# Run TUN-only benchmark (skip the direct connection measurement)
 python3 bench/run_tun_benchmark.py \
   --config bench/tun-benchmark.yaml \
   --duration 10 \
   --output results.json \
   --skip-baseline
 
-# Compare with baseline
+# Download the latest master result and compare locally
+gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
 python3 bench/compare_results.py \
   --current results.json \
-  --baseline bench/baseline-tun-benchmark.json \
+  --baseline master.json \
   --output comment.md
 ```
 
-### Updating the Baseline
+### Configure the master baseline
 
-When merging a PR that improves performance or after significant changes.
-The baseline must come from the same build the workflow benchmarks — default
-features, no `--all-features` (`telemetry` writes a Chrome trace and skews the
-numbers) — and ideally from a CI runner: the simplest way is to download the
-`benchmark-pr-results` artifact of a manual `workflow_dispatch` run on
-master and commit it as-is. A PR run measures the PR head, so only use one
-whose tested code is identical to master (e.g. a PR that only touches CI).
+Create a publicly readable Gist with an initial `tun-benchmark.json` containing
+`{}`. Set the repository Actions variable `TUN_BENCHMARK_GIST_ID` to its ID.
+Set the Actions secret `TUN_BENCHMARK_GIST_TOKEN` to a token owned by the
+Gist owner with Gists write permission. Only the master publication step uses
+this token.
 
-```bash
-# Same build as CI: default features only
-cargo build --release --bin clash-rs
-
-# Run benchmark to generate new baseline
-python3 bench/run_tun_benchmark.py \
-  --config bench/tun-benchmark.yaml \
-  --duration 10 \
-  --output bench/baseline-tun-benchmark.json \
-  --skip-baseline
-
-# Commit the updated baseline
-git add bench/baseline-tun-benchmark.json
-git commit -m "chore: update TUN benchmark baseline"
-```
-
-The committed baseline becomes the reference point for all future PRs.
+Pushes to `master` matching the benchmark paths update the same file with the
+complete measurements and source commit and run. Failed measurements and reruns
+of older workflow runs preserve the latest result. To refresh it manually,
+run **TUN Throughput Benchmark** on `master`.
 
 ### Configuration
 
 - **Benchmark config**: `bench/tun-benchmark.yaml` - Minimal TUN config for CI
 - **Test duration**: Default 10 seconds (configurable via `--duration`)
-- **Regression threshold**: 10% decrease triggers a warning
+- **Regression threshold**: 5% decrease triggers a warning
 - **Server**: Uses localhost iperf3 server
 
 ### Requirements
