@@ -72,7 +72,7 @@ jobs:
     # without publishing anything useful.
     if: github.event_name != 'pull_request'
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@v2.0.4
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@8f9f159e4bbdd0f33e6f1cb6868977e5c924a0b7
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'clash-rs'
