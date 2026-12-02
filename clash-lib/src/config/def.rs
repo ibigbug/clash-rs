@@ -52,6 +52,8 @@ impl Default for DnsHijack {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunConfig {
+    /// Enable the TUN device. Defaults to false.
+    #[serde(default)]
     pub enable: bool,
     #[serde(alias = "device-url", alias = "device")]
     #[serde(default = "default_tun_device_id")]
@@ -935,6 +937,21 @@ mod tests {
         "#;
         let c = cfg.parse::<Config>().expect("should parse");
         assert_eq!(c.port, Some(Port(9090)));
+    }
+
+    #[test]
+    fn tun_enable_defaults_to_false() {
+        for (yaml, expected) in [
+            ("tun: {}", false),
+            ("tun: {mtu: 1400}", false),
+            ("tun: {enable: false}", false),
+            ("tun: {enable: true}", true),
+        ] {
+            for parsed in [yaml.parse::<Config>(), super::check_unknown_fields(yaml)]
+            {
+                assert_eq!(parsed.unwrap().tun.unwrap().enable, expected, "{yaml}");
+            }
+        }
     }
 
     #[test]
