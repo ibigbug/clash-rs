@@ -1,11 +1,7 @@
 ARG CROSS_BASE_IMAGE
 FROM $CROSS_BASE_IMAGE
 
-# Use the Ubuntu Azure mirror for host packages on GitHub's Linux runners.
-# Cross images use both legacy .list files and deb822 .sources files.
-RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
-        -exec sed -Ei 's#https?://(archive|security)(\.archive)?\.ubuntu\.com/ubuntu\b#https://azure.archive.ubuntu.com/ubuntu#g' {} + && \
-    apt-get update && \
+RUN apt-get update && \
     apt-get install -y --no-install-recommends clang llvm && \
     rm -rf /var/lib/apt/lists/*
 
