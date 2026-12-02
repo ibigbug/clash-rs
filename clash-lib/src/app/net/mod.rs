@@ -120,21 +120,24 @@ impl std::fmt::Display for OutboundInterface {
     }
 }
 
-pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
-    let now = std::time::Instant::now();
-
-    let outbound = network_interface::NetworkInterface::show()
+fn find_interface(
+    predicate: impl FnMut(&NetworkInterface) -> bool,
+) -> Option<OutboundInterface> {
+    NetworkInterface::show()
         .ok()?
         .into_iter()
-        .find(|iface| iface.name == name)?
-        .into();
+        .find(predicate)
+        .map(Into::into)
+}
 
+pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
+    let now = std::time::Instant::now();
+    let outbound = find_interface(|iface| iface.name == name)?;
     trace!(
         "found interface by name: {:?}, took: {}ms",
         outbound,
         now.elapsed().as_millis()
     );
-
     Some(outbound)
 }
 
@@ -229,6 +232,15 @@ impl Display for Interface {
 }
 
 impl Interface {
+    pub(crate) fn resolve(&self) -> Option<OutboundInterface> {
+        match self {
+            Self::Name(name) => get_interface_by_name(name),
+            Self::IpAddr(ip) => find_interface(|iface| {
+                iface.addr.iter().any(|addr| addr.ip() == *ip)
+            }),
+        }
+    }
+
     pub fn into_ip_addr(self) -> Option<IpAddr> {
         match self {
             Interface::IpAddr(ip) => Some(ip),

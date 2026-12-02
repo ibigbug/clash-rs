@@ -565,7 +565,15 @@ async fn create_components(
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
     let (default_interface, tun_mark) = if config.tun.enable {
-        (get_outbound_interface(), config.tun.so_mark)
+        let interface = match &config.general.interface {
+            Some(interface) => Some(interface.resolve().ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "outbound interface {interface} not found"
+                ))
+            })?),
+            None => get_outbound_interface(),
+        };
+        (interface, config.tun.so_mark)
     } else {
         (None, None)
     };
@@ -842,6 +850,48 @@ mod tests {
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
+
+    #[test]
+    fn tun_resolves_outbound_interface_by_name_and_address() {
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+        let (name, address, index) = NetworkInterface::show()
+            .unwrap()
+            .into_iter()
+            .find_map(|iface| {
+                Some((
+                    iface.name,
+                    iface.addr.first()?.ip().to_string(),
+                    iface.index,
+                ))
+            })
+            .expect("local interface with an IP address");
+        for (key, value) in [("interface", name), ("interface-name", address)] {
+            let profile = serde_json::json!({(key): value});
+            let cfg = Config::Str(profile.to_string()).try_parse().unwrap();
+            assert_eq!(
+                cfg.general.interface.unwrap().resolve().unwrap().index,
+                index
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_rejects_missing_outbound_interface() {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = Config::Str(
+            "tun: {enable: true}\ninterface: missing-clashrs-test-interface".into(),
+        )
+        .try_parse()
+        .unwrap();
+        let result =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::InvalidConfig(message)) if message.contains("missing-clashrs-test-interface")
+        ));
+    }
 
     #[test]
     fn startup_overrides_respect_each_new_configuration() -> crate::Result<()> {

@@ -69,7 +69,8 @@ external-ui: public
 #   allow-private-network: true
 
 # ── Outbound Interface ────────────────────────────────────────────────────────
-# Bind outbound connections to a specific network interface (not yet implemented)
+# With TUN enabled, select the outbound interface by name or local IP address.
+# Omit for automatic selection. interface-name is an alias for interface.
 # interface: en0
 
 # fwmark for outbound packets on Linux — use in iptables to avoid routing loops
