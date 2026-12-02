@@ -1,0 +1,33 @@
+name: Set up Rust compiler cache
+description: Restore the host target's sccache disk cache using the rust-build workflow's keys.
+runs:
+  using: composite
+  steps:
+    - name: Determine host target and cache directory
+      id: cache
+      shell: bash
+      run: |
+        host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+        test -n "$host"
+        case "$RUNNER_OS" in
+          Linux) dir=/tmp/sccache ;;
+          macOS) dir="$HOME/.sccache" ;;
+          Windows) dir="$USERPROFILE/.sccache" ;;
+        esac
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "target=$host" >> "$GITHUB_OUTPUT"
+        echo "SCCACHE_DIR=$dir" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=500M" >> "$GITHUB_ENV"
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.cache.outputs.dir }}
+        key: rust-build-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.run_id }}
+        restore-keys: |
+          rust-build-sccache-${{ steps.cache.outputs.target }}-${{ hashFiles('**/Cargo.lock') }}-
+          rust-build-sccache-${{ steps.cache.outputs.target }}-
+
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: sccache

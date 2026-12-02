@@ -33,6 +33,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: ./.github/actions/setup-sccache
+
       - name: Install cargo-edit
         run: cargo install cargo-edit
 

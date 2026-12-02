@@ -25,16 +25,7 @@ jobs:
         with:
           submodules: true
 
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: coverage-${{ hashFiles('**/Cargo.toml') }}-${{ matrix.os }}
+      - uses: ./.github/actions/setup-sccache
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov

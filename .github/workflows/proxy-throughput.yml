@@ -36,10 +36,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache Rust dependencies
-        uses: Itsusinn/rust-cache@92e40e4e88556b42f44b1a0c0e417d27f4e30f90
-        with:
-          key: throughput-${{ runner.os }}
+      - uses: ./.github/actions/setup-sccache
 
       - name: Install system dependencies
         run: |
