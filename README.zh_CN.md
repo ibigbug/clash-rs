@@ -35,11 +35,12 @@
 - **预编译二进制**：[GitHub Releases](https://github.com/Watfaq/clash-rs/releases)
 - **容器镜像**：[ghcr.io/watfaq/clash-rs](https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs)
   - 发布的 `amd64` 与 `arm64` 镜像基于 distroless Debian 13 运行 glibc 构建版本。请将配置文件挂载到 `/root/.config/clash/`。如需在容器内检查 YAML，可通过 `--entrypoint /usr/bin/yq` 直接调用内置的 `yq`。
+- **Android**：[clash-android](https://github.com/rust-proxy/clash-android)
 - **iOS / iPadOS**：[ChocLite](https://apps.apple.com/app/id6467517938)（基于 ClashRS 构建的官方 iOS 客户端；测试版见 [TestFlight](https://testflight.apple.com/join/cLy4Ub5C)）
 
   [![在 App Store 下载 ChocLite](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-  桌面端与 Android 客户端请参阅[图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/)。
+  桌面端客户端与 Web 面板请参阅[图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/)。
 
 ## 🍎 FFI（Apple 平台）
 

@@ -35,11 +35,12 @@ Full user documentation — including features, supported platforms, installatio
 - **Prebuilt Binaries**: [GitHub Releases](https://github.com/Watfaq/clash-rs/releases)
 - **Container Images**: [ghcr.io/watfaq/clash-rs](https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs)
   - Published `amd64` and `arm64` images run the glibc build on distroless Debian 13. Mount your configuration at `/root/.config/clash/`. To inspect YAML, run the bundled `yq` directly with `--entrypoint /usr/bin/yq`.
+- **Android**: [clash-android](https://github.com/rust-proxy/clash-android)
 - **iOS / iPadOS**: [ChocLite](https://apps.apple.com/app/id6467517938) (official iOS client built on ClashRS; beta builds on [TestFlight](https://testflight.apple.com/join/cLy4Ub5C))
 
   [![Download ChocLite on the App Store](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-  For desktop and Android clients, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
+  For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
 
 ## 🍎 FFI (Apple Platforms)
 
