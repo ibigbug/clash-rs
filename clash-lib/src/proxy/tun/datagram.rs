@@ -1,7 +1,7 @@
 use crate::{
     app::{
         dispatcher::Dispatcher,
-        dns::{ThreadSafeDNSResolver, exchange_with_resolver},
+        dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, SocketMark},
     },
     proxy::{channel_datagram::ChannelDatagram, datagram::UdpPacket},
@@ -56,7 +56,7 @@ pub(crate) async fn handle_inbound_datagram(
 
     // tun -> dispatcher
     let from_tun = async move {
-        'read_packet: while let Some(watfaq_netstack::UdpPacket {
+        while let Some(watfaq_netstack::UdpPacket {
             data,
             local_addr,
             remote_addr,
@@ -74,78 +74,19 @@ pub(crate) async fn handle_inbound_datagram(
 
             trace!("tun -> dispatcher: {:?}", pkt);
 
-            if dns_hijack && pkt.dst_addr.port() == 53 {
-                trace!("got dns packet: {:?}, returning from Clash DNS server", pkt);
-
-                match hickory_proto::op::Message::from_vec(&pkt.data) {
-                    Ok(msg) => {
-                        let mut send_response =
-                            async |msg: hickory_proto::op::Message,
-                                   pkt: &UdpPacket| {
-                                match msg.to_vec() {
-                                    Ok(data) => {
-                                        if let Err(e) = dns_writer
-                                            .send(
-                                                (
-                                                    data,
-                                                    pkt.dst_addr
-                                                        .clone()
-                                                        .must_into_socket_addr(),
-                                                    pkt.src_addr
-                                                        .clone()
-                                                        .must_into_socket_addr(),
-                                                )
-                                                    .into(),
-                                            )
-                                            .await
-                                        {
-                                            warn!(
-                                                "failed to send udp packet to \
-                                                 netstack: {}",
-                                                e
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "failed to serialize dns response: {}",
-                                            e
-                                        );
-                                    }
-                                }
-                            };
-
-                        trace!("hijack dns request: {:?}", msg);
-
-                        let mut resp = match exchange_with_resolver(
-                            &resolver, &msg, true,
-                        )
-                        .await
+            if dns_hijack && remote_addr.port() == 53 {
+                match super::dns::exchange(&resolver, &pkt.data).await {
+                    Ok(data) => {
+                        if let Err(e) = dns_writer
+                            .send((data, remote_addr, local_addr).into())
+                            .await
                         {
-                            Ok(resp) => resp,
-                            Err(e) => {
-                                warn!("failed to exchange dns message: {}", e);
-                                continue 'read_packet;
-                            }
-                        };
-
-                        // TODO: figure out where the message id got lost
-                        resp.metadata.id = msg.metadata.id;
-                        trace!("hijack dns response: {:?}", resp);
-
-                        send_response(resp, &pkt).await;
+                            warn!("failed to return TUN DNS response: {e}");
+                        }
                     }
-                    Err(e) => {
-                        warn!(
-                            "failed to parse dns packet: {}, putting it back to \
-                             stack",
-                            e
-                        );
-                    }
-                };
-
-                // don't forward dns packet to dispatcher
-                continue 'read_packet;
+                    Err(e) => warn!("TUN DNS exchange failed: {e}"),
+                }
+                continue;
             }
 
             if requests.send(pkt).await.is_err() {
