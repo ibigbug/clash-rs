@@ -304,7 +304,7 @@ python3 bench/run_tun_benchmark.py \
 # Download the latest master result and compare locally
 TUN_BENCHMARK_GIST_ID=$(gh variable get TUN_BENCHMARK_GIST_ID)
 gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
-python3 bench/compare_results.py \
+cargo +nightly -Zscript bench/compare_results.rs \
   --current <(jq '.build_profile = "dev"' results.json) \
   --baseline master.json \
   --output comment.md
@@ -323,8 +323,12 @@ complete measurements and source commit and run. Failed measurements and reruns
 of older workflow runs preserve the latest result. To refresh it manually,
 run **TUN Throughput Benchmark** on `master`.
 
-Run the baseline script's offline regression tests with
-`cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs`.
+Both scripts include offline regression tests.
+
+```bash
+cargo +nightly -Zscript test --manifest-path bench/compare_results.rs
+cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs
+```
 
 ### Configuration
 
@@ -343,5 +347,5 @@ Run the baseline script's offline regression tests with
 ### Files
 
 - `run_tun_benchmark.py` - Main benchmark script
-- `compare_results.py` - Results comparison and comment generation
+- `compare_results.rs` - Results comparison and comment generation
 - `tun-benchmark.yaml` - CI benchmark configuration

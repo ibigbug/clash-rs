@@ -53,7 +53,8 @@ jobs:
           sparse-checkout: |
             /.github/actions/setup-sccache/
             /bench/tun-baseline.rs
-            /bench/compare_results.py
+            /bench/tun_report.rs
+            /bench/compare_results.rs
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -64,10 +65,11 @@ jobs:
 
       - uses: ./.workflow-actions/.github/actions/setup-sccache
 
-      - name: Test the TUN baseline script
+      - name: Test the TUN report scripts
         run: |
           rustup toolchain install nightly --profile minimal
           cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/tun-baseline.rs
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/compare_results.rs
 
       - name: Install system dependencies
         run: |

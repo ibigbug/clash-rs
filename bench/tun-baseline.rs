@@ -10,8 +10,10 @@ tempfile = "3"
 ---
 
 use std::{
-    env, fs,
-    io::{Seek, Write},
+    env,
+    fmt::Write,
+    fs,
+    io::Seek,
     path::Path,
     process::{Command, Stdio},
 };
@@ -19,6 +21,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod tun_report;
 
 const FILE: &str = "tun-benchmark.json";
 const CURRENT: &str = "benchmark-pr.json";
@@ -103,12 +107,7 @@ fn compare(
     repo: &str,
     server: &str,
 ) -> Result<()> {
-    let mut report = Command::new("python3");
-    report
-        .current_dir(dir)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("compare_results.py"))
-        .args(["--current", CURRENT, "--output", REPORT]);
-    let mut file;
+    let mut stored = None;
     let note = match gist {
         None => "Master baseline Gist is not configured.".into(),
         Some(Err(error)) => {
@@ -122,9 +121,7 @@ fn compare(
             }
             Ok(None) => "No master benchmark has been published yet.".into(),
             Ok(Some((data, source))) => {
-                file = tempfile::NamedTempFile::new()?;
-                serde_json::to_writer(&mut file, &data)?;
-                report.arg("--baseline").arg(file.path());
+                stored = Some(data);
                 let url = format!("{server}/{repo}");
                 let Source { sha, run_id, .. } = source;
                 format!(
@@ -135,12 +132,10 @@ fn compare(
             }
         },
     };
-    ensure!(
-        report.status()?.success(),
-        "Benchmark report generation failed."
-    );
-    let mut comment = fs::OpenOptions::new().append(true).open(dir.join(REPORT))?;
+    let current = serde_json::from_slice(&fs::read(dir.join(CURRENT))?)?;
+    let (mut comment, _) = tun_report::render(&current, stored.as_ref())?;
     writeln!(comment, "\n\n{note}")?;
+    fs::write(dir.join(REPORT), comment)?;
     Ok(())
 }
 
