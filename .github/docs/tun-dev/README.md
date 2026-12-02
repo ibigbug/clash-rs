@@ -123,7 +123,7 @@ a guest NIC, network share or ARM64 QGA installation.
 
 ## 3. Build and transfer the exact candidate
 
-Follow the [build prerequisites](../../../README.md#local-build). From the
+Follow the [build prerequisites](https://docs.watfaq.com/clash/en/quick-start/#prerequisites). From the
 ClashRS checkout:
 
 ```powershell

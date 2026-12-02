@@ -1,0 +1,78 @@
+<p align="center">
+  <a href="https://github.com/Watfaq/clash-rs">
+    <img width="200" src="https://github.com/ibigbug/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
+  </a>
+</p>
+
+<h1 align="center">ClashRS</h1>
+
+<div align="center">
+
+使用 Rust 编写的高性能、基于规则的网络代理核心。
+
+[![CI](https://github.com/ibigbug/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Watfaq/clash-rs/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/ibigbug/clash-rs/graph/badge.svg?token=ZQK5WB63KR)](https://codecov.io/gh/ibigbug/clash-rs)
+
+[English](README.md) | 简体中文
+
+</div>
+
+## 📚 文档
+
+完整的用户文档——包括核心特性、平台支持、安装方式、命令行参数、协议支持及配置参考——均托管在 **[docs.watfaq.com/clash](https://docs.watfaq.com/clash/zh/)**：
+
+- [用户文档首页](https://docs.watfaq.com/clash/zh/) — 项目概览、核心特性与平台支持
+- [快速开始](https://docs.watfaq.com/clash/zh/quick-start/) — 预编译二进制、Docker、从源码编译、Cargo 特性组合与最小配置
+- [命令行与环境变量](https://docs.watfaq.com/clash/zh/quick-start/cli/) — 命令行参数、运行时环境变量与 systemd 服务配置
+- [图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/) — 桌面/移动端客户端及内置或外置面板
+- [配置参考](https://docs.watfaq.com/clash/zh/config/) — [入站代理](https://docs.watfaq.com/clash/zh/config/inbounds/)、[出站代理](https://docs.watfaq.com/clash/zh/config/outbounds/)、[DNS](https://docs.watfaq.com/clash/zh/config/dns/)、[TUN](https://docs.watfaq.com/clash/zh/config/tun/)、[代理组](https://docs.watfaq.com/clash/zh/config/proxy-groups/)、[路由规则](https://docs.watfaq.com/clash/zh/config/rules/)与[提供者](https://docs.watfaq.com/clash/zh/config/providers/)
+- [Mihomo 兼容与安全路径](https://docs.watfaq.com/clash/zh/guides/compatibility/) — 迁移对照与路径隔离规则
+- [REST API 与外部控制](https://docs.watfaq.com/clash/zh/guides/api/) — HTTP/WebSocket 控制接口
+- [开发指南](https://docs.watfaq.com/clash/zh/development/) — Workspace 结构、并发规范、优雅关闭与错误处理
+
+## 📦 下载与客户端
+
+- **预编译二进制**：[GitHub Releases](https://github.com/Watfaq/clash-rs/releases)
+- **容器镜像**：[ghcr.io/watfaq/clash-rs](https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs)
+  - 发布的 `amd64` 与 `arm64` 镜像基于 distroless Debian 13 运行 glibc 构建版本。请将配置文件挂载到 `/root/.config/clash/`。如需在容器内检查 YAML，可通过 `--entrypoint /usr/bin/yq` 直接调用内置的 `yq`。
+- **iOS / iPadOS**：[ChocLite](https://apps.apple.com/app/id6467517938)（基于 ClashRS 构建的官方 iOS 客户端；测试版见 [TestFlight](https://testflight.apple.com/join/cLy4Ub5C)）
+
+  [![在 App Store 下载 ChocLite](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
+
+  桌面端与 Android 客户端请参阅[图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/)。
+
+## 🍎 FFI（Apple 平台）
+
+为 iOS 与 macOS 构建 XCFramework：
+
+```shell
+git clone https://github.com/Watfaq/clash-rs.git
+cd clash-rs
+chmod +x scripts/build_apple.sh
+./scripts/build_apple.sh
+```
+
+执行后将在 `build` 目录下生成 `build/clashrs.xcframework`。
+
+## 💰 赞助商
+
+- [Fast Access Cloud](https://fast-access.cloud/)
+
+## 🤝 参与贡献与社区
+
+- [CONTRIBUTING.md](CONTRIBUTING.md)
+- [使用 QEMU 调试 Windows TUN](.github/docs/tun-dev/README.md)
+- [Roadmap（路线图）](https://github.com/Watfaq/clash-rs/issues/59)
+- [Telegram 用户群](https://t.me/thisisnotclash)
+
+提交改动前，请使用 [pre-commit](https://pre-commit.com/) 安装 Git 钩子：
+
+```shell
+pipx install pre-commit
+pre-commit install
+```
+
+## ❤️ 灵感来源
+
+- [Dreamacro/clash](https://github.com/Dreamacro/clash)
+- [eycorsican/leaf](https://github.com/eycorsican/leaf)
