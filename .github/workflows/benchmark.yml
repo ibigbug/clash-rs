@@ -52,6 +52,9 @@ jobs:
             /.github/actions/setup-sccache/
             /bench/tun-baseline.rs
             /bench/tun_report.rs
+            /bench/benchmark_env.rs
+            /bench/benchmark_process.rs
+            /bench/run_tun_benchmark.rs
             /bench/compare_results.rs
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -63,11 +66,12 @@ jobs:
 
       - uses: ./.workflow-actions/.github/actions/setup-sccache
 
-      - name: Test the TUN report scripts
+      - name: Test the TUN benchmark scripts
         run: |
           rustup toolchain install nightly --profile minimal
           cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/tun-baseline.rs
           cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/compare_results.rs
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/run_tun_benchmark.rs
 
       - name: Install system dependencies
         run: |
@@ -93,20 +97,11 @@ jobs:
       - name: Build clash-rs for the benchmark
         run: cargo build --release --bin clash-rs --config 'build.rustflags=["-C", "target-cpu=native"]'
 
-      - name: Install Python dependencies
-        run: |
-          python3 -m pip install --upgrade pip
-
       - name: Run TUN benchmark
         id: pr_benchmark
         run: |
-          echo "Starting TUN benchmark..."
-          # Make the benchmark veth the only eligible outbound interface.
-          sudo unshare --net --pid --fork --mount-proc bash -ec '
-            ip link set lo up
-            export CLASH_BINARY="$PWD/target/release/clash-rs"
-            exec python3 bench/run_tun_benchmark.py "$@"
-          ' benchmark \
+          export CLASH_BINARY="$PWD/target/release/clash-rs"
+          cargo +nightly -Zscript .workflow-actions/bench/run_tun_benchmark.rs \
             --config bench/tun-benchmark.yaml \
             --duration ${{ env.BENCH_DURATION }} \
             --output benchmark-pr.json || {

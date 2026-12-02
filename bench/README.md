@@ -22,13 +22,13 @@ iperf3's separate control connection open throughout a five-second data sample.
 
 ### Run locally
 
-Run from the repository root on Linux with a local Docker bridge, Python 3.10+,
-PyYAML (Ubuntu package `python3-yaml`), iperf3 and ssh-keygen.
+Run from the repository root on Linux with nightly Cargo, a local Docker bridge,
+`iperf3` and `ssh-keygen`. Install the toolchain with `rustup toolchain install nightly --profile minimal`.
 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable -C target-cpu=native" cargo build --release --locked --bin clash-rs
-python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs --mihomo /path/to/mihomo
-python3 bench/format_throughput.py throughput-results.json
+cargo +nightly -Zscript bench/run_proxy_throughput.rs --clash-rs ./target/release/clash-rs --mihomo /path/to/mihomo
+cargo +nightly -Zscript bench/format_throughput.rs throughput-results.json
 ```
 
 For a short smoke test, add `--case tuic-bbr --duration 1 --runs 1`. Repeat
@@ -42,7 +42,7 @@ Edit the named listeners, ports, proxy settings and bindings in
 container IP, `$iperf3_target` with the server endpoint, and `$uuid`,
 `$password` and `$ssh_private_key` with per-run credentials. A filtered run
 keeps the ports and names from the template. Docker server settings live in
-`bench/throughput_fixtures.py`. Fixed-payload reports from the previous
+`bench/throughput-servers.yaml`. The Rust driver applies netem to the dedicated server containers. Fixed-payload reports from the previous
 harness can still be formatted.
 
 ---
@@ -175,6 +175,9 @@ The benchmark uses **veth pairs with network namespaces** to ensure traffic actu
 
 ### Running Benchmarks Locally
 
+The Cargo script compiles as the calling user before invoking `sudo unshare`
+to run the TUN measurements in private PID and network namespaces.
+
 ```bash
 # Use the same release build and default features as CI.
 cargo build --release --bin clash-rs \
@@ -182,13 +185,13 @@ cargo build --release --bin clash-rs \
 export CLASH_BINARY="$PWD/target/release/clash-rs"
 
 # Run the benchmark (includes baseline test)
-python3 bench/run_tun_benchmark.py \
+cargo +nightly -Zscript bench/run_tun_benchmark.rs \
   --config bench/tun-benchmark.yaml \
   --duration 10 \
   --output results.json
 
 # Run TUN-only benchmark (skip the direct connection measurement)
-python3 bench/run_tun_benchmark.py \
+cargo +nightly -Zscript bench/run_tun_benchmark.rs \
   --config bench/tun-benchmark.yaml \
   --duration 10 \
   --output results.json \
@@ -234,11 +237,11 @@ cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs
 
 - iperf3 (`apt-get install iperf3`)
 - iproute2 (`apt-get install iproute2`)
-- Python 3.x
+- Nightly Cargo and util-linux (`unshare` and `nsenter`)
 - sudo/root access (required for creating network interfaces and TUN device)
 
 ### Files
 
-- `run_tun_benchmark.py` - Main benchmark script
+- `run_tun_benchmark.rs` - Main benchmark script
 - `compare_results.rs` - Results comparison and comment generation
 - `tun-benchmark.yaml` - CI benchmark configuration

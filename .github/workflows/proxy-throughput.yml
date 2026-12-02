@@ -7,9 +7,12 @@ on:
       - "clash-lib/src/proxy/**"
       - "clash-lib/src/app/**"
       - "clash-lib/src/config/**"
-      - "bench/*throughput*.py"
+      - "bench/*throughput*.rs"
+      - "bench/throughput-servers.yaml"
+      - "bench/benchmark_env.rs"
+      - "bench/benchmark_process.rs"
       - "bench/proxy-throughput.yaml"
-      - "bench/collect_env.py"
+      - "bench/collect_env.rs"
       - "clash-bin/tests/data/config/certs/**"
       - "clash-bin/tests/data/config/ssh/**"
       - ".github/workflows/proxy-throughput.yml"
@@ -42,7 +45,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           sudo apt-get update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3 python3-yaml
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3
           curl -fsSL --retry 3 -o mihomo.gz \
             "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
           echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
@@ -58,14 +61,19 @@ jobs:
         with:
           key: throughput-${{ steps.prepare.outputs.cpu }}
 
+      - name: Test proxy benchmark scripts
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly -Zscript test --manifest-path bench/run_proxy_throughput.rs
+          cargo +nightly -Zscript test --manifest-path bench/format_throughput.rs
+
       - name: Build ClashRS once for the runner CPU
         run: cargo build --release --locked --bin clash-rs
 
       - name: Compare both cores with iperf3
         id: measure
         run: |
-          /usr/bin/python3 -m unittest discover -s bench -p 'test_*throughput.py'
-          /usr/bin/python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs \
+          cargo +nightly -Zscript bench/run_proxy_throughput.rs --clash-rs ./target/release/clash-rs \
             --mihomo "$RUNNER_TEMP/mihomo" --output "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
@@ -76,10 +84,10 @@ jobs:
         run: |
           touch "$THROUGHPUT_RESULTS_FILE"
           status=0
-          python3 bench/format_throughput.py "$THROUGHPUT_RESULTS_FILE" \
+          cargo +nightly -Zscript bench/format_throughput.rs "$THROUGHPUT_RESULTS_FILE" \
             --output throughput-comment.md \
             --run-url "$WORKFLOW_RUN_URL" \
-            --env-json "$(python3 bench/collect_env.py)" \
+            --env-json "$(cargo +nightly -Zscript bench/collect_env.rs)" \
             --clash-revision "$(git rev-parse --short HEAD)" \
             --compare-mihomo "$MIHOMO_VERSION" || status=$?
           if [ "$MEASUREMENTS_COMPLETE" != true ]; then
