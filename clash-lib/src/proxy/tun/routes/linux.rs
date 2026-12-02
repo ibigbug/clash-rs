@@ -122,10 +122,13 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         }
         Ok(())
     } else {
-        for entry in entries {
-            entry.change("del")?;
+        let mut first_error = None;
+        for entry in entries.iter().rev() {
+            if let Err(e) = entry.change("del") {
+                first_error.get_or_insert(e);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -177,4 +180,38 @@ fn partial_policy_setup_preserves_existing_route() {
     let iface = crate::app::net::get_interface_by_name("lo").unwrap();
     assert!(setup_policy_routing(&cfg, &iface).is_err());
     assert_eq!(routes(), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace"]
+fn cleanup_removes_remaining_rules_after_a_missing_rule() {
+    let ip_rule = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(["-4", "rule"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = ip_rule(&["show"]);
+    ip_rule(&["add", "not", "fwmark", "1234", "table", "23457"]);
+    ip_rule(&["add", "dport", "53", "table", "23457"]);
+    // The suppress_prefixlength rule normally installed between them is
+    // missing.
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23457,
+        so_mark: Some(1234.into()),
+        dns_hijack: true,
+        ..Default::default()
+    };
+    assert!(maybe_routes_clean_up(&cfg).is_err());
+    assert_eq!(ip_rule(&["show"]), before);
 }
