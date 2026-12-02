@@ -566,6 +566,12 @@ async fn create_components(
 ) -> Result<RuntimeComponents> {
     let (default_interface, tun_mark) = if config.tun.enable {
         let interface = match &config.general.interface {
+            Some(interface) if cfg!(target_os = "freebsd") => {
+                return Err(Error::InvalidConfig(format!(
+                    "explicit TUN outbound interface {interface} is unsupported on \
+                     FreeBSD"
+                )));
+            }
             Some(interface) => Some(interface.resolve().ok_or_else(|| {
                 Error::InvalidConfig(format!(
                     "outbound interface {interface} not found"
@@ -876,20 +882,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tun_rejects_missing_outbound_interface() {
+    async fn tun_rejects_invalid_outbound_interface_selection() {
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir().unwrap();
-        let config = Config::Str(
-            "tun: {enable: true}\ninterface: missing-clashrs-test-interface".into(),
-        )
-        .try_parse()
-        .unwrap();
+        let (interface, expected) = if cfg!(target_os = "freebsd") {
+            ("lo0", "unsupported on FreeBSD")
+        } else {
+            ("missing-clashrs-test-interface", "not found")
+        };
+        let config =
+            Config::Str(format!("tun: {{enable: true}}\ninterface: {interface}"))
+                .try_parse()
+                .unwrap();
         let result =
             super::create_components(cwd.path().into(), "cache.db", config, None)
                 .await;
         assert!(matches!(
             result,
-            Err(crate::Error::InvalidConfig(message)) if message.contains("missing-clashrs-test-interface")
+            Err(crate::Error::InvalidConfig(message))
+                if message.contains(interface) && message.contains(expected)
         ));
     }
 
