@@ -54,7 +54,7 @@ jobs:
           echo "cpu=$(gcc -march=native -Q --help=target | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust dependencies
-        uses: Itsusinn/rust-cache@92e40e4e88556b42f44b1a0c0e417d27f4e30f90
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: throughput-${{ steps.prepare.outputs.cpu }}
 
