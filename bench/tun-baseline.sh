@@ -14,7 +14,11 @@ if [[ ! ${TUN_BENCHMARK_GIST_ID:-} =~ ^[0-9a-f]+$ ]]; then
   exit 1
 fi
 endpoint="gists/$TUN_BENCHMARK_GIST_ID"
-gh api "$endpoint" | jq -er --arg file "$filename" '
+if [[ $mode == compare ]]; then
+  curl --fail --silent --show-error --retry 3 "https://api.github.com/$endpoint"
+else
+  gh api "$endpoint"
+fi | jq -er --arg file "$filename" '
   .files[$file] | if . == null then "{}"
   elif .truncated then error("truncated baseline") else .content end
 ' > "$baseline"

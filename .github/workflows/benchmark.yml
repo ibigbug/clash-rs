@@ -132,8 +132,6 @@ jobs:
 
       - name: Compare with the latest master benchmark
         if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: bash bench/tun-baseline.sh compare
 
       - name: Post PR comment
