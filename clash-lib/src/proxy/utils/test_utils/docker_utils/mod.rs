@@ -110,10 +110,12 @@ fn stdev_mbps(samples: &[std::time::Duration], mb: f64) -> f64 {
 
 // ── find_clash_rs_binary
 // ──────────────────────────────────────────────────────
-/// Locate the clash-rs binary.  Prefers the debug build (faster iteration) and
-/// falls back to the release build.  Panics if neither exists.
+/// Use `CLASH_BINARY` when set, otherwise look for a debug then a release build.
 #[cfg(throughput_test)]
 pub fn find_clash_rs_binary() -> std::path::PathBuf {
+    if let Some(binary) = std::env::var_os("CLASH_BINARY") {
+        return binary.into();
+    }
     let root = config_helper::root_dir();
     let debug = root.join("target/debug/clash-rs");
     let release = root.join("target/release/clash-rs");

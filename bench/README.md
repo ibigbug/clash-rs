@@ -62,23 +62,23 @@ No changes are needed to the proxy server Docker images.
 ### Running locally
 
 ```bash
-# build first (tests use the debug binary)
-cargo build -p clash-rs --all-features
+# Build the default-feature binary used by the throughput tests.
+cargo build --release --bin clash-rs
+export CLASH_BINARY="$PWD/target/release/clash-rs"
+export RUSTFLAGS="--cfg docker_test --cfg throughput_test"
 
 # run all throughput tests for one protocol (e.g. tuic)
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  --test-threads=1 -- throughput_tuic
+CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
+  e2e_throughput_tuic -- --test-threads=1
 
 # run every throughput test
-RUSTFLAGS="--cfg throughput_test" \
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  -- --test-threads=1 throughput
+CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
+  e2e_throughput -- --test-threads=1
 
 # collect results to a JSON-lines file
 THROUGHPUT_RESULTS_FILE=results.jsonl \
-RUSTFLAGS="--cfg throughput_test" \
-CLASH_DOCKER_TEST=1 cargo test -p clash-lib --all-features \
-  -- --test-threads=1 throughput
+CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
+  e2e_throughput -- --test-threads=1
 
 # format results into Markdown tables
 python3 bench/format_throughput.py results.jsonl
@@ -93,7 +93,7 @@ The workflow (`.github/workflows/proxy-throughput.yml`) triggers on PRs that
 touch proxy or transport code. It:
 
 1. Pre-pulls all required Docker images
-2. Builds clash-rs in debug mode
+2. Builds clash-rs with the Cargo release profile
 3. Runs all throughput tests (including netem variants)
 4. Collects `THROUGHPUT_RESULTS_FILE` output
 5. Posts grouped per-protocol Markdown tables as a PR comment
@@ -250,7 +250,7 @@ The project includes automated TUN throughput benchmarking that runs on every PR
 
 3. **Execution**:
    - Creates a veth pair (veth0 <-> veth1 @ namespace) with TEST-NET-1 IPs
-   - Builds the benchmarked revision with the Cargo dev profile
+   - Builds the benchmarked revision with the Cargo release profile
    - Runs TUN benchmark with traffic routing through TUN device
    - Compares with the master result in the Gist
    - Posts results as a PR comment
@@ -262,7 +262,7 @@ The project includes automated TUN throughput benchmarking that runs on every PR
    - Warning if regression exceeds 5%
    - Clash-rs logs available as downloadable artifact
 
-The TUN benchmark builds the dev binary with `target-cpu=native` on both PRs
+The TUN benchmark builds the release binary with `target-cpu=native` on both PRs
 and master. Reports compare measurements with matching build settings.
 
 ### Test Methodology
@@ -284,10 +284,10 @@ The benchmark uses **veth pairs with network namespaces** to ensure traffic actu
 ### Running Benchmarks Locally
 
 ```bash
-# Use the same dev build and default features as CI.
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --bin clash-rs \
+# Use the same release build and default features as CI.
+cargo build --release --bin clash-rs \
   --config 'build.rustflags=["-C", "target-cpu=native"]'
-export CLASH_BINARY="$PWD/target/debug/clash-rs"
+export CLASH_BINARY="$PWD/target/release/clash-rs"
 
 # Run the benchmark (includes baseline test)
 python3 bench/run_tun_benchmark.py \
@@ -306,7 +306,7 @@ python3 bench/run_tun_benchmark.py \
 TUN_BENCHMARK_GIST_ID=$(gh variable get TUN_BENCHMARK_GIST_ID)
 gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
 cargo +nightly -Zscript bench/compare_results.rs \
-  --current <(jq '.build_profile = "dev (target-cpu=native)"' results.json) \
+  --current <(jq '.build_profile = "release (target-cpu=native)"' results.json) \
   --baseline master.json \
   --output comment.md
 ```

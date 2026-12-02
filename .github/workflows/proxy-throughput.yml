@@ -19,8 +19,6 @@ concurrency:
 
 env:
   RUST_LOG: "clash_lib=info"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_INCREMENTAL: "0"
   RUST_TOOLCHAIN: "stable"
   THROUGHPUT_RESULTS_FILE: ${{ github.workspace }}/throughput-results.json
 
@@ -52,7 +50,7 @@ jobs:
       # concurrently.  Default features already include shadowsocks, tuic,
       # wireguard, and everything else needed for these tests.
       - name: Build clash-rs for throughput tests
-        run: cargo build --bin clash-rs
+        run: cargo build --release --bin clash-rs
 
       - name: Print environment info
         run: |
@@ -94,6 +92,7 @@ jobs:
 
       - name: Run throughput tests
         env:
+          CLASH_BINARY: ${{ github.workspace }}/target/release/clash-rs
           # Absolute path: cargo test -p clash-lib sets the test binary's CWD
           # to clash-lib/, so a relative path would land there instead of the
           # workspace root.  The workflow-level env sets an absolute path.
@@ -104,7 +103,7 @@ jobs:
           set -o pipefail
           echo "Results will be written to: ${THROUGHPUT_RESULTS_FILE}"
           RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --all-features \
+          cargo test --release -p clash-lib --all-features \
             e2e_throughput \
             -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
 

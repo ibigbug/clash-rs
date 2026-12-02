@@ -28,8 +28,6 @@ concurrency:
 env:
   TUN_BENCHMARK_GIST_ID: ${{ vars.TUN_BENCHMARK_GIST_ID }}
   RUST_TOOLCHAIN: "stable"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_INCREMENTAL: "0"
   BENCH_DURATION: "10"  # Duration in seconds for each benchmark run
 
 jobs:
@@ -93,7 +91,7 @@ jobs:
       # (over 1 GB in a 10 s run) and adds OpenTelemetry / console_subscriber
       # threads, which distort the throughput this job measures.
       - name: Build clash-rs for the benchmark
-        run: cargo build --bin clash-rs --config 'build.rustflags=["-C", "target-cpu=native"]'
+        run: cargo build --release --bin clash-rs --config 'build.rustflags=["-C", "target-cpu=native"]'
 
       - name: Install Python dependencies
         run: |
@@ -106,7 +104,7 @@ jobs:
           # Make the benchmark veth the only eligible outbound interface.
           sudo unshare --net --pid --fork --mount-proc bash -ec '
             ip link set lo up
-            export CLASH_BINARY="$PWD/target/debug/clash-rs"
+            export CLASH_BINARY="$PWD/target/release/clash-rs"
             exec python3 bench/run_tun_benchmark.py "$@"
           ' benchmark \
             --config bench/tun-benchmark.yaml \
@@ -124,7 +122,7 @@ jobs:
             fi
             exit 1
           }
-          jq '.build_profile = "dev (target-cpu=native)"' benchmark-pr.json > benchmark-profile.json
+          jq '.build_profile = "release (target-cpu=native)"' benchmark-pr.json > benchmark-profile.json
           mv benchmark-profile.json benchmark-pr.json
 
       - name: Upload PR benchmark results
