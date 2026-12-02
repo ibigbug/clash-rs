@@ -6,17 +6,10 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 concurrency:
-  # Isolate ignored labels and keep delayed events on their own PR revision.
-  group: >-
-    ${{ github.workflow }}-${{ (github.event.label.name && github.event.label.name != 'ci:full' && github.run_id)
-        || (github.event_name == 'pull_request'
-            && format('{0}-{1}-{2}', github.event.pull_request.number, github.event.pull_request.head.sha,
-                      contains(github.event.pull_request.labels.*.name, 'ci:full') && 'full' || 'reduced'))
-        || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 defaults:
@@ -31,9 +24,7 @@ env:
 
 jobs:
   build:
-    # A skipped label event gets its own check name.
-    name: ${{ github.event.label.name && github.event.label.name != 'ci:full' && 'Unrelated label' || 'Build' }}
-    if: ${{ !github.event.label.name || github.event.label.name == 'ci:full' }}
+    name: Build
     uses: rust-proxy/workflows/.github/workflows/rust-build.yml@feac6acc6dbea654a0dbbbad888dae320ba901d4
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}

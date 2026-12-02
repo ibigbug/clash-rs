@@ -11,7 +11,7 @@
 
 ### Checklist
 
-<!-- Maintainers can add the ci:full label to run the full build and coverage matrices. -->
+<!-- PR checks use the full build and coverage matrices when ci:full is set at open, reopen, or push. Changing labels alone does not start checks. -->
 
 - [ ] Tests added or not needed
 - [ ] Docs updated or not needed
