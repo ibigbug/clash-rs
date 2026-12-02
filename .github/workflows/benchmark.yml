@@ -34,12 +34,22 @@ jobs:
           fetch-depth: 0  # Full history for comparison
           ref: ${{ github.event.pull_request.head.sha }}
 
+      # An older PR head can predate the action used by this workflow.
+      - name: Checkout cache action from workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-actions
+          sparse-checkout: /.github/actions/setup-sccache/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - uses: ./.github/actions/setup-sccache
+      - uses: ./.workflow-actions/.github/actions/setup-sccache
 
       - name: Install system dependencies
         run: |
