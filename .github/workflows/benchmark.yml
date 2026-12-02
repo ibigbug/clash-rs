@@ -93,7 +93,7 @@ jobs:
       # (over 1 GB in a 10 s run) and adds OpenTelemetry / console_subscriber
       # threads, which distort the throughput this job measures.
       - name: Build clash-rs for the benchmark
-        run: cargo build --bin clash-rs
+        run: cargo build --bin clash-rs --config 'build.rustflags=["-C", "target-cpu=native"]'
 
       - name: Install Python dependencies
         run: |
@@ -124,7 +124,7 @@ jobs:
             fi
             exit 1
           }
-          jq '.build_profile = "dev"' benchmark-pr.json > benchmark-profile.json
+          jq '.build_profile = "dev (target-cpu=native)"' benchmark-pr.json > benchmark-profile.json
           mv benchmark-profile.json benchmark-pr.json
 
       - name: Upload PR benchmark results

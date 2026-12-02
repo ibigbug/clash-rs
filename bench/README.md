@@ -262,8 +262,8 @@ The project includes automated TUN throughput benchmarking that runs on every PR
    - Warning if regression exceeds 5%
    - Clash-rs logs available as downloadable artifact
 
-CI uses Cargo dev builds for PR and master throughput benchmarks. Reports compare
-only measurements from the same profile. Older CI measurements used release.
+The TUN benchmark builds the dev binary with `target-cpu=native` on both PRs
+and master. Reports compare measurements with matching build settings.
 
 ### Test Methodology
 
@@ -285,7 +285,8 @@ The benchmark uses **veth pairs with network namespaces** to ensure traffic actu
 
 ```bash
 # Use the same dev build and default features as CI.
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --bin clash-rs
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --bin clash-rs \
+  --config 'build.rustflags=["-C", "target-cpu=native"]'
 export CLASH_BINARY="$PWD/target/debug/clash-rs"
 
 # Run the benchmark (includes baseline test)
@@ -305,7 +306,7 @@ python3 bench/run_tun_benchmark.py \
 TUN_BENCHMARK_GIST_ID=$(gh variable get TUN_BENCHMARK_GIST_ID)
 gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
 cargo +nightly -Zscript bench/compare_results.rs \
-  --current <(jq '.build_profile = "dev"' results.json) \
+  --current <(jq '.build_profile = "dev (target-cpu=native)"' results.json) \
   --baseline master.json \
   --output comment.md
 ```
