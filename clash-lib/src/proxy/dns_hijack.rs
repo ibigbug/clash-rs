@@ -21,6 +21,11 @@ pub(crate) async fn exchange(
     trace!("hijack dns request: {query:?}");
     let encoded = match exchange_with_resolver(resolver, &query, true).await {
         Ok(mut response) => {
+            // The ID belongs to this hop, not to the upstream one: hickory's
+            // TCP/DoT multiplexer picks its own random ID, DoH, DoH3 and DoQ
+            // send 0, and only plain UDP happens to keep the client's. A
+            // cached answer does keep it. The DNS listener in clash-dns
+            // likewise builds its header from the request.
             response.metadata.id = query.metadata.id;
             trace!("hijack dns response: {response:?}");
             response.to_vec().map_err(io::Error::other)
