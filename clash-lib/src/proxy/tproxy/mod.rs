@@ -7,6 +7,7 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
+        dns_hijack::DnsHijacker,
         utils::{ToCanonical, apply_tcp_options, try_create_dualstack_socket},
     },
     session::{Network, Session, Type},
@@ -15,11 +16,11 @@ use crate::{
 use async_trait::async_trait;
 use etherparse::PacketBuilder;
 use std::{io, net::SocketAddr, sync::Arc};
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::net::TcpListener;
 use tracing::{info, trace, warn};
 use udp::UdpReceiver;
 
-use crate::app::dns::{ThreadSafeDNSResolver, exchange_with_resolver};
+use crate::app::dns::ThreadSafeDNSResolver;
 
 pub struct TproxyInbound {
     addr: SocketAddr,
@@ -305,7 +306,7 @@ async fn handle_inbound_datagram(
     // tproxy -> dispatcher
     let incoming = async {
         // Abort pending DNS replies when the listener is dropped.
-        let mut dns_tasks = JoinSet::new();
+        let mut dns = dns_resolver.filter(|_| dns_hijack).map(DnsHijacker::new);
         let mut buf = vec![0_u8; 1024 * 64];
         loop {
             let meta = socket.recv_msg(&mut buf).await?;
@@ -332,71 +333,32 @@ async fn handle_inbound_datagram(
                             inbound_user: None,
                         };
 
-                        if dns_hijack
+                        if let Some(dns) = dns.as_mut()
                             && orig_dst.port() == 53
-                            && let Some(ref resolver) = dns_resolver
                         {
                             trace!(
                                 "tproxy got dns packet: {:?}, returning from Clash \
                                  DNS server",
                                 pkt
                             );
-                            match hickory_proto::op::Message::from_vec(&pkt.data) {
-                                Ok(msg) => {
-                                    while dns_tasks.try_join_next().is_some() {}
-                                    if dns_tasks.len() >= 256 {
-                                        warn!(
-                                            "too many in-flight hijacked dns \
-                                             queries, dropping query"
-                                        );
-                                        continue;
-                                    }
-                                    let resolver = resolver.clone();
-                                    let client_addr = meta.addr.to_canonical();
-                                    let dns_server_addr = orig_dst.to_canonical();
-                                    let reply_sockets = reply_sockets.clone();
-                                    dns_tasks.spawn(async move {
-                                        let mut resp = match exchange_with_resolver(
-                                            &resolver, &msg, true,
-                                        )
-                                        .await
-                                        {
-                                            Ok(resp) => resp,
-                                            Err(e) => {
-                                                warn!(
-                                                    "failed to exchange dns \
-                                                     message: {}",
-                                                    e
-                                                );
-                                                return;
-                                            }
-                                        };
-                                        resp.metadata.id = msg.metadata.id;
-                                        trace!(
-                                            "tproxy hijack dns response: {:?}",
-                                            resp
-                                        );
-                                        if let Ok(data) = resp.to_vec()
-                                            && let Err(e) = sendto_with_src(
-                                                &reply_sockets,
-                                                &data,
-                                                client_addr,
-                                                dns_server_addr,
-                                            )
-                                            .await
-                                        {
-                                            warn!(
-                                                "failed to send hijacked dns \
-                                                 response: {}",
-                                                e
-                                            );
-                                        }
-                                    });
+                            let client_addr = meta.addr.to_canonical();
+                            let dns_server_addr = orig_dst.to_canonical();
+                            let reply_sockets = reply_sockets.clone();
+                            dns.spawn(pkt.data, move |data| async move {
+                                if let Err(e) = sendto_with_src(
+                                    &reply_sockets,
+                                    &data,
+                                    client_addr,
+                                    dns_server_addr,
+                                )
+                                .await
+                                {
+                                    warn!(
+                                        "failed to send hijacked dns response: {}",
+                                        e
+                                    );
                                 }
-                                Err(e) => {
-                                    warn!("failed to parse dns packet: {}", e);
-                                }
-                            }
+                            });
                             continue;
                         }
 

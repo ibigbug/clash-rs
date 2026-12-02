@@ -42,6 +42,11 @@ pub mod redir;
 ))]
 mod channel_datagram;
 pub(crate) mod datagram;
+#[cfg(any(
+    feature = "tun",
+    all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
+))]
+mod dns_hijack;
 
 pub mod anytls;
 pub mod converters;

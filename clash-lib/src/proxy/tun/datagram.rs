@@ -4,7 +4,10 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, SocketMark},
     },
-    proxy::{channel_datagram::ChannelDatagram, datagram::UdpPacket},
+    proxy::{
+        channel_datagram::ChannelDatagram, datagram::UdpPacket,
+        dns_hijack::DnsHijacker,
+    },
     session::{Network, Session, Type},
 };
 use std::sync::Arc;
@@ -19,7 +22,7 @@ pub(crate) async fn handle_inbound_datagram(
     dns_hijack: bool,
 ) {
     let (mut reader, mut writer) = socket.split();
-    let mut dns_writer = writer.clone();
+    let dns_writer = writer.clone();
     let (udp_stream, requests, mut replies) = ChannelDatagram::channel(32);
 
     let sess = Session {
@@ -56,6 +59,7 @@ pub(crate) async fn handle_inbound_datagram(
 
     // tun -> dispatcher
     let from_tun = async move {
+        let mut dns = dns_hijack.then(|| DnsHijacker::new(resolver));
         while let Some(watfaq_netstack::UdpPacket {
             data,
             local_addr,
@@ -65,6 +69,23 @@ pub(crate) async fn handle_inbound_datagram(
             if remote_addr.ip().is_multicast() {
                 continue;
             }
+
+            if let Some(dns) = dns.as_mut()
+                && remote_addr.port() == 53
+            {
+                trace!("tun dns hijack: {local_addr} -> {remote_addr}");
+                let mut dns_writer = dns_writer.clone();
+                dns.spawn(data.data().to_vec(), move |reply| async move {
+                    if let Err(e) = dns_writer
+                        .send((reply, remote_addr, local_addr).into())
+                        .await
+                    {
+                        warn!("failed to return TUN DNS response: {e}");
+                    }
+                });
+                continue;
+            }
+
             let pkt = UdpPacket {
                 data: data.data().into(),
                 src_addr: local_addr.into(),
@@ -73,21 +94,6 @@ pub(crate) async fn handle_inbound_datagram(
             };
 
             trace!("tun -> dispatcher: {:?}", pkt);
-
-            if dns_hijack && remote_addr.port() == 53 {
-                match super::dns::exchange(&resolver, &pkt.data).await {
-                    Ok(data) => {
-                        if let Err(e) = dns_writer
-                            .send((data, remote_addr, local_addr).into())
-                            .await
-                        {
-                            warn!("failed to return TUN DNS response: {e}");
-                        }
-                    }
-                    Err(e) => warn!("TUN DNS exchange failed: {e}"),
-                }
-                continue;
-            }
 
             if requests.send(pkt).await.is_err() {
                 break;

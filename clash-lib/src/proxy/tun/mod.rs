@@ -1,6 +1,5 @@
 mod datagram;
 mod device;
-mod dns;
 mod routes;
 pub mod runner;
 pub use runner::TunRunner;
