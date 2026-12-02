@@ -4,6 +4,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+same-file = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -329,9 +330,39 @@ fn wait_for_ssh(config: &Value) -> Result<()> {
     Ok(())
 }
 
+fn open_results(path: &Path) -> Result<File> {
+    const LOGS: [&str; 3] = [
+        "throughput-servers.log",
+        "throughput-clash-rs.log",
+        "throughput-mihomo.log",
+    ];
+    for name in LOGS {
+        ensure!(path != path.with_file_name(name), "output overlaps {name}");
+    }
+    // Open without truncation so existing hard links and symlinks can be
+    // checked.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    for name in LOGS {
+        let log = path.with_file_name(name);
+        if log.try_exists()? {
+            ensure!(
+                !same_file::is_same_file(path, &log)?,
+                "output overlaps {name}"
+            );
+        }
+    }
+    file.set_len(0)?;
+    Ok(file)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut template = config(&args.case)?;
+    let mut results = open_results(&args.output)?;
     let tmp = tempfile::tempdir()?;
     let key = tmp.path().join("id_ed25519");
     checked(
@@ -416,7 +447,6 @@ fn main() -> Result<()> {
         listeners,
         config: path,
     };
-    let mut results = File::create(&args.output)?;
     let mut errors = Vec::new();
     for (core, binary) in [("clash-rs", &args.clash_rs), ("mihomo", &args.mihomo)] {
         if let Err(e) = suite.run(core, binary, &mut results) {
@@ -435,6 +465,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn results_do_not_truncate_a_log_alias() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("throughput-clash-rs.log");
+        let alias = dir.path().join("results.json");
+        fs::write(&log, "existing log")?;
+        fs::hard_link(&log, &alias)?;
+        assert!(open_results(&log).is_err());
+        assert!(open_results(&alias).is_err());
+        assert_eq!(fs::read_to_string(&log)?, "existing log");
+        Ok(())
+    }
+
     #[test]
     fn matches_all_listeners_and_egress() -> Result<()> {
         let mut cfg = config(&[])?;

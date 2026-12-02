@@ -28,7 +28,8 @@ Run from the repository root on Linux with nightly Cargo, a local Docker bridge,
 ```sh
 RUSTFLAGS="--cfg tokio_unstable -C target-cpu=native" cargo build --release --locked --bin clash-rs
 cargo +nightly -Zscript bench/run_proxy_throughput.rs --clash-rs ./target/release/clash-rs --mihomo /path/to/mihomo
-cargo +nightly -Zscript bench/format_throughput.rs throughput-results.json
+cargo +nightly -Zscript bench/format_throughput.rs throughput-results.json \
+  --compare-mihomo "$(/path/to/mihomo -v | head -n 1)"
 ```
 
 For a short smoke test, add `--case tuic-bbr --duration 1 --runs 1`. Repeat

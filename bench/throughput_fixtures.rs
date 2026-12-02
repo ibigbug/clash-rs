@@ -117,14 +117,7 @@ impl Bridge {
     pub fn start(&mut self, dir: &Path, server: Server) -> Result<(String, String)> {
         let name = &server.name;
         let mut cmd = Command::new(&self.engine);
-        cmd.args([
-            "run",
-            "-d",
-            "--network",
-            &self.name,
-            "--network-alias",
-            name,
-        ]);
+        cmd.args(["create", "--network", &self.name, "--network-alias", name]);
         let config_dir = dir.join(name);
         fs::create_dir(&config_dir)?;
         for (target, path) in server.mounts {
@@ -161,10 +154,11 @@ impl Bridge {
             .output()?;
         ensure!(
             out.status.success(),
-            "could not start {name}; see throughput-servers.log"
+            "could not create {name}; see throughput-servers.log"
         );
         let id = String::from_utf8(out.stdout)?.trim().to_owned();
         self.containers.push((name.clone(), id.clone()));
+        checked(&self.engine, &["start", &id])?;
         if server.netem {
             checked(
                 &self.engine,
