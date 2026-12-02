@@ -299,6 +299,7 @@ python3 bench/run_tun_benchmark.py \
   --skip-baseline
 
 # Download the latest master result and compare locally
+TUN_BENCHMARK_GIST_ID=$(gh variable get TUN_BENCHMARK_GIST_ID)
 gh api "gists/$TUN_BENCHMARK_GIST_ID" --jq '.files["tun-benchmark.json"].content' > master.json
 python3 bench/compare_results.py \
   --current results.json \
