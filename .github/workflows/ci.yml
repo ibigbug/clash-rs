@@ -75,5 +75,5 @@ jobs:
       image-name: 'clash-rs'
       platforms: 'linux/amd64,linux/arm64'
       binary-dir: './packages'
-      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-musl'
-      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-musl'
+      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-gnu'
+      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-gnu'

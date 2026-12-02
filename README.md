@@ -90,9 +90,9 @@ Can be found at https://github.com/Watfaq/clash-rs/releases
 
 ### Docker Image
 
-The published image uses a distroless runtime on amd64 and arm64. Mount your
-configuration at `/root/.config/clash/`. To inspect YAML, run the bundled
-`yq` directly with `--entrypoint /usr/bin/yq`.
+The published amd64 and arm64 images run the glibc build of ClashRS on
+distroless Debian 13. Mount your configuration at `/root/.config/clash/`.
+To inspect YAML, run the bundled `yq` directly with `--entrypoint /usr/bin/yq`.
 
 https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs
 
