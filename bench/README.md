@@ -1,157 +1,49 @@
 ## Proxy E2E Throughput Tests
 
-### Overview
+CI builds the default release binary once with `-C target-cpu=native` and
+compares it with the checksum-pinned Mihomo binary. Each core starts once and
+reads the same rendered copy of [proxy-throughput.yaml](proxy-throughput.yaml).
+Each protocol/transport has a named TCP tunnel listener on loopback. Its `proxy` field selects that
+outbound directly, and its `target` is the iperf3 server on the Docker bridge
+gateway. Both passes share the running server containers.
 
-Each supported proxy protocol and transport combination has an automated
-end-to-end throughput test. Tests run against real Docker containers running
-the proxy server and measure actual upload and download throughput through the
-full clash-rs pipeline (outbound handler → proxy server → echo server).
+iperf3 opens its control and data connections through the same tunnel. Each
+case runs three five-second uploads and three reverse-mode downloads, one TCP
+stream at a time. Each sample gets a fresh, single-shot iperf3 server. A failed
+sample gets one retry, which is recorded in the core log. The driver verifies the proxy's egress IP in the iperf3
+server JSON and reports receiver Mbps (decimal), median and sample standard
+deviation. The report pairs cores by case, duration, run count and network
+conditions. Netem cases use dedicated server containers with 50 ms egress
+delay and 1% packet loss. TUIC BBR with netem remains excluded because of the
+known zero-pacing-rate panic.
 
-### Architecture
+The SSH server sends a keepalive every two seconds while idle. This keeps
+iperf3's separate control connection open throughout a five-second data sample.
 
-```
-┌─────────────────────────────────────────────────────┐
-│ test process                                         │
-│                                                      │
-│  ┌─────────────┐   SOCKS5   ┌──────────────────┐    │
-│  │ test client ├───────────►│ clash-rs process │    │
-│  └─────────────┘            └────────┬─────────┘    │
-│         ▲                            │ proxy proto   │
-│         │ download                   ▼               │
-│  ┌──────┴──────┐         ┌──────────────────────┐   │
-│  │ echo server │◄────────┤ Docker proxy server  │   │
-│  │  (Tokio)   │         │ (xray/v2fly/sing-box) │   │
-│  └─────────────┘         └──────────────────────┘   │
-└─────────────────────────────────────────────────────┘
-```
+### Run locally
 
-The echo server is a local Tokio TCP listener. The proxy server runs in a
-Docker container. clash-rs is spawned as a subprocess with a SOCKS5 inbound.
+Run from the repository root on Linux with a local Docker bridge, Python 3.10+,
+PyYAML (Ubuntu package `python3-yaml`), iperf3 and ssh-keygen.
 
-### Measurement accuracy
-
-A **sync byte** (`0xAC`) is used as an upload barrier:
-
-1. Client sends `N` bytes (upload) through the proxy
-2. Echo server receives all `N` bytes, then sends `0xAC`
-3. Client reads `0xAC` → stops upload timer (true E2E delivery time)
-4. Client starts download timer → echo server sends `N` bytes back
-5. Client receives all bytes → stops download timer
-
-Without the sync byte, fast protocols appear slower on download because the
-download timer starts while upload bytes are still in transit.
-
-Each test runs **3 times** and reports the **median ± stdev** across runs to
-filter single-run noise.
-
-### Netem tests (adverse network simulation)
-
-Five representative protocols are also tested under a simulated bad network:
-**50 ms one-way delay + 1% packet loss**. This shows QUIC-based protocols
-(tuic, hysteria2, shadowquic) outperforming TCP-based ones under packet loss.
-
-Network conditions are applied by a short-lived `nicolaka/netshoot` sidecar
-container that shares the proxy container's network namespace and runs:
-
-```
-tc qdisc add dev eth0 root netem delay 50ms loss 1%
+```sh
+RUSTFLAGS="--cfg tokio_unstable -C target-cpu=native" cargo build --release --locked --bin clash-rs
+python3 bench/run_proxy_throughput.py --clash-rs ./target/release/clash-rs --mihomo /path/to/mihomo
+python3 bench/format_throughput.py throughput-results.json
 ```
 
-No changes are needed to the proxy server Docker images.
+For a short smoke test, add `--case tuic-bbr --duration 1 --runs 1`. Repeat
+`--case` to select more variants. Without a filter, every enabled outbound
+and listener goes into one config. The driver writes one JSON line per
+completed core/case and per-core logs alongside the results. A failed case
+makes the run fail while keeping completed measurements available.
 
-### Running locally
-
-```bash
-# Build the default-feature binary used by the throughput tests.
-cargo build --release --bin clash-rs
-export CLASH_BINARY="$PWD/target/release/clash-rs"
-export RUSTFLAGS="--cfg docker_test --cfg throughput_test"
-
-# run all throughput tests for one protocol (e.g. tuic)
-CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
-  e2e_throughput_tuic -- --test-threads=1
-
-# run every throughput test
-CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
-  e2e_throughput -- --test-threads=1
-
-# collect results to a JSON-lines file
-THROUGHPUT_RESULTS_FILE=results.jsonl \
-CLASH_DOCKER_TEST=1 cargo test --release -p clash-lib --all-features \
-  e2e_throughput -- --test-threads=1
-
-# format results into Markdown tables
-python3 bench/format_throughput.py results.jsonl
-```
-
-> **Note:** tests are gated on `#[cfg(all(test, docker_test, throughput_test))]`.
-> Pass `--cfg throughput_test` via `RUSTFLAGS` (e.g. `RUSTFLAGS="--cfg throughput_test"`) to enable them — `cargo test` does not accept `--cfg` directly.
-
-### CI workflow
-
-The workflow (`.github/workflows/proxy-throughput.yml`) triggers on PRs that
-touch proxy or transport code. It:
-
-1. Pre-pulls all required Docker images
-2. Builds clash-rs with the Cargo release profile
-3. Runs all throughput tests (including netem variants)
-4. Collects `THROUGHPUT_RESULTS_FILE` output
-5. Posts grouped per-protocol Markdown tables as a PR comment
-
-### Result format
-
-Each completed test appends one JSON line to `THROUGHPUT_RESULTS_FILE`:
-
-```json
-{
-  "label": "tuic-bbr",
-  "upload_mbps": 9823.4,
-  "download_mbps": 8901.2,
-  "upload_stdev_mbps": 42.1,
-  "download_stdev_mbps": 38.7,
-  "runs": 3,
-  "total_bytes": 33554432,
-  "netem": null
-}
-```
-
-`format_throughput.py` groups results by protocol (first hyphen-delimited
-segment of the label) and renders one Markdown table per protocol, plus a
-separate **Netem Tests** section for labels ending in `-netem`.
-
-### Adding a new test
-
-1. Add a `get_XXX_runner() -> anyhow::Result<DockerTestRunner>` helper that
-   starts the proxy server Docker container.
-2. Write the test function under `#[cfg(all(test, docker_test, throughput_test))]`:
-
-```rust
-#[tokio::test]
-async fn e2e_throughput_my_proto_tcp() -> anyhow::Result<()> {
-    initialize();
-    let socks_port = alloc_port();
-    let echo_port = alloc_port();
-    let container = get_my_proto_runner().await?;
-    let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-    let gateway_ip = container.docker_gateway_ip();
-    let binary = find_clash_rs_binary();
-    let config = format!(r#"
-socks-port: {socks_port}
-...
-"#);
-    container.run_and_cleanup(async move {
-        clash_process_e2e_throughput(
-            &binary, &config, "my-proto-tcp",
-            socks_port, echo_port, gateway_ip, E2E_PAYLOAD_BYTES,
-        ).await.map(|_| ())
-    }).await
-}
-```
-
-3. Add the Docker image to the CI pre-pull step in
-   `.github/workflows/proxy-throughput.yml`.
-4. Add the protocol to `PROTOCOL_META` in `bench/format_throughput.py` so
-   results appear in the correct table section.
+Edit the named listeners, ports, proxy settings and bindings in
+`bench/proxy-throughput.yaml`. The driver fills `$docker.NAME` with the
+container IP, `$iperf3_target` with the server endpoint, and `$uuid`,
+`$password` and `$ssh_private_key` with per-run credentials. A filtered run
+keeps the ports and names from the template. Docker server settings live in
+`bench/throughput_fixtures.py`. Fixed-payload reports from the previous
+harness can still be formatted.
 
 ---
 
