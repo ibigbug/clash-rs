@@ -244,7 +244,8 @@ The project includes automated TUN throughput benchmarking that runs on every PR
 
 2. **Baseline comparison**: Successful runs on `master` publish the complete
    benchmark result to a Gist. PRs read the latest result and link to its source
-   run. An empty Gist produces a report with only the current measurements.
+   run. If the Gist is empty or the fetch fails, the PR report includes only
+   the current measurements and explains why the baseline is missing.
 
 3. **Execution**:
    - Creates a veth pair (veth0 <-> veth1 @ namespace) with TEST-NET-1 IPs

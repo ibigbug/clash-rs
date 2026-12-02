@@ -4,9 +4,14 @@ set -euo pipefail
 mode=${1:?expected compare or publish}
 baseline="$RUNNER_TEMP/tun-master.json"
 filename=tun-benchmark.json
-if [[ $mode == compare && -z ${TUN_BENCHMARK_GIST_ID:-} ]]; then
+
+report_current_only() {
   python3 bench/compare_results.py --current benchmark-pr.json --output benchmark-comment.md
-  printf '\n\nMaster baseline Gist is not configured.\n' >> benchmark-comment.md
+  printf '\n\n%s\n' "$1" >> benchmark-comment.md
+}
+
+if [[ $mode == compare && -z ${TUN_BENCHMARK_GIST_ID:-} ]]; then
+  report_current_only "Master baseline Gist is not configured."
   exit 0
 fi
 if [[ ! ${TUN_BENCHMARK_GIST_ID:-} =~ ^[0-9a-f]+$ ]]; then
@@ -14,14 +19,19 @@ if [[ ! ${TUN_BENCHMARK_GIST_ID:-} =~ ^[0-9a-f]+$ ]]; then
   exit 1
 fi
 endpoint="gists/$TUN_BENCHMARK_GIST_ID"
+gist="$RUNNER_TEMP/tun-gist.json"
 if [[ $mode == compare ]]; then
-  curl --fail --silent --show-error --retry 3 "https://api.github.com/$endpoint"
+  if ! curl --fail --silent --show-error --retry 3 "https://api.github.com/$endpoint" > "$gist"; then
+    report_current_only "Master baseline Gist is unavailable."
+    exit 0
+  fi
 else
-  gh api "$endpoint"
-fi | jq -er --arg file "$filename" '
+  gh api "$endpoint" > "$gist"
+fi
+jq -er --arg file "$filename" '
   .files[$file] | if . == null then "{}"
   elif .truncated then error("truncated baseline") else .content end
-' > "$baseline"
+' "$gist" > "$baseline"
 
 if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
   . == {} or ((.tun.throughput_bps | type == "number" and . > 0)
