@@ -42,13 +42,16 @@ jobs:
           fetch-depth: 0  # Full history for comparison
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # An older PR head can predate the action used by this workflow.
-      - name: Checkout cache action from workflow revision
+      # The PR head being measured may predate the workflow's reporting tools.
+      - name: Checkout cache action and report scripts from workflow revision
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: .workflow-actions
-          sparse-checkout: /.github/actions/setup-sccache/
+          sparse-checkout: |
+            /.github/actions/setup-sccache/
+            /bench/tun-baseline.rs
+            /bench/compare_results.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -62,7 +65,7 @@ jobs:
       - name: Test the TUN baseline script
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/tun-baseline.rs
 
       - name: Install system dependencies
         run: |
@@ -137,7 +140,7 @@ jobs:
 
       - name: Compare with the latest master benchmark
         if: github.event_name == 'pull_request'
-        run: cargo +nightly -Zscript bench/tun-baseline.rs compare
+        run: cargo +nightly -Zscript .workflow-actions/bench/tun-baseline.rs compare
 
       - name: Post PR comment
         if: github.event_name == 'pull_request'
@@ -201,4 +204,4 @@ jobs:
         if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ secrets.TUN_BENCHMARK_GIST_TOKEN }}
-        run: cargo +nightly -Zscript bench/tun-baseline.rs publish
+        run: cargo +nightly -Zscript .workflow-actions/bench/tun-baseline.rs publish
