@@ -318,6 +318,9 @@ complete measurements and source commit and run. Failed measurements and reruns
 of older workflow runs preserve the latest result. To refresh it manually,
 run **TUN Throughput Benchmark** on `master`.
 
+Run the baseline script's offline regression tests with
+`cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs`.
+
 ### Configuration
 
 - **Benchmark config**: `bench/tun-benchmark.yaml` - Minimal TUN config for CI

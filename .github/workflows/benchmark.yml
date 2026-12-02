@@ -59,6 +59,11 @@ jobs:
 
       - uses: ./.workflow-actions/.github/actions/setup-sccache
 
+      - name: Test the TUN baseline script
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly -Zscript test --manifest-path bench/tun-baseline.rs
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -132,7 +137,7 @@ jobs:
 
       - name: Compare with the latest master benchmark
         if: github.event_name == 'pull_request'
-        run: bash bench/tun-baseline.sh compare
+        run: cargo +nightly -Zscript bench/tun-baseline.rs compare
 
       - name: Post PR comment
         if: github.event_name == 'pull_request'
@@ -196,4 +201,4 @@ jobs:
         if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ secrets.TUN_BENCHMARK_GIST_TOKEN }}
-        run: bash bench/tun-baseline.sh publish
+        run: cargo +nightly -Zscript bench/tun-baseline.rs publish
