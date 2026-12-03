@@ -38,7 +38,7 @@ export function defineMessages<T extends Record<string, string>>(messages: {
 export function interpolate(template: string, params?: MessageParams): string {
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in params ? String(params[name]) : match,
+    Object.hasOwn(params, name) ? String(params[name]) : match,
   );
 }
 
@@ -49,8 +49,12 @@ export function isLocale(value: unknown): value is Locale {
 }
 
 export function detectLocale(): Locale {
-  const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
-  if (isLocale(stored)) return stored;
+  try {
+    const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (isLocale(stored)) return stored;
+  } catch {
+    // Storage can be blocked (sandboxed iframe, site data disabled); fall back to the browser language.
+  }
   const preferred = navigator.languages?.length ? navigator.languages : [navigator.language];
   for (const lang of preferred) {
     const lower = lang?.toLowerCase() ?? '';

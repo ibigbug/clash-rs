@@ -16,7 +16,7 @@ export const layout = defineMessages({
     themeSystem: 'System',
     themeLight: 'Light',
     themeDark: 'Dark',
-    switchLanguage: 'Switch language',
+    switchLanguage: 'Switch language: {language}',
   },
   'zh-CN': {
     navOverview: '概览',
@@ -33,6 +33,6 @@ export const layout = defineMessages({
     themeSystem: '跟随系统',
     themeLight: '浅色',
     themeDark: '深色',
-    switchLanguage: '切换语言',
+    switchLanguage: '切换语言：{language}',
   },
 });

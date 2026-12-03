@@ -34,11 +34,10 @@ export type MessageKey = {
 
 export function translate(locale: Locale, key: MessageKey, params?: MessageParams): string {
   const dot = key.indexOf('.');
-  const ns = catalog[key.slice(0, dot) as keyof Catalog] as {
-    en: Record<string, string>;
-    'zh-CN': Record<string, string>;
-  };
+  const ns = catalog[key.slice(0, dot) as keyof Catalog] as
+    | Record<Locale, Record<string, string>>
+    | undefined;
   const name = key.slice(dot + 1);
-  const template = ns[locale][name] ?? ns.en[name] ?? key;
+  const template = ns?.[locale]?.[name] ?? ns?.en?.[name] ?? key;
   return interpolate(template, params);
 }

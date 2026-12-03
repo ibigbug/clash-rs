@@ -23,7 +23,7 @@ export function DNS() {
   const [hostname, setHostname] = useState('');
   const [type, setType] = useState('A');
   const [result, setResult] = useState<DNSQueryResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message?: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
   async function handleQuery() {
@@ -36,7 +36,7 @@ export function DNS() {
       const res = await queryDNS(normalizedHostname, type);
       setResult(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : t('dns.queryFailed'));
+      setError({ message: e instanceof Error ? e.message : undefined });
     } finally {
       setLoading(false);
     }
@@ -100,7 +100,7 @@ export function DNS() {
           style={{ background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.2)' }}
         >
           <div className="text-[13px] font-semibold mb-0.5" style={{ color: '#ff3b30' }}>{t('dns.queryFailed')}</div>
-          <div className="text-[13px]" style={{ color: '#ff3b30' }}>{error}</div>
+          <div className="text-[13px]" style={{ color: '#ff3b30' }}>{error.message ?? t('dns.queryFailed')}</div>
         </div>
       )}
 

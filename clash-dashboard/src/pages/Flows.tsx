@@ -354,24 +354,27 @@ export function Flows() {
           {
             icon: <Activity size={14} className="text-white" />,
             bg: '#0071e3',
+            id: 'uniqueFlows',
             label: t('flows.uniqueFlows'),
             value: String(flows.length),
           },
           {
             icon: <ArrowDown size={14} className="text-white" />,
             bg: '#34c759',
+            id: 'topDestination',
             label: t('flows.topDestination'),
             value: topDst,
           },
           {
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#ff9500',
+            id: 'totalBytes',
             label: t('flows.totalBytes'),
             value: formatBytes(totalBytes),
           },
         ].map((row, idx, arr) => (
           <div
-            key={row.label}
+            key={row.id}
             className="flex items-center gap-3 px-4"
             style={{
               minHeight: 52,

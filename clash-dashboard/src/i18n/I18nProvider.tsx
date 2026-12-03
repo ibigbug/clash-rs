@@ -11,8 +11,12 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [locale]);
 
   const setLocale = useCallback((next: Locale) => {
-    localStorage.setItem(LOCALE_STORAGE_KEY, next);
     setLocaleState(next);
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, next);
+    } catch {
+      // Persisting is best-effort; the switch still applies for this session.
+    }
   }, []);
 
   const t = useCallback(

@@ -81,24 +81,27 @@ export function Connections() {
           {
             icon: <Activity size={14} className="text-white" />,
             bg: '#0071e3',
+            id: 'activeConnections',
             label: t('connections.activeConnections'),
             value: String(connections.length),
           },
           {
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#34c759',
+            id: 'totalUpload',
             label: t('connections.totalUpload'),
             value: formatBytes(uploadTotal),
           },
           {
             icon: <ArrowDown size={14} className="text-white" />,
             bg: '#ff9500',
+            id: 'totalDownload',
             label: t('connections.totalDownload'),
             value: formatBytes(downloadTotal),
           },
         ].map((row, idx, arr) => (
           <div
-            key={row.label}
+            key={row.id}
             className="flex items-center gap-3 px-4"
             style={{
               minHeight: 52,
