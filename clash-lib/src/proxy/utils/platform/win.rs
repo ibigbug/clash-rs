@@ -91,6 +91,7 @@ pub(crate) fn must_bind_socket_on_interface(
         }
     }
     if family == socket2::Domain::IPV6
+        && !socket.only_v6()?
         && let Err(x) =
             must_bind_socket_on_interface(socket, iface, socket2::Domain::IPV4)
     {
@@ -123,4 +124,38 @@ fn is_udp_socket(socket: SOCKET) -> io::Result<bool> {
         return Err(last_err);
     }
     Ok(WINSOCK_SOCKET_TYPE(i32::from_ne_bytes(optval)) == SOCK_DGRAM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use socket2::{Domain, Socket, Type};
+    use std::net::Ipv6Addr;
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn bind_ipv6_socket_to_interface() -> anyhow::Result<()> {
+        let iface: OutboundInterface = NetworkInterface::show()?
+            .into_iter()
+            .find(|iface| {
+                iface
+                    .addr
+                    .iter()
+                    .any(|addr| addr.ip() == Ipv6Addr::LOCALHOST)
+            })
+            .expect("IPv6 loopback interface")
+            .into();
+        for only_v6 in [true, false] {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+            socket.set_only_v6(only_v6)?;
+            must_bind_socket_on_interface(&socket, &iface, Domain::IPV6)?;
+            assert_eq!(socket.multicast_if_v6()?, iface.index);
+            if !only_v6 {
+                assert_eq!(u32::from(socket.multicast_if_v4()?), iface.index);
+            }
+        }
+        assert!(!logs_contain("bind socket to interface failed"));
+        Ok(())
+    }
 }
