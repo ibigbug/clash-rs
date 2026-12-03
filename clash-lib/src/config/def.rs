@@ -55,6 +55,8 @@ pub struct TunConfig {
     /// Enable the TUN device. Defaults to false.
     #[serde(default)]
     pub enable: bool,
+    #[serde(default)]
+    pub auto_redirect: bool,
     #[serde(alias = "device-url", alias = "device")]
     #[serde(default = "default_tun_device_id")]
     /// tun interface device id

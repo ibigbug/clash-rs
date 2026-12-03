@@ -7,6 +7,13 @@ pub fn convert(
     before: Option<def::TunConfig>,
 ) -> Result<config::TunConfig, crate::Error> {
     match before {
+        Some(t) if cfg!(target_os = "linux") && t.enable && t.auto_redirect => {
+            Err(Error::InvalidConfig(
+                "tun.auto-redirect requires a Linux redirect backend, which \
+                 ClashRS does not provide"
+                    .into(),
+            ))
+        }
         Some(t) => Ok(config::TunConfig {
             enable: t.enable,
             device_id: t.device_id,
@@ -41,5 +48,32 @@ pub fn convert(
             },
         }),
         None => Ok(config::TunConfig::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tun_auto_redirect_validation() {
+        use crate::{Config, Error};
+
+        for parse in [Config::try_parse, Config::try_parse_strict] {
+            for yaml in [
+                "tun: {enable: true}",
+                "tun: {enable: true, auto-redirect: false}",
+                "tun: {enable: false, auto-redirect: true}",
+            ] {
+                assert!(parse(Config::Str(yaml.into())).is_ok(), "{yaml}");
+            }
+            let result = parse(Config::Str(
+                "tun: {enable: true, auto-redirect: true}".into(),
+            ));
+            if cfg!(target_os = "linux") {
+                assert!(matches!(result, Err(Error::InvalidConfig(message))
+                    if message.contains("tun.auto-redirect")));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
     }
 }
