@@ -147,7 +147,7 @@ mod desktop {
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
-            let device = builder(cfg, dev, false).build_async()?;
+            let device = builder(cfg, dev, false)?.build_async()?;
             info!("skipping route setup for existing tun {}", name);
             return Ok(device);
         }
@@ -180,7 +180,7 @@ mod desktop {
         cfg: &TunConfig,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
-        builder(cfg, dev, true)
+        builder(cfg, dev, true)?
             .offload(true)
             .build_async()
             .or_else(|e| {
@@ -188,7 +188,7 @@ mod desktop {
                     "creating tun with offload failed ({e}); retrying without \
                      offload"
                 );
-                builder(cfg, dev, true).build_async()
+                builder(cfg, dev, true)?.build_async()
             })
     }
 
@@ -197,7 +197,7 @@ mod desktop {
         cfg: &TunConfig,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
-        builder(cfg, dev, true).build_async()
+        builder(cfg, dev, true)?.build_async()
     }
 
     /// Builder for `dev`. Addresses are only assigned to an interface we
@@ -207,7 +207,7 @@ mod desktop {
         cfg: &TunConfig,
         dev: &NamedDevice,
         assign_addresses: bool,
-    ) -> DeviceBuilder {
+    ) -> std::io::Result<DeviceBuilder> {
         let default_mtu = if cfg!(windows) { 65535 } else { 1500 };
         let mut builder = DeviceBuilder::new()
             .name(&dev.name)
@@ -232,9 +232,48 @@ mod desktop {
                     .as_u128()
             });
             builder = builder.device_guid(guid);
+            #[cfg(not(feature = "wintun-embed"))]
+            {
+                builder =
+                    builder.wintun_file(wintun_path(&std::env::current_exe()?)?);
+            }
         }
 
-        builder
+        Ok(builder)
+    }
+
+    #[cfg(all(windows, not(feature = "wintun-embed")))]
+    fn wintun_path(executable: &std::path::Path) -> std::io::Result<String> {
+        executable
+            .with_file_name("wintun.dll")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Wintun DLL path cannot be represented as UTF-8",
+                )
+            })
+    }
+
+    #[cfg(all(test, windows, not(feature = "wintun-embed")))]
+    #[test]
+    fn external_wintun_uses_the_executable_directory() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+
+        let dir = Path::new(r"C:\Program Files\ClashRS");
+        assert_eq!(
+            Path::new(&wintun_path(&dir.join("renamed.exe")).unwrap()),
+            dir.join("wintun.dll")
+        );
+
+        let invalid_dir = dir.join(OsString::from_wide(&[0xD800]));
+        assert_eq!(
+            wintun_path(&invalid_dir.join("core.exe"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     fn interface_exists(name: &str) -> Result<bool, String> {
