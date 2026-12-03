@@ -105,7 +105,7 @@ opentelemetry-semantic-conventions = { version = "0.33", optional = true, featur
 # Data structures
 url = "2"
 bytes = "1"
-ipnet = "2"
+ipnet = { version = "2", features = ["serde"] }
 regex = "1"
 byteorder = "1"
 lru_time_cache = "0.11"

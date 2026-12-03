@@ -33,6 +33,28 @@ Each default applies when its setting is omitted. For example,
 `./profiles/geosite.dat`. Reloading a profile applies these rules to the new
 configuration.
 
+## TUN routes
+
+Use `tun.route-address` to select destination prefixes and
+`tun.route-exclude-address` to remove subnets from that selection. For example,
+this sends `192.0.2.128/25` through the TUN:
+
+```yaml
+tun:
+  enable: true
+  auto-route: true
+  route-address: [192.0.2.0/24]
+  route-exclude-address: [192.0.2.0/25]
+```
+
+A nonempty prefix list enables automatic routing by default. With exclusions
+alone, the selection starts with all IPv4 addresses and includes all IPv6
+addresses when `gateway-v6` is set. ClashRS adds any native `routes` to the
+selection before applying exclusions.
+
+With empty lists, `auto-route: true` uses the existing full-routing mode.
+With `auto-route: false`, the native `route-all` and `routes` settings apply.
+
 ## Saved proxy selections
 
 With `profile.store-selected` enabled, ClashRS reads and writes selections in
