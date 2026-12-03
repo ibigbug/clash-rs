@@ -53,7 +53,12 @@ With exclusions alone, the selection starts with all IPv4 addresses and
 includes all IPv6 addresses when `gateway-v6` is set. ClashRS adds any native
 `routes` to the selection before applying exclusions.
 
-With empty lists, `auto-route: true` uses the existing full-routing mode.
+With empty lists, `auto-route: true` uses full routing. On Linux, the bypass
+mark comes from `tun.so-mark`, then `routing-mark`, and finally the
+`tun.route-table` number (default `2468`). On Windows, when `dns-hijack` is
+enabled and the selected routes cover all IPv4 addresses, ClashRS sets DNS on
+the TUN adapter.
+
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
 ## Saved proxy selections

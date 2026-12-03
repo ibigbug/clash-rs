@@ -111,24 +111,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
                     add_route(&tun_iface, &r)?;
                 }
 
-                #[cfg(target_os = "windows")]
-                {
-                    // Set DNS server or DNS hijack won't work
-                    // We can't set name server to clash DNS listener address
-                    // because it may not be on standard port 53
-                    // Windows only support DNS server on port 53
-                    if cfg.dns_hijack {
-                        warn!(
-                            "DNS hijack is enabled, setting fake DNS servers for \
-                             the tun interface"
-                        );
-                        let name_server = vec!["1.1.1.1".parse().unwrap()];
-                        let _ = windows::set_dns_v4(&tun_iface, &name_server)
-                            .map_err(|e| {
-                                tracing::error!("failed to set dns due to:{}", e)
-                            });
-                    }
-                }
                 #[cfg(target_os = "macos")]
                 {
                     macos::maybe_add_default_route()?;
@@ -152,6 +134,15 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
             #[cfg(target_os = "freebsd")]
             {
                 freebsd::setup_partial_fib(cfg, &tun_iface)?;
+            }
+        }
+
+        #[cfg(windows)]
+        if cfg.dns_hijack && windows::covers_ipv4_default(cfg) {
+            // The Windows resolver requires a DNS server on the TUN adapter.
+            let server = std::net::Ipv4Addr::new(1, 1, 1, 1);
+            if let Err(e) = windows::set_dns_v4(&tun_iface, &[server]) {
+                tracing::error!("failed to set TUN DNS server: {e}");
             }
         }
     }

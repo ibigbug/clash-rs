@@ -18,6 +18,15 @@ pub fn convert(
         }
         Some(t) => {
             let (route_all, routes) = routes(&t)?;
+            let mut so_mark = t.so_mark;
+            if cfg!(target_os = "linux")
+                && t.enable
+                && route_all
+                && t.auto_route != Some(false)
+            {
+                // Use the same mark for the policy rule and outbound sockets.
+                so_mark.get_or_insert_with(|| t.route_table.into());
+            }
             Ok(config::TunConfig {
                 enable: t.enable,
                 device_id: t.device_id,
@@ -37,7 +46,7 @@ pub fn convert(
                     })
                     .transpose()?,
                 mtu: t.mtu,
-                so_mark: t.so_mark,
+                so_mark,
                 route_table: t.route_table,
                 dns_hijack: match t.dns_hijack {
                     def::DnsHijack::Switch(b) => b,
@@ -127,6 +136,31 @@ mod tests {
             let tun = parsed(yaml);
             assert!(!tun.route_all);
             assert_eq!(tun.routes, ["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automatic_full_routing_uses_a_bypass_mark() {
+        assert_eq!(
+            parsed("enable: true, route-table: 4567").so_mark,
+            Some(4567.into())
+        );
+        let configured = |tun| {
+            Config::Str(format!("routing-mark: 71\ntun: {{enable: true{tun}}}"))
+                .try_parse()
+                .unwrap()
+                .tun
+                .so_mark
+        };
+        assert_eq!(configured(""), Some(71.into()));
+        assert_eq!(configured(", so-mark: 92"), Some(92.into()));
+        for yaml in [
+            "enable: false",
+            "enable: true, auto-route: false, route-all: true",
+            "enable: true, route-address: [192.0.2.0/24]",
+        ] {
+            assert!(parsed(yaml).so_mark.is_none());
         }
     }
 

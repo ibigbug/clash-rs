@@ -216,6 +216,25 @@ pub fn add_address(
             })
     }
 }
+
+pub(super) fn covers_ipv4_default(cfg: &TunConfig) -> bool {
+    cfg.route_all
+        || IpNet::aggregate(&cfg.routes)
+            .contains(&IpNet::V4(ipnet::Ipv4Net::default()))
+}
+
+#[cfg(test)]
+#[test]
+fn split_ipv4_default_triggers_dns_setup() {
+    let mut cfg = TunConfig {
+        routes: vec!["0.0.0.0/1".parse().unwrap(), "::/0".parse().unwrap()],
+        ..Default::default()
+    };
+    assert!(!covers_ipv4_default(&cfg));
+    cfg.routes.push("128.0.0.0/1".parse().unwrap());
+    assert!(covers_ipv4_default(&cfg));
+}
+
 pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
     Ok(())
 }
