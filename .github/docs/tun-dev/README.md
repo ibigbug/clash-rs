@@ -16,7 +16,7 @@ Wintun 0.14.1 DLL on Windows 10 x64 (including x86/WOW64) and Windows 11 ARM64.
 | QEMU Machine Protocol (QMP) | VM status, screenshots, keyboard input and power control, independent of QGA |
 | Python, pytest, pycdlib, Pillow, 7-Zip | Drive cases, create payload ISOs, inspect screenshots and extract result disks |
 
-Windows MSVC builds of ClashRS with TUN support embed the official Wintun DLL.
+ClashRS TUN builds for x86, x64, and ARM64 MSVC embed the official Wintun DLL.
 `tun-rs` loads it through [memory-module](https://github.com/Itsusinn/memory-module-rs).
 Its Rust `Library`/`Symbol` API manages ownership; optional native module
 registration makes Windows attribute callbacks to Wintun itself. PE parsing
