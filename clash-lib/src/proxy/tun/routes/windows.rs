@@ -45,51 +45,28 @@ fn protocol_id(typ: u32, vendor_id: u32, protocol_id: u32) -> u32 {
     ((typ & 0x03) << 30) | ((vendor_id & 0x3FFF) << 16) | (protocol_id & 0xFFFF)
 }
 
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
-    warn!("adding route to destination {} via {}", dest, via.name);
+fn on_link_route(interface_index: u32, dest: &IpNet) -> MIB_IPFORWARD_ROW2 {
     let mut row = MIB_IPFORWARD_ROW2::default();
     unsafe {
         InitializeIpForwardEntry(&mut row);
     }
-
-    row.InterfaceIndex = via.index;
+    row.InterfaceIndex = interface_index;
     row.DestinationPrefix = IP_ADDRESS_PREFIX {
-        Prefix: match dest {
-            IpNet::V4(ipv4) => {
-                let mut s = SOCKADDR_INET::default();
-                s.Ipv4.sin_family = AF_INET;
-                s.Ipv4.sin_addr = ipv4.addr().into();
-                s
-            }
-            IpNet::V6(ipv6) => {
-                let mut s = SOCKADDR_INET::default();
-                s.Ipv6.sin6_family = AF_INET6;
-                s.Ipv6.sin6_addr = ipv6.addr().into();
-                s
-            }
-        },
+        Prefix: SocketAddr::new(dest.network(), 0).into(),
         PrefixLength: dest.prefix_len(),
     };
-    // May be too harsh to set zero
-    let metric = 0;
-    let next_hop: SocketAddr = if dest.addr().is_ipv4() {
-        (
-            via.addr_v4
-                .ok_or(std::io::Error::other("tun interface has no ipv4 address"))?,
-            0,
-        )
-            .into()
-    } else {
-        (
-            via.addr_v6
-                .ok_or(std::io::Error::other("tun interface has no ipv6 address"))?,
-            0,
-        )
-            .into()
+    let next_hop: SocketAddr = match dest {
+        IpNet::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        IpNet::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     row.NextHop = next_hop.into();
-    row.Metric = metric;
+    row.Metric = 0;
+    row
+}
 
+pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
+    warn!("adding route to destination {} via {}", dest, via.name);
+    let row = on_link_route(via.index, dest);
     unsafe { CreateIpForwardEntry2(&row) }
         .to_hresult()
         .ok()
@@ -382,4 +359,39 @@ pub fn add_route_that_does_not_work(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(address: SOCKADDR_INET) -> IpAddr {
+        // The address family selects the active socket address variant.
+        unsafe {
+            match address.si_family {
+                AF_INET => IpAddr::V4(address.Ipv4.sin_addr.into()),
+                AF_INET6 => IpAddr::V6(address.Ipv6.sin6_addr.into()),
+                family => panic!("unexpected address family {family:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wintun_routes_use_network_prefix_and_on_link_next_hop() {
+        for (cidr, network, next_hop) in [
+            ("192.0.2.17/24", "192.0.2.0", "0.0.0.0"),
+            ("2001:db8::17/64", "2001:db8::", "::"),
+        ] {
+            let dest: IpNet = cidr.parse().unwrap();
+            let row = on_link_route(7, &dest);
+            assert_eq!(row.InterfaceIndex, 7);
+            assert_eq!(row.DestinationPrefix.PrefixLength, dest.prefix_len());
+            assert_eq!(
+                ip(row.DestinationPrefix.Prefix),
+                network.parse::<IpAddr>().unwrap()
+            );
+            assert_eq!(ip(row.NextHop), next_hop.parse::<IpAddr>().unwrap());
+        }
+    }
 }
