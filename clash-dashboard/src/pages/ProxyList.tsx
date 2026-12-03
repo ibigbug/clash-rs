@@ -6,6 +6,7 @@ import {
 } from '../lib/api';
 import { Activity, RefreshCw, Zap } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
+import { useI18n } from '../i18n';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
@@ -51,6 +52,7 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
   const delay = getLastDelay(proxy.history);
   const latencyColor = getLatencyColor(delay);
   const typeStyle = getProxyTypeBadgeStyle(proxy.type);
+  const { t } = useI18n();
 
   return (
     <div
@@ -70,15 +72,15 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
           </span>
           <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: latencyColor }} />
           <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
-            {delay === undefined ? '—' : delay === 0 ? 'Timeout' : `${delay}ms`}
+            {delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
           </span>
         </div>
       </div>
       <button
         onClick={onTest}
         disabled={testing}
-        title="Test latency"
-        aria-label={`Test latency for ${proxy.name}`}
+        title={t('proxyList.testLatency')}
+        aria-label={t('proxyList.testLatencyFor', { name: proxy.name })}
         className="flex-shrink-0 p-1.5 rounded-full disabled:opacity-40 transition-colors"
         style={{ background: 'rgba(52,199,89,0.1)', color: '#34c759' }}
       >
@@ -105,6 +107,7 @@ function ProviderSection({
   const isTesting = testingProviders.has(provider.name);
   const isUpdating = updatingProviders.has(provider.name);
   const proxies = provider.proxies ?? [];
+  const { t, locale } = useI18n();
 
   return (
     <div className="space-y-3">
@@ -118,11 +121,11 @@ function ProviderSection({
             {provider.vehicleType}
           </span>
           <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-            {proxies.length} {proxies.length === 1 ? 'proxy' : 'proxies'}
+            {t(proxies.length === 1 ? 'proxyList.proxyCountOne' : 'proxyList.proxyCountOther', { n: proxies.length })}
           </span>
           {provider.updatedAt && (
             <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-              · Updated {new Date(provider.updatedAt).toLocaleTimeString()}
+              {t('proxyList.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(locale) })}
             </span>
           )}
         </div>
@@ -134,7 +137,7 @@ function ProviderSection({
             style={{ background: 'rgba(52,199,89,0.1)', color: '#34c759' }}
           >
             <Activity size={12} className={isTesting ? 'animate-pulse' : ''} />
-            {isTesting ? 'Testing…' : 'Test All'}
+            {isTesting ? t('proxyList.testing') : t('proxyList.testAll')}
           </button>
           <button
             onClick={() => onUpdate(provider)}
@@ -143,13 +146,13 @@ function ProviderSection({
             style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
           >
             <RefreshCw size={12} className={isUpdating ? 'animate-spin' : ''} />
-            {isUpdating ? 'Updating…' : 'Update'}
+            {isUpdating ? t('common.updating') : t('common.update')}
           </button>
         </div>
       </div>
 
       {proxies.length === 0 ? (
-        <div className="text-[13px] italic" style={{ color: 'var(--color-text-tertiary)' }}>No proxies in this provider.</div>
+        <div className="text-[13px] italic" style={{ color: 'var(--color-text-tertiary)' }}>{t('proxyList.noProxiesInProvider')}</div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
           {proxies.map((proxy) => (
@@ -168,6 +171,7 @@ function ProviderSection({
 
 export function ProxyList() {
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const [testingProxies, setTestingProxies] = useState<Set<string>>(new Set());
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set());
   const [updatingProviders, setUpdatingProviders] = useState<Set<string>>(new Set());
@@ -279,10 +283,10 @@ export function ProxyList() {
   return (
     <div className="p-6 space-y-8">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Proxies</h1>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('proxyList.title')}</h1>
         <div className="flex items-center gap-3">
           <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-            {configProxies.length} static · {providers.length} provider{providers.length !== 1 ? 's' : ''}
+            {t('proxyList.staticCount', { n: configProxies.length })} · {t(providers.length === 1 ? 'proxyList.providerCountOne' : 'proxyList.providerCountOther', { n: providers.length })}
           </span>
           <button
             onClick={testAllProxies}
@@ -291,32 +295,32 @@ export function ProxyList() {
             style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
           >
             <Zap size={12} className={testingAll ? 'animate-pulse' : ''} />
-            {testingAll ? 'Testing all…' : 'Test All'}
+            {testingAll ? t('proxyList.testingAll') : t('proxyList.testAll')}
           </button>
           {batchFailedProviders.length > 0 && !testingAll && (
             <span
               className="text-[11px] px-2 py-0.5 rounded-full"
               style={{ background: 'rgba(255,149,0,0.1)', color: '#ff9500' }}
-              title={`Failed: ${batchFailedProviders.join(', ')}`}
+              title={t('proxyList.failedTitle', { names: batchFailedProviders.join(', ') })}
             >
-              ⚠ {batchFailedProviders.length} provider{batchFailedProviders.length !== 1 ? 's' : ''} failed
+              {t(batchFailedProviders.length === 1 ? 'proxyList.providersFailedOne' : 'proxyList.providersFailedOther', { n: batchFailedProviders.length })}
             </span>
           )}
         </div>
       </div>
 
       {isLoading ? (
-        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>Loading proxies…</div>
+        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxyList.loading')}</div>
       ) : isError ? (
-        <div className="text-[15px]" style={{ color: '#ff3b30' }}>Failed to load proxies. Check your API connection.</div>
+        <div className="text-[15px]" style={{ color: '#ff3b30' }}>{t('proxyList.loadError')}</div>
       ) : (
         <>
           {/* Proxies */}
           <div className="space-y-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>Proxies</h2>
+              <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxyList.proxiesSection')}</h2>
               <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                {configProxies.length} {configProxies.length === 1 ? 'proxy' : 'proxies'}
+                {t(configProxies.length === 1 ? 'proxyList.proxyCountOne' : 'proxyList.proxyCountOther', { n: configProxies.length })}
               </span>
             </div>
 
@@ -325,9 +329,9 @@ export function ProxyList() {
                 className="liquid-glass-card rounded-2xl p-8 flex flex-col items-center gap-2 text-center"
               >
                 <div className="text-3xl">🔌</div>
-                <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>No Static Proxies</div>
+                <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxyList.noStaticTitle')}</div>
                 <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                  Define proxies directly in your config file.
+                  {t('proxyList.noStaticHint')}
                 </div>
               </div>
             ) : (
@@ -350,18 +354,18 @@ export function ProxyList() {
               className="liquid-glass-card rounded-2xl p-8 flex flex-col items-center gap-2 text-center"
             >
               <div className="text-3xl">📦</div>
-              <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>No Proxy Providers</div>
+              <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxyList.noProvidersTitle')}</div>
               <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                Add proxy providers to your config to see them here.
+                {t('proxyList.noProvidersHint')}
               </div>
             </div>
           ) : (
             <>
               <div className="w-full h-px" style={{ background: 'var(--color-separator)' }} />
               <div className="flex items-center gap-2">
-                <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>Proxy Providers</h2>
+                <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxyList.providersSection')}</h2>
                 <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  {providers.length} {providers.length === 1 ? 'provider' : 'providers'}
+                  {t(providers.length === 1 ? 'proxyList.providerCountOne' : 'proxyList.providerCountOther', { n: providers.length })}
                 </span>
               </div>
               <div className="space-y-8">

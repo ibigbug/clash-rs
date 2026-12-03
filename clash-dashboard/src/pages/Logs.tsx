@@ -2,9 +2,18 @@ import { useState, useEffect, useRef } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { getWsUrl } from '../lib/api';
 import type { LogEntry } from '../lib/api';
+import { useI18n, type MessageKey } from '../i18n';
 
 const LEVELS = ['all', 'debug', 'info', 'warning', 'error'] as const;
 type Level = (typeof LEVELS)[number];
+
+const LEVEL_LABEL: Record<Level, MessageKey> = {
+  all: 'common.all',
+  debug: 'logs.levelDebug',
+  info: 'logs.levelInfo',
+  warning: 'logs.levelWarning',
+  error: 'logs.levelError',
+};
 
 const LEVEL_DOT_COLOR: Record<string, string> = {
   error: '#ff3b30',
@@ -23,12 +32,13 @@ const LEVEL_ACTIVE_STYLE: Record<string, { background: string; color: string }> 
 
 interface TimestampedLog extends LogEntry {
   id: number;
-  ts: string;
+  ts: Date;
 }
 
 let logId = 0;
 
 function WsStatus({ state }: { state: string }) {
+  const { t } = useI18n();
   const isOpen = state === 'OPEN';
   const isConnecting = state === 'CONNECTING';
   return (
@@ -37,12 +47,13 @@ function WsStatus({ state }: { state: string }) {
         className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${isConnecting ? 'animate-pulse' : ''}`}
         style={{ background: isOpen ? '#34c759' : isConnecting ? '#ff9500' : '#ff3b30' }}
       />
-      {isOpen ? 'Connected' : isConnecting ? 'Connecting…' : 'Disconnected'}
+      {isOpen ? t('logs.connected') : isConnecting ? t('logs.connecting') : t('logs.disconnected')}
     </span>
   );
 }
 
 export function Logs() {
+  const { t, locale } = useI18n();
   const [level, setLevel] = useState<Level>('all');
   const [logs, setLogs] = useState<TimestampedLog[]>([]);
   const [userPaused, setUserPaused] = useState(false);
@@ -57,7 +68,7 @@ export function Logs() {
     if (!lastMessage) return;
     setLogs((prev) => [
       ...prev,
-      { ...lastMessage, id: ++logId, ts: new Date().toLocaleTimeString() },
+      { ...lastMessage, id: ++logId, ts: new Date() },
     ].slice(-500));
   }, [lastMessage]);
 
@@ -74,7 +85,7 @@ export function Logs() {
       {/* Toolbar */}
       <div className="flex items-center justify-between flex-shrink-0">
         <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Logs</h1>
+          <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('logs.title')}</h1>
           <WsStatus state={readyState} />
         </div>
         <div className="flex items-center gap-2">
@@ -89,7 +100,7 @@ export function Logs() {
                   className={`px-3 py-1.5 rounded-full text-[12px] font-medium capitalize transition-all ${active ? '' : ''}`}
                   style={active ? LEVEL_ACTIVE_STYLE[l] : { color: 'var(--color-text-secondary)' }}
                 >
-                  {l}
+                  {t(LEVEL_LABEL[l])}
                 </button>
               );
             })}
@@ -104,14 +115,14 @@ export function Logs() {
               ? { background: 'rgba(255,149,0,0.1)', color: '#ff9500' }
               : { background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
           >
-            {userPaused ? 'Resume' : 'Pause'}
+            {userPaused ? t('common.resume') : t('common.pause')}
           </button>
           <button
             onClick={() => setLogs([])}
             className="px-3 py-1.5 rounded-full text-[12px] font-medium transition-colors"
             style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
           >
-            Clear
+            {t('common.clear')}
           </button>
         </div>
       </div>
@@ -125,14 +136,14 @@ export function Logs() {
       >
         {filtered.length === 0 ? (
           <div className="text-[13px] text-center py-10" style={{ color: 'var(--color-text-secondary)' }}>
-            {readyState === 'OPEN' ? 'Waiting for logs…' : readyState === 'CONNECTING' ? 'Connecting…' : 'Disconnected — check API settings'}
+            {readyState === 'OPEN' ? t('logs.waiting') : readyState === 'CONNECTING' ? t('logs.connecting') : t('logs.disconnectedHint')}
           </div>
         ) : (
           <div className="space-y-0.5">
             {filtered.map((log) => (
               <div key={log.id} className="flex items-baseline gap-3 py-0.5">
                 <span className="font-mono text-[11px] flex-shrink-0 w-20" style={{ color: 'var(--color-text-secondary)' }}>
-                  {log.ts}
+                  {log.ts.toLocaleTimeString(locale)}
                 </span>
                 <div
                   className="w-1.5 h-1.5 rounded-full flex-shrink-0 self-center"
