@@ -57,7 +57,6 @@ tun = [
     "dep:smoltcp",
 ]
 redir = []
-wintun-embed = ["tun"]
 zero_copy = []
 bench = ["dep:criterion"]
 telemetry = ["tokio/tracing", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]

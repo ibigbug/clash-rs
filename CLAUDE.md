@@ -115,7 +115,7 @@ The commit SHA is also emitted separately as `CLASH_GIT_SHA_SHORT` and exposed v
 ## Platform-Specific Notes
 
 - **iOS/macOS**: Use `scripts/build_apple.sh` to build XCFramework
-- **Windows**: MSVC builds with TUN support embed Wintun. The `wintun-embed` Cargo feature remains an alias for `tun`.
+- **Windows**: MSVC builds with TUN support embed Wintun.
 - **Linux**: Enhanced with platform-specific UDP socket optimizations
 
 ## Feature Flags

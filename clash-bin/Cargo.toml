@@ -30,7 +30,6 @@ tailscale = ["clash-lib/tailscale"]
 tproxy = ["clash-lib/tproxy"]
 redir = ["clash-lib/redir"]
 tun = ["clash-lib/tun"]
-wintun-embed = ["tun"]
 
 bench = ["clash-lib/bench"]
 dashboard = ["clash-lib/dashboard"]
