@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { getVersion } from '../lib/api';
 import { getApiUrl, getSecret, setApiUrl, setSecret } from '../lib/settings';
 import { Save, AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
+import { LOCALES, LOCALE_LABELS, useI18n } from '../i18n';
 
 function isDevMode(): boolean {
   const port = window.location.port;
@@ -10,6 +11,7 @@ function isDevMode(): boolean {
 }
 
 export function Settings() {
+  const { t, locale, setLocale } = useI18n();
   const [apiUrl, setApiUrlState] = useState(getApiUrl);
   const [secret, setSecretState] = useState(getSecret);
   const [saved, setSaved] = useState(false);
@@ -58,7 +60,7 @@ export function Settings() {
 
   return (
     <div className="p-6 space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Settings</h1>
+      <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('settings.title')}</h1>
 
       {/* Dev mode banner */}
       {showDevPrompt && (
@@ -71,9 +73,9 @@ export function Settings() {
         >
           <AlertTriangle size={16} style={{ color: '#ff9500', flexShrink: 0, marginTop: 2 }} />
           <div className="space-y-1">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>Dev mode detected</div>
+            <div className="text-[13px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('settings.devModeTitle')}</div>
             <div className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>
-              Set the API URL below to point to your running clash-rs instance, then click Save &amp; Connect.
+              {t('settings.devModeBody')}
             </div>
           </div>
         </div>
@@ -101,12 +103,12 @@ export function Settings() {
         <div>
           {isConnected ? (
             <>
-              <div className="text-[15px] font-semibold text-white">Connected to clash-rs</div>
+              <div className="text-[15px] font-semibold text-white">{t('settings.connected')}</div>
               <div className="text-[13px] font-mono text-white/80">v{data.version}</div>
             </>
           ) : (
             <>
-              <div className="text-[15px] font-semibold text-white">Cannot reach API</div>
+              <div className="text-[15px] font-semibold text-white">{t('settings.unreachable')}</div>
               <div className="text-[12px] font-mono text-white/70">{getApiUrl()}</div>
             </>
           )}
@@ -119,14 +121,14 @@ export function Settings() {
           className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
           style={{ color: 'var(--color-text-secondary)' }}
         >
-          API Connection
+          {t('settings.apiConnection')}
         </div>
         <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
           <div
             className="flex items-center gap-3 px-4"
             style={{ minHeight: 52, borderBottom: '1px solid var(--color-separator)' }}
           >
-            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>API URL</span>
+            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>{t('settings.apiUrl')}</span>
             <input
               type="text"
               value={apiUrl}
@@ -140,20 +142,19 @@ export function Settings() {
             className="flex items-center gap-3 px-4"
             style={{ minHeight: 52 }}
           >
-            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>Secret</span>
+            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>{t('settings.secret')}</span>
             <input
               type="password"
               value={secret}
               onChange={(e) => setSecretState(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSave()}
-              placeholder="API secret (leave blank if none)"
+              placeholder={t('settings.secretPlaceholder')}
               style={{ ...inputStyle, color: 'var(--color-text-secondary)' }}
             />
           </div>
         </div>
         <div className="text-[12px] mt-2 px-1" style={{ color: 'var(--color-text-secondary)' }}>
-          When served from the clash-rs binary, defaults to the current origin.
-          {' '}Secret is saved in this browser on this device.
+          {t('settings.apiHint')}
         </div>
       </div>
 
@@ -164,8 +165,36 @@ export function Settings() {
         style={{ background: '#0071e3', color: 'white' }}
       >
         <Save size={16} />
-        {saved ? '✓ Saved' : 'Save & Connect'}
+        {saved ? t('settings.saved') : t('settings.saveAndConnect')}
       </button>
+
+      {/* Language */}
+      <div>
+        <div
+          className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
+          style={{ color: 'var(--color-text-secondary)' }}
+        >
+          {t('settings.appearance')}
+        </div>
+        <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
+          <div className="flex items-center gap-3 px-4" style={{ minHeight: 52 }}>
+            <label htmlFor="settings-language" className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>
+              {t('settings.language')}
+            </label>
+            <select
+              id="settings-language"
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as typeof locale)}
+              className="ml-auto bg-transparent border-none outline-none text-right text-[15px] cursor-pointer"
+              style={{ color: 'var(--color-text-secondary)' }}
+            >
+              {LOCALES.map((l) => (
+                <option key={l} value={l}>{LOCALE_LABELS[l]}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,36 @@
+import { defineMessages } from '../core';
+
+export const settings = defineMessages({
+  en: {
+    title: 'Settings',
+    devModeTitle: 'Dev mode detected',
+    devModeBody: 'Set the API URL below to point to your running clash-rs instance, then click Save & Connect.',
+    connected: 'Connected to clash-rs',
+    unreachable: 'Cannot reach API',
+    apiConnection: 'API Connection',
+    apiUrl: 'API URL',
+    secret: 'Secret',
+    secretPlaceholder: 'API secret (leave blank if none)',
+    apiHint: 'When served from the clash-rs binary, defaults to the current origin. Secret is saved in this browser on this device.',
+    saved: '✓ Saved',
+    saveAndConnect: 'Save & Connect',
+    appearance: 'Appearance',
+    language: 'Language',
+  },
+  'zh-CN': {
+    title: '设置',
+    devModeTitle: '检测到开发模式',
+    devModeBody: '请在下方填写正在运行的 clash-rs 实例的 API 地址，然后点击“保存并连接”。',
+    connected: '已连接到 clash-rs',
+    unreachable: '无法连接 API',
+    apiConnection: 'API 连接',
+    apiUrl: 'API 地址',
+    secret: '密钥',
+    secretPlaceholder: 'API 密钥（未设置可留空）',
+    apiHint: '由 clash-rs 内置提供面板时，默认使用当前地址。密钥仅保存在本设备的浏览器中。',
+    saved: '✓ 已保存',
+    saveAndConnect: '保存并连接',
+    appearance: '外观',
+    language: '语言',
+  },
+});

@@ -9,6 +9,7 @@ import { Rules } from './pages/Rules';
 import { Logs } from './pages/Logs';
 import { DNS } from './pages/DNS';
 import { Settings } from './pages/Settings';
+import { I18nProvider } from './i18n';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -21,22 +22,24 @@ const queryClient = new QueryClient({
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<Layout />}>
-            <Route index element={<Overview />} />
-            <Route path="proxies" element={<ProxyList />} />
-            <Route path="providers" element={<ProxyList />} />
-            <Route path="connections" element={<Connections />} />
-            <Route path="flows" element={<Flows />} />
-            <Route path="rules" element={<Rules />} />
-            <Route path="logs" element={<Logs />} />
-            <Route path="dns" element={<DNS />} />
-            <Route path="settings" element={<Settings />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
-    </QueryClientProvider>
+    <I18nProvider>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <Routes>
+            <Route path="/" element={<Layout />}>
+              <Route index element={<Overview />} />
+              <Route path="proxies" element={<ProxyList />} />
+              <Route path="providers" element={<ProxyList />} />
+              <Route path="connections" element={<Connections />} />
+              <Route path="flows" element={<Flows />} />
+              <Route path="rules" element={<Rules />} />
+              <Route path="logs" element={<Logs />} />
+              <Route path="dns" element={<DNS />} />
+              <Route path="settings" element={<Settings />} />
+            </Route>
+          </Routes>
+        </BrowserRouter>
+      </QueryClientProvider>
+    </I18nProvider>
   );
 }
