@@ -21,6 +21,7 @@ use crate::{
         http::{HttpClient, new_http_client},
     },
     config::{InternalConfig, def, internal::proxy::OutboundProxy},
+    proxy::anytls,
     runner::Runner,
 };
 
@@ -776,13 +777,13 @@ async fn create_components(
         .experimental
         .as_ref()
         .and_then(|exp| exp.anytls_duplex_buffer_size)
-        .unwrap_or(16 * 1024);
+        .unwrap_or(anytls::DEFAULT_DUPLEX_BUFFER_SIZE);
     let relay = config
         .experimental
         .as_ref()
         .and_then(|exp| exp.anytls_relay_buffer_size)
-        .unwrap_or(4 * 1024);
-    crate::proxy::anytls::set_buffer_config(duplex, relay);
+        .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE);
+    anytls::set_buffer_config(duplex, relay);
 
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));

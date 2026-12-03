@@ -50,10 +50,10 @@ const CLIENT_PADDING_SCHEME_MD5: &str = "47edb1f4ed8a99480bf416d178311f10";
 
 /// Default duplex buffer size (16KB). Can be overridden via
 /// `experimental.anytls-duplex-buffer-size` in config.
-const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
+pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
 /// Default relay buffer size (4KB). Can be overridden via
 /// `experimental.anytls-relay-buffer-size` in config.
-const DEFAULT_RELAY_BUFFER_SIZE: usize = 4 * 1024;
+pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 4 * 1024;
 
 /// Global buffer size configuration. Uses AtomicUsize so it can be
 /// updated on config reload (unlike OnceLock which is set-once).
