@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { getWsUrl } from '../lib/api';
 import type { LogEntry } from '../lib/api';
-import { useI18n, type MessageKey } from '../i18n';
+import { intlLocale, useI18n, type MessageKey } from '../i18n';
 
 const LEVELS = ['all', 'debug', 'info', 'warning', 'error'] as const;
 type Level = (typeof LEVELS)[number];
@@ -143,7 +143,7 @@ export function Logs() {
             {filtered.map((log) => (
               <div key={log.id} className="flex items-baseline gap-3 py-0.5">
                 <span className="font-mono text-[11px] flex-shrink-0 w-20" style={{ color: 'var(--color-text-secondary)' }}>
-                  {log.ts.toLocaleTimeString(locale)}
+                  {log.ts.toLocaleTimeString(intlLocale(locale))}
                 </span>
                 <div
                   className="w-1.5 h-1.5 rounded-full flex-shrink-0 self-center"

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getRules, getRuleProviders, updateRuleProvider, getRuleProviderRules, matchRuleProvider } from '../lib/api';
 import { RefreshCw, Search } from 'lucide-react';
 import type { RuleProvider } from '../lib/api';
-import { useI18n } from '../i18n';
+import { intlLocale, useI18n } from '../i18n';
 
 function getRuleTypeBadgeStyle(type: string): { background: string; color: string } {
   switch (type) {
@@ -345,7 +345,7 @@ export function Rules() {
                         )}
                         {provider.updatedAt && (
                           <span className="text-[11px] truncate hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-                            {t('rules.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(locale) })}
+                            {t('rules.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(intlLocale(locale)) })}
                           </span>
                         )}
                       </div>

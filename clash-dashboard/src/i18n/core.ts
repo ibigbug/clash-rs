@@ -6,6 +6,19 @@ export const LOCALE_LABELS: Record<Locale, string> = {
   'zh-CN': '简体中文',
 };
 
+export const LOCALE_SHORT_LABELS: Record<Locale, string> = {
+  en: 'EN',
+  'zh-CN': '中',
+};
+
+/**
+ * Locale to hand to Intl / toLocale*String. English UI keeps the browser's own
+ * locale so e.g. en-GB or de-DE users keep their usual 24-hour clock.
+ */
+export function intlLocale(locale: Locale): string | undefined {
+  return locale === 'en' ? undefined : locale;
+}
+
 export type MessageParams = Record<string, string | number>;
 
 /**

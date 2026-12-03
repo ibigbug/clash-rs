@@ -6,7 +6,7 @@ import {
 } from '../lib/api';
 import { Activity, RefreshCw, Zap } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
-import { useI18n } from '../i18n';
+import { intlLocale, useI18n } from '../i18n';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
@@ -125,7 +125,7 @@ function ProviderSection({
           </span>
           {provider.updatedAt && (
             <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('proxyList.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(locale) })}
+              {t('proxyList.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(intlLocale(locale)) })}
             </span>
           )}
         </div>

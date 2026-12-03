@@ -90,6 +90,14 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 
 
 const LOG_LEVELS = ['trace', 'debug', 'info', 'warning', 'error', 'silent'] as const;
+const LOG_LEVEL_LABELS: Record<(typeof LOG_LEVELS)[number], MessageKey> = {
+  trace: 'overview.logLevelTrace',
+  debug: 'overview.logLevelDebug',
+  info: 'overview.logLevelInfo',
+  warning: 'overview.logLevelWarning',
+  error: 'overview.logLevelError',
+  silent: 'overview.logLevelSilent',
+};
 
 function ToggleSwitch({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
   return (
@@ -136,14 +144,14 @@ function TextInput({ value, onCommit }: { value: string | undefined; onCommit: (
   );
 }
 
-function SelectInput({ value, options, onChange }: { value: string | undefined; options: readonly string[]; onChange: (v: string) => void }) {
+function SelectInput({ value, options, labels, onChange }: { value: string | undefined; options: readonly string[]; labels?: Record<string, string>; onChange: (v: string) => void }) {
   return (
     <select
       value={value ?? ''}
       onChange={(e) => onChange(e.target.value)}
       className="form-select config-input text-[13px] font-mono rounded-lg border-0 focus:ring-2 focus:ring-[#0071e3]/30 py-1 px-2 capitalize transition-all"
     >
-      {options.map((o) => <option key={o} value={o} className="capitalize">{o}</option>)}
+      {options.map((o) => <option key={o} value={o} className="capitalize">{labels?.[o] ?? o}</option>)}
     </select>
   );
 }
@@ -378,7 +386,12 @@ export function Overview() {
             {/* Logging */}
             <EditSection title={t('overview.logging')}>
               <EditRow label={t('overview.logLevel')} icon={<FileText size={14} color="white" />} iconBg="#8e8e93">
-                <SelectInput value={cfg['log-level']} options={LOG_LEVELS} onChange={(v) => patch({ 'log-level': v })} />
+                <SelectInput
+                  value={cfg['log-level']}
+                  options={LOG_LEVELS}
+                  labels={Object.fromEntries(LOG_LEVELS.map((l) => [l, t(LOG_LEVEL_LABELS[l])]))}
+                  onChange={(v) => patch({ 'log-level': v })}
+                />
               </EditRow>
             </EditSection>
           </div>

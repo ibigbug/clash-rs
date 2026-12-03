@@ -1,9 +1,9 @@
 import { Languages } from 'lucide-react';
-import { LOCALE_LABELS, useI18n } from '../i18n';
+import { LOCALES, LOCALE_LABELS, LOCALE_SHORT_LABELS, useI18n } from '../i18n';
 
 export function LanguageToggle() {
   const { locale, setLocale, t } = useI18n();
-  const next = locale === 'en' ? 'zh-CN' : 'en';
+  const next = LOCALES[(LOCALES.indexOf(locale) + 1) % LOCALES.length];
 
   return (
     <button
@@ -15,7 +15,7 @@ export function LanguageToggle() {
       style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' }}
     >
       <Languages size={13} />
-      <span>{locale === 'en' ? 'EN' : '中'}</span>
+      <span>{LOCALE_SHORT_LABELS[locale]}</span>
     </button>
   );
 }
