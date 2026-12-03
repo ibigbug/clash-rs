@@ -296,46 +296,31 @@ pub fn new_udp_socket_blocking(
     // Android handles interface routing. Binding to an interface would
     // also prevent reaching loopback destinations on other platforms.
     let dst_is_loopback = family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
-    match (src, iface) {
-        (_, Some(iface)) if !cfg!(target_os = "android") && !dst_is_loopback => {
-            must_bind_socket_on_interface(&socket, iface, family).inspect_err(
-                |x| {
-                    error!("failed to bind socket to interface: {}", x);
-                },
-            )?;
-            // binding is not necessary for linux but is required on windows
-            // Without binding local_addr can't be obtained by system call
-            // which is required on quinn.
-            #[cfg(target_os = "windows")]
-            if let Some(addr) = src {
-                socket.bind(&socket2::SockAddr::from(addr))?;
-            }
+    let bind_iface =
+        iface.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
+    if let Some(iface) = bind_iface {
+        must_bind_socket_on_interface(&socket, iface, family).inspect_err(
+            |error| {
+                error!("failed to bind socket to interface: {error}");
+            },
+        )?;
+    }
 
-            trace!(iface = ?iface, "udp socket bound: {socket:?}");
+    // Winsock interface options do not assign a local port. QUIC needs a
+    // usable local address even when no specific source was requested.
+    #[cfg(windows)]
+    let bind_addr = Some(src.unwrap_or_else(|| {
+        if family == socket2::Domain::IPV6 {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         }
-        (Some(src), _) => {
-            socket.bind(&src.into())?;
-            trace!(src = ?src, "udp socket bound: {socket:?}");
-        }
-        (None, _) => {
-            // On Windows, UDP sockets must be bound to get a valid
-            // local_addr which is required for some
-            // operations (e.g., quinn/QUIC)
-            #[cfg(target_os = "windows")]
-            {
-                let bind_addr = match family {
-                    socket2::Domain::IPV4 => {
-                        "0.0.0.0:0".parse::<SocketAddr>().unwrap()
-                    }
-                    socket2::Domain::IPV6 => "[::]:0".parse::<SocketAddr>().unwrap(),
-                    _ => "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
-                };
-                socket.bind(&socket2::SockAddr::from(bind_addr))?;
-                trace!(addr = ?bind_addr, "udp socket bound to default address on Windows: {socket:?}");
-            }
-            #[cfg(not(target_os = "windows"))]
-            trace!("udp socket not bound to any specific address: {socket:?}");
-        }
+    }));
+    #[cfg(not(windows))]
+    let bind_addr = src.filter(|_| bind_iface.is_none());
+    if let Some(addr) = bind_addr {
+        socket.bind(&addr.into())?;
+        trace!(?addr, "udp socket bound: {socket:?}");
     }
 
     if let Some(mark) = so_mark {
@@ -467,6 +452,43 @@ pub fn try_create_dualstack_tcplistener(
 mod tests {
     use super::*;
     use std::{net::SocketAddrV6, time::Duration};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_udp_interface_gets_local_port_before_io() -> io::Result<()> {
+        let iface = find_loopback_iface().expect("missing loopback interface");
+        for (hint, loopback) in [
+            ("192.0.2.1:443", SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            (
+                "[2001:db8::1]:443",
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            ),
+        ] {
+            // A non-loopback hint selects the interface-binding path.
+            let socket = new_udp_socket(
+                None,
+                Some(&iface),
+                None,
+                Some(hint.parse().unwrap()),
+            )
+            .await?;
+            let local = socket.local_addr()?;
+            assert_eq!(local.is_ipv4(), loopback.is_ipv4());
+            assert!(local.ip().is_unspecified());
+            assert_ne!(local.port(), 0);
+
+            let peer = UdpSocket::bind(loopback).await?;
+            peer.send_to(b"ping", SocketAddr::new(loopback.ip(), local.port()))
+                .await?;
+            let mut buf = [0; 4];
+            let (n, from) =
+                timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                    .await??;
+            assert_eq!(&buf[..n], b"ping");
+            assert_eq!(from, peer.local_addr()?);
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "android")]
     #[tokio::test]
