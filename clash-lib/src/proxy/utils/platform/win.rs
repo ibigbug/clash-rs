@@ -152,7 +152,9 @@ mod tests {
             must_bind_socket_on_interface(&socket, &iface, Domain::IPV6)?;
             assert_eq!(socket.multicast_if_v6()?, iface.index);
             if !only_v6 {
-                assert_eq!(u32::from(socket.multicast_if_v4()?), iface.index);
+                let bound = socket.multicast_if_v4()?;
+                socket.set_multicast_if_v4(&iface.index.into())?;
+                assert_eq!(bound, socket.multicast_if_v4()?);
             }
         }
         assert!(!logs_contain("bind socket to interface failed"));
