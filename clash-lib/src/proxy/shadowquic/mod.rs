@@ -15,7 +15,7 @@ use shadowquic::{
     quic::QuicClient,
     shadowquic::{EndClient, outbound::ShadowQuicClient},
 };
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::PollSender;
 mod compat;
 use crate::{
@@ -56,12 +56,25 @@ impl SocketFactory for MarkedSocketFactory {
     }
 }
 
+struct CachedConnection {
+    _endpoint: ShadowQuicClient,
+    peer: SocketAddr,
+    connection: SQConn,
+}
+
+impl CachedConnection {
+    fn live(&self) -> Option<SQConn> {
+        self.connection
+            .close_reason()
+            .is_none()
+            .then(|| self.connection.clone())
+    }
+}
+
 pub struct Handler {
     name: String,
     opts: HandlerOptions,
-    ep: OnceCell<ShadowQuicClient>, /* Must be created after session since server
-                                     * addr needs to be resolved */
-    conn: RwLock<Option<SQConn>>,
+    conn: RwLock<Option<CachedConnection>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,65 +86,64 @@ impl Handler {
         Self {
             name,
             opts,
-            ep: Default::default(),
             conn: Default::default(),
         }
     }
 
-    /// Resolve quic server DNS with clash DNS resolver
-    pub async fn prepare_endpoint(
+    async fn resolve_peer(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        last_peer: Option<SocketAddr>,
+    ) -> io::Result<SocketAddr> {
+        let addr = &self.opts.addr;
+        let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
+            .or_else(|_| SocksAddr::from_str(addr))
+            .map_err(new_io_error)?;
+        tracing::info!("resolving host:{:?}", sock_addr);
+        match sock_addr {
+            SocksAddr::Domain(host, port) => {
+                match resolver.resolve(&host, false).await {
+                    Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
+                    result => last_peer.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            result.err().unwrap_or_else(|| {
+                                anyhow::anyhow!("no address for {host}")
+                            }),
+                        )
+                    }),
+                }
+            }
+            SocksAddr::Ip(addr) => Ok(addr),
+        }
+    }
+
+    fn prepare_endpoint(
         &self,
         sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<&ShadowQuicClient> {
-        self.ep
-            .get_or_try_init(|| async {
-                let addr = self.opts.addr.clone();
-                let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
-                    .or(SocksAddr::from_str(&addr))
-                    .map_err(new_io_error)?;
-                tracing::info!("resolving host:{:?}", sock_addr);
-                let addr = match sock_addr {
-                    SocksAddr::Domain(host, port) => {
-                        let addr = resolver
-                            .resolve(&host, false)
-                            .await
-                            .map_err(|x| {
-                                io::Error::new(
-                                    io::ErrorKind::AddrNotAvailable,
-                                    format!(
-                                        "failed to resolve shadowquic domain \
-                                         name:{x:?}"
-                                    ),
-                                )
-                            })?
-                            .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                        SocketAddr::new(addr, port)
-                    }
-                    SocksAddr::Ip(socket_addr) => socket_addr,
-                };
-                let mut cfg = self.opts.clone();
-                // ShadowQUIC writes fw_mark verbatim. Keep marking under
-                // Clash's platform policy, after the socket has
-                // been bound and protected.
-                cfg.socket_opt.fw_mark = None;
-                cfg.socket_opt.bind_interface = sess
-                    .iface
-                    .as_ref()
-                    .map(|iface| config::Interface::Device(iface.name.clone()));
-                let mut ep =
-                    ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
-                #[cfg(socket_mark)]
-                if let Some(mark) = sess.so_mark {
-                    ep.socket_factory = Arc::new(MarkedSocketFactory {
-                        inner: ep.socket_factory,
-                        mark,
-                    });
-                }
-                ep.config.addr = addr.to_string();
-                Ok(ep) as io::Result<ShadowQuicClient>
-            })
-            .await
+        addr: SocketAddr,
+    ) -> ShadowQuicClient {
+        let mut cfg = self.opts.clone();
+        // ShadowQUIC writes fw_mark verbatim. Keep marking under
+        // Clash's platform policy, after the socket has
+        // been bound and protected.
+        cfg.socket_opt.fw_mark = None;
+        cfg.socket_opt.bind_interface = sess
+            .iface
+            .as_ref()
+            .map(|iface| config::Interface::Device(iface.name.clone()));
+        cfg.addr = addr.to_string();
+        let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
+        #[cfg(socket_mark)]
+        let mut ep = ep;
+        #[cfg(socket_mark)]
+        if let Some(mark) = sess.so_mark {
+            ep.socket_factory = Arc::new(MarkedSocketFactory {
+                inner: ep.socket_factory,
+                mark,
+            });
+        }
+        ep
     }
 
     async fn prepare_conn(
@@ -139,22 +151,31 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<SQConn> {
-        let ep = self.prepare_endpoint(sess, resolver).await?;
-        if let Some(x) = &*self.conn.read().await
-            && x.close_reason().is_none()
+        if let Some(conn) = self
+            .conn
+            .read()
+            .await
+            .as_ref()
+            .and_then(CachedConnection::live)
         {
-            return Ok(x.clone());
+            return Ok(conn);
         }
-        let mut conn = self.conn.write().await;
-        if let Some(cached) = &*conn
-            && cached.close_reason().is_none()
-        {
-            return Ok(cached.clone());
+        let mut cached = self.conn.write().await;
+        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
+            return Ok(conn);
         }
+        let addr = self
+            .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
+            .await?;
+        let ep = self.prepare_endpoint(sess, addr);
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
-        conn.replace(newconn.clone());
+        *cached = Some(CachedConnection {
+            _endpoint: ep,
+            peer: addr,
+            connection: newconn.clone(),
+        });
         Ok(newconn)
     }
 }
@@ -304,8 +325,7 @@ async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
         so_mark: Some(1.into()),
         ..Default::default()
     };
-    let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
-    let ep = handler.prepare_endpoint(&sess, resolver).await?;
+    let ep = handler.prepare_endpoint(&sess, "127.0.0.1:443".parse()?);
     assert_eq!(ep.config.socket_opt.fw_mark, None);
     let socket = ep.socket_factory.create_socket().await;
     #[cfg(socket_mark)]
@@ -434,35 +454,34 @@ impl<S: tokio::io::AsyncWrite + Unpin + Send, R: tokio::io::AsyncRead + Unpin + 
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn concurrent_dials_share_one_connection() {
+mod connection_tests {
+    use super::*;
     use crate::app::dns::MockClashResolver;
     use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
 
-    crate::setup_default_crypto_provider();
-    #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
-    let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
-    let user = config::AuthUser {
-        username: "test".into(),
-        password: uuid::Uuid::new_v4().to_string(),
-    };
-    let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        users: vec![user.clone()],
-        jls_upstream: config::JlsUpstream {
-            addr: "localhost:443".into(),
+    async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
+        crate::setup_default_crypto_provider();
+        #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+        let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
+        let user = config::AuthUser {
+            username: "test".into(),
+            password: uuid::Uuid::new_v4().to_string(),
+        };
+        let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            users: vec![user.clone()],
+            jls_upstream: config::JlsUpstream {
+                addr: "localhost:443".into(),
+                ..Default::default()
+            },
+            alpn: vec!["h3".into()],
+            initial_mtu: 1200,
             ..Default::default()
-        },
-        alpn: vec!["h3".into()],
-        initial_mtu: 1200,
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    server.init().await.unwrap();
-    let handler = Handler::new(
-        "test".into(),
-        HandlerOptions {
+        })
+        .await
+        .unwrap();
+        server.init().await.unwrap();
+        let opts = HandlerOptions {
             addr: server.endpoint.local_addr().unwrap().to_string(),
             username: user.username,
             password: user.password,
@@ -470,24 +489,76 @@ async fn concurrent_dials_share_one_connection() {
             alpn: vec!["h3".into()],
             initial_mtu: 1200,
             ..Default::default()
-        },
-    );
-    let sess = Session::default();
-    let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
-    let mut first = std::pin::pin!(handler.prepare_conn(&sess, resolver.clone()));
-    let mut second = std::pin::pin!(handler.prepare_conn(&sess, resolver));
+        };
+        (server, opts)
+    }
 
-    // Queue both readers so both observe the cold cache before either can
-    // write.
-    let guard = handler.conn.write().await;
-    assert!(futures::poll!(&mut first).is_pending());
-    assert!(futures::poll!(&mut second).is_pending());
-    drop(guard);
-    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::try_join!(first, second)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(a.stable_id(), b.stable_id());
+    #[tokio::test]
+    async fn concurrent_dials_share_one_connection() {
+        let (_server, opts) = loopback_server().await;
+        let handler = Handler::new("test".into(), opts);
+        let sess = Session::default();
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let mut first =
+            std::pin::pin!(handler.prepare_conn(&sess, resolver.clone()));
+        let mut second = std::pin::pin!(handler.prepare_conn(&sess, resolver));
+
+        // Queue both readers so both observe the cold cache before either can
+        // write.
+        let guard = handler.conn.write().await;
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(guard);
+        let (a, b) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::try_join!(first, second)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.stable_id(), b.stable_id());
+    }
+
+    #[tokio::test]
+    async fn reconnect_resolves_again_and_keeps_the_last_working_peer() {
+        use std::net::{IpAddr, Ipv6Addr};
+        fn answer(ip: Option<IpAddr>) -> ThreadSafeDNSResolver {
+            let mut resolver = MockClashResolver::new();
+            resolver
+                .expect_resolve()
+                .once()
+                .return_once(move |_, _| Ok(ip));
+            Arc::new(resolver)
+        }
+
+        let (server, mut opts) = loopback_server().await;
+        let addr = server.endpoint.local_addr().unwrap();
+        opts.addr = format!("endpoint.test:{}", addr.port());
+        let handler = Handler::new("test".into(), opts);
+        let sess = Session::default();
+        assert_eq!(
+            handler
+                .prepare_conn(&sess, answer(None))
+                .await
+                .err()
+                .expect("missing initial DNS answer")
+                .kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        let conn = handler
+            .prepare_conn(&sess, answer(Some(addr.ip())))
+            .await
+            .unwrap();
+        conn.close(0u32.into(), b"reconnect");
+        // An unspecified remote address fails immediately, without sending
+        // traffic.
+        assert!(
+            handler
+                .prepare_conn(&sess, answer(Some(Ipv6Addr::UNSPECIFIED.into())))
+                .await
+                .is_err()
+        );
+        let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
+        assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
+    }
 }
