@@ -57,6 +57,11 @@ pub struct TunConfig {
     pub enable: bool,
     #[serde(default)]
     pub auto_redirect: bool,
+    /// Accepted for compatibility with shared profiles. Windows routing ignores
+    /// this list.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_interface: Vec<String>,
     #[serde(alias = "device-url", alias = "device")]
     #[serde(default = "default_tun_device_id")]
     /// tun interface device id
@@ -1102,6 +1107,25 @@ dns:
             super::check_unknown_fields(cfg).is_err(),
             "strict check should reject unknown dns field"
         );
+    }
+
+    #[test]
+    fn check_unknown_fields_tun_exclude_interface() {
+        let yaml = "tun:\n  exclude-interface: [eth0, eth1]\n";
+        let config = super::check_unknown_fields(yaml);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                config.unwrap().tun.unwrap().exclude_interface,
+                ["eth0", "eth1"]
+            );
+            assert!(
+                super::check_unknown_fields("tun:\n  exclude-interface: eth0\n")
+                    .is_err()
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(config.is_err());
     }
 
     #[test]

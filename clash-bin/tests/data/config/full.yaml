@@ -231,6 +231,7 @@ tun:
 
   route-all: true                   # Install a default route through the TUN
   # auto-redirect: false             # Enabling this with an active TUN is unsupported on Linux.
+  # exclude-interface: [eth0]        # Accepted on Windows for shared profiles. Has no effect on Windows routes.
 
   # Additional static routes through the TUN (used when route-all is false)
   routes:
