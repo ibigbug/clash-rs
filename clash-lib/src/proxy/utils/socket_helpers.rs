@@ -267,7 +267,8 @@ pub fn new_udp_socket_blocking(
     // Determine the socket family based on the source address or interface
     // logic:
     // - If family_hint is provided, use it.
-    // - Use the explicit source family on Android, or IPv6 for an IPv6 source.
+    // - Use the explicit source family on Windows and Android, or IPv6 for an
+    //   IPv6 source.
     // - If iface is provided and is IPv6, use IPv6.
     // - Otherwise, default to IPv4.
     let (socket, family) = match (family_hint, src, iface) {
@@ -278,10 +279,14 @@ pub fn new_udp_socket_blocking(
                 domain,
             )
         }
-        (None, Some(src), _) if src.is_ipv6() || cfg!(target_os = "android") => (
-            try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
-            socket2::Domain::for_address(src),
-        ),
+        (None, Some(src), _)
+            if src.is_ipv6() || cfg!(any(windows, target_os = "android")) =>
+        {
+            (
+                try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
+                socket2::Domain::for_address(src),
+            )
+        }
         (None, _, Some(iface)) if iface.addr_v6.is_some() => (
             socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?,
             socket2::Domain::IPV6,
@@ -636,6 +641,26 @@ mod tests {
             0,
             "socket must have a non-zero local port even when iface is set"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_ipv4_udp_source_on_dual_stack_interface() -> io::Result<()> {
+        let iface = find_loopback_iface().expect("missing loopback interface");
+        let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = new_udp_socket(Some(src), Some(&iface), None, None).await?;
+        let local = socket.local_addr()?;
+        assert_eq!(local.ip(), src.ip());
+        assert_ne!(local.port(), 0);
+
+        let peer = UdpSocket::bind(src).await?;
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        let mut buf = [0; 4];
+        let (n, from) =
+            timeout(Duration::from_secs(2), peer.recv_from(&mut buf)).await??;
+        assert_eq!(from, local);
+        assert_eq!(&buf[..n], b"ping");
+        Ok(())
     }
 
     #[test]
