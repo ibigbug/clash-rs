@@ -1379,6 +1379,7 @@ dependencies = [
  "russh",
  "rust-embed",
  "rustls",
+ "rustls-jls",
  "rustls-pemfile",
  "security-framework",
  "serde",

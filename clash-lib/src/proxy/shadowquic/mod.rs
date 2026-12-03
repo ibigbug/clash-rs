@@ -146,6 +146,11 @@ impl Handler {
             return Ok(x.clone());
         }
         let mut conn = self.conn.write().await;
+        if let Some(cached) = &*conn
+            && cached.close_reason().is_none()
+        {
+            return Ok(cached.clone());
+        }
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
@@ -426,4 +431,63 @@ log-level: "trace"
 impl<S: tokio::io::AsyncWrite + Unpin + Send, R: tokio::io::AsyncRead + Unpin + Send>
     crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
 {
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_dials_share_one_connection() {
+    use crate::app::dns::MockClashResolver;
+    use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
+
+    crate::setup_default_crypto_provider();
+    #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+    let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
+    let user = config::AuthUser {
+        username: "test".into(),
+        password: uuid::Uuid::new_v4().to_string(),
+    };
+    let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        users: vec![user.clone()],
+        jls_upstream: config::JlsUpstream {
+            addr: "localhost:443".into(),
+            ..Default::default()
+        },
+        alpn: vec!["h3".into()],
+        initial_mtu: 1200,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    server.init().await.unwrap();
+    let handler = Handler::new(
+        "test".into(),
+        HandlerOptions {
+            addr: server.endpoint.local_addr().unwrap().to_string(),
+            username: user.username,
+            password: user.password,
+            server_name: "localhost".into(),
+            alpn: vec!["h3".into()],
+            initial_mtu: 1200,
+            ..Default::default()
+        },
+    );
+    let sess = Session::default();
+    let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+    let mut first = std::pin::pin!(handler.prepare_conn(&sess, resolver.clone()));
+    let mut second = std::pin::pin!(handler.prepare_conn(&sess, resolver));
+
+    // Queue both readers so both observe the cold cache before either can
+    // write.
+    let guard = handler.conn.write().await;
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(guard);
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(first, second)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(a.stable_id(), b.stable_id());
 }

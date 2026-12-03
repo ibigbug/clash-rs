@@ -44,7 +44,7 @@ naive-static = ["naive", "wind-naive/static-link"]
 naive-download = ["naive", "wind-naive/download-static"]
 ssh = ["dep:russh", "dep:dirs", "dep:totp-rs"]
 onion = ["dep:arti-client", "dep:tor-rtcompat", "arti-client/onion-service-client"]
-shadowquic = ["dep:shadowquic", "shadowquic?/shadowquic-quinn"]
+shadowquic = ["dep:shadowquic", "shadowquic?/shadowquic-quinn", "dep:rustls-jls"]
 wireguard = ["dep:boringtun", "dep:smoltcp"]
 tailscale = ["dep:tailscale"]
 tproxy = [
@@ -224,6 +224,7 @@ totp-rs = { version = "^5.7", features = ["serde_support"], optional = true }
 
 # shadowquic
 shadowquic = { version = "0.4.13", optional = true, default-features = false}
+rustls-jls = { version = "1.3", optional = true, default-features = false }
 
 # experimental
 tailscale = { version = "0.6.1", optional = true }
