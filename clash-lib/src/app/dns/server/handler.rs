@@ -11,10 +11,10 @@ pub async fn exchange_with_resolver<'a>(
     req: &'a Message,
     enhanced: bool,
 ) -> Result<Message, watfaq_dns::DNSError> {
-    let query = req.queries.first();
-    if query.is_some_and(|q| q.query_type() != RecordType::A)
-        || !resolver.fake_ip_enabled()
-    {
+    let query = req.queries.first().ok_or_else(|| {
+        watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
+    })?;
+    if query.query_type() != RecordType::A || !resolver.fake_ip_enabled() {
         return match resolver.exchange(req).await {
             Ok(m) => Ok(m),
             Err(e) => {
@@ -24,12 +24,7 @@ pub async fn exchange_with_resolver<'a>(
         };
     }
 
-    let name = query
-        .ok_or_else(|| {
-            watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
-        })?
-        .name()
-        .clone();
+    let name = query.name().clone();
     let host = name.to_ascii();
 
     let mut res = build_dns_response_message(req, false, false);
@@ -71,6 +66,17 @@ mod tests {
         rr::{Name, RecordType, rdata::TXT},
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn missing_question_is_rejected_before_resolution() {
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let result =
+            exchange_with_resolver(&resolver, &Message::query(), true).await;
+        assert!(matches!(
+            result,
+            Err(watfaq_dns::DNSError::InvalidOpQuery(_))
+        ));
+    }
 
     #[tokio::test]
     async fn fake_ip_preserves_upstream_txt_answer() {
