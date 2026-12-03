@@ -61,7 +61,7 @@ fn routes(tun: &def::TunConfig) -> Result<(bool, Vec<IpNet>), Error> {
         .map_err(|e| Error::InvalidConfig(format!("parse tun routes: {e}")))?;
     let has_prefixes =
         !tun.route_address.is_empty() || !tun.route_exclude_address.is_empty();
-    if !tun.auto_route.unwrap_or(has_prefixes) {
+    if !tun.auto_route.unwrap_or(true) {
         return Ok((tun.route_all, native));
     }
     if !has_prefixes {
@@ -113,12 +113,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_route_uses_the_existing_default_or_static_routes() {
+    fn auto_route_defaults_to_true_and_can_be_disabled() {
         assert!(parsed("auto-route: true").route_all);
-        assert!(!parsed("").route_all);
+        assert!(parsed("enable: true").route_all);
+        assert!(!parsed("").enable);
+        assert!(!parsed("auto-route: false").route_all);
         assert!(parsed("auto-route: false, route-all: true").route_all);
         for yaml in [
-            "routes: [192.0.2.0/24]",
+            "auto-route: false, routes: [192.0.2.0/24]",
             "auto-route: false, routes: [192.0.2.0/24], route-address: \
              [203.0.113.0/24]",
         ] {
@@ -145,7 +147,7 @@ mod tests {
 
     #[test]
     fn exclusions_without_includes_use_configured_gateway_families() {
-        let yaml = "auto-route: true, route-exclude-address: [0.0.0.0/1]";
+        let yaml = "route-exclude-address: [0.0.0.0/1]";
         let tun = parsed(yaml);
         assert!(!tun.route_all);
         assert_eq!(tun.routes, ["128.0.0.0/1".parse::<IpNet>().unwrap()]);

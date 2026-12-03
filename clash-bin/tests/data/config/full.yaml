@@ -229,6 +229,7 @@ tun:
   gateway: "198.18.0.1/24"         # TUN IPv4 address and prefix
   gateway-v6: "fd00:fac::1/64"     # TUN IPv6 address (enables IPv6 in TUN)
 
+  auto-route: false                 # Use the native route-all and routes settings
   route-all: true                   # Install a default route through the TUN
   # auto-redirect: false             # Enabling this with an active TUN is unsupported on Linux.
   # exclude-interface: [eth0]        # Accepted on Windows for shared profiles. Has no effect on Windows routes.

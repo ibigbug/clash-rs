@@ -34,6 +34,7 @@ mod tests {
     tun:
       enable: true
       device-id: "dev://utun1989"
+      auto-route: false
       route-all: false
       routes:
         - 1.1.1.1/32

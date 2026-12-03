@@ -42,15 +42,16 @@ this sends `192.0.2.128/25` through the TUN:
 ```yaml
 tun:
   enable: true
-  auto-route: true
   route-address: [192.0.2.0/24]
   route-exclude-address: [192.0.2.0/25]
 ```
 
-A nonempty prefix list enables automatic routing by default. With exclusions
-alone, the selection starts with all IPv4 addresses and includes all IPv6
-addresses when `gateway-v6` is set. ClashRS adds any native `routes` to the
-selection before applying exclusions.
+Both normal and compatibility modes default `tun.auto-route` to `true`, as in
+Mihomo. The TUN device itself still requires `tun.enable: true`.
+
+With exclusions alone, the selection starts with all IPv4 addresses and
+includes all IPv6 addresses when `gateway-v6` is set. ClashRS adds any native
+`routes` to the selection before applying exclusions.
 
 With empty lists, `auto-route: true` uses the existing full-routing mode.
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
