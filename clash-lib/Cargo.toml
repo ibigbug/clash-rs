@@ -57,7 +57,7 @@ tun = [
     "dep:smoltcp",
 ]
 redir = []
-wintun-embed = ["tun", "tun-rs/wintun-embed"]
+wintun-embed = ["tun"]
 zero_copy = []
 bench = ["dep:criterion"]
 telemetry = ["tokio/tracing", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
@@ -283,6 +283,7 @@ security-framework = "3.7.0"
 tracing-oslog = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+tun-rs = { version = "2.8.19", features = ["wintun-embed"], optional = true }
 windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",
     "Win32_Foundation",
