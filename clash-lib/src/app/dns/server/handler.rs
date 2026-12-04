@@ -16,12 +16,17 @@ pub async fn exchange_with_resolver<'a>(
     })?;
     // HTTPS and SVCB records can carry real addresses (ipv4hint, ipv6hint). A
     // client that connects to one bypasses the fake IP and the domain rules.
-    if matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB) {
-        let host = query.name().to_ascii();
-        if resolver
-            .answers_with_fake_ip(host.trim_end_matches('.'))
-            .await
+    if enhanced && matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB)
+    {
+        let name = query.name().to_ascii();
+        let mut host = name.trim_end_matches('.');
+        // Service labels come before the host: _8443._https.example.com.
+        while host.starts_with('_')
+            && let Some((_, parent)) = host.split_once('.')
         {
+            host = parent;
+        }
+        if resolver.answers_with_fake_ip(host).await {
             return Ok(build_dns_response_message(req, true, false));
         }
     }
@@ -91,28 +96,45 @@ mod tests {
 
     #[tokio::test]
     async fn service_records_are_hidden_only_for_fake_ip_names() {
-        for kind in [RecordType::HTTPS, RecordType::SVCB] {
-            for fake in [true, false] {
+        for (kind, name) in [
+            (RecordType::HTTPS, "example.test."),
+            (RecordType::HTTPS, "_8443._https.example.test."),
+            (RecordType::SVCB, "_853._dns.example.test."),
+        ] {
+            for (enhanced, fake) in [(true, true), (true, false), (false, true)] {
+                let hidden = enhanced && fake;
                 let mut request = Message::query();
-                let name = Name::from_ascii("example.test.").unwrap();
-                request.add_query(Query::query(name, kind));
+                let name = Name::from_ascii(name).unwrap();
+                request.add_query(Query::query(name.clone(), kind));
+                // The record type doesn't matter for passing it through.
+                let mut upstream = build_dns_response_message(&request, true, false);
+                upstream.add_answer(Record::from_rdata(
+                    name,
+                    60,
+                    RData::TXT(
+                        TXT::try_new(std::iter::once(b"answer".as_slice())).unwrap(),
+                    ),
+                ));
+                let expected = if hidden {
+                    build_dns_response_message(&request, true, false)
+                } else {
+                    upstream.clone()
+                };
                 let mut resolver = MockClashResolver::new();
                 resolver.expect_fake_ip_enabled().return_const(true);
                 resolver
                     .expect_answers_with_fake_ip()
                     .withf(|host| host == "example.test")
                     .return_const(fake);
-                let upstream = build_dns_response_message(&request, true, false);
                 resolver
                     .expect_exchange()
-                    .times(usize::from(!fake))
+                    .times(usize::from(!hidden))
                     .returning(move |_| Ok(upstream.clone()));
                 let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-                let response = exchange_with_resolver(&resolver, &request, true)
+                let response = exchange_with_resolver(&resolver, &request, enhanced)
                     .await
                     .unwrap();
-                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-                assert!(response.answers.is_empty());
+                assert_eq!(response, expected);
             }
         }
     }
