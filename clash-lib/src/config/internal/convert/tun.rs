@@ -29,6 +29,7 @@ pub fn convert(
             }
             Ok(config::TunConfig {
                 enable: t.enable,
+                stack: t.stack,
                 device_id: t.device_id,
                 route_all,
                 routes,
@@ -119,6 +120,25 @@ mod tests {
             .try_parse_strict()
             .unwrap()
             .tun
+    }
+
+    #[test]
+    fn shared_profile_stack_values() {
+        use crate::config::def::TunStack;
+        assert_eq!(parsed("").stack, None);
+        for (name, expected) in [
+            ("system", TunStack::System),
+            ("gvisor", TunStack::Gvisor),
+            ("mixed", TunStack::Mixed),
+            ("mips", TunStack::Mips),
+        ] {
+            assert_eq!(parsed(&format!("stack: {name}")).stack, Some(expected));
+        }
+        assert!(
+            Config::Str("tun: {stack: unknown}".into())
+                .try_parse_strict()
+                .is_err()
+        );
     }
 
     #[test]

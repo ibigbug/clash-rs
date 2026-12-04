@@ -33,6 +33,12 @@ Each default applies when its setting is omitted. For example,
 `./profiles/geosite.dat`. Reloading a profile applies these rules to the new
 configuration.
 
+## TUN stack
+
+Shared profiles can set `tun.stack` to `system`, `gvisor`, `mixed`, or `mips`.
+ClashRS uses its native smoltcp stack for all four values. An unrecognized
+value fails configuration parsing.
+
 ## TUN routes
 
 Use `tun.route-address` to select destination prefixes and
