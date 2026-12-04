@@ -918,12 +918,14 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let old = crate::proxy::anytls::duplex_buffer_size();
         let candidate = old + 19;
-        let config = Config::Str(format!(
-            "tun: {{enable: true, device: 'invalid://test'}}\nexperimental: \
+        let mut config = Config::Str(format!(
+            "tun: {{enable: false, device: 'invalid://test'}}\nexperimental: \
              {{anytls-duplex-buffer-size: {candidate}}}"
         ))
         .try_parse()
         .unwrap();
+        // Exercise activation after profile validation has completed.
+        config.tun.enable = true;
         let components =
             super::create_components(cwd.path().into(), "cache.db", config, None)
                 .await

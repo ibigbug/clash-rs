@@ -378,10 +378,12 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
 async fn finished_tun_task_is_reopened() {
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
-    let cfg =
-        crate::Config::Str("tun: {enable: true, device: 'invalid://test'}".into())
+    let mut cfg =
+        crate::Config::Str("tun: {enable: false, device: 'invalid://test'}".into())
             .try_parse()
             .unwrap();
+    // Exercise activation after profile validation has completed.
+    cfg.tun.enable = true;
     let components =
         crate::create_components(cwd.path().into(), "cache.db", cfg, None)
             .await
