@@ -685,9 +685,9 @@ impl ClashResolver for EnhancedResolver {
             && let Some(hosts) = &self.hosts
             && let Some(v) = hosts.search(host)
         {
-            return Ok(v.get_data().map(|v| match v {
-                net::IpAddr::V4(v4) => *v4,
-                _ => unreachable!("invalid IP family"),
+            return Ok(v.get_data().and_then(|v| match v {
+                net::IpAddr::V4(v4) => Some(*v4),
+                net::IpAddr::V6(_) => None,
             }));
         }
 
@@ -734,9 +734,9 @@ impl ClashResolver for EnhancedResolver {
             && let Some(hosts) = &self.hosts
             && let Some(v) = hosts.search(host)
         {
-            return Ok(v.get_data().map(|v| match v {
-                net::IpAddr::V6(v6) => *v6,
-                _ => unreachable!("invalid IP family"),
+            return Ok(v.get_data().and_then(|v| match v {
+                net::IpAddr::V6(v6) => Some(*v6),
+                net::IpAddr::V4(_) => None,
             }));
         }
 
@@ -1549,6 +1549,25 @@ mod tests {
             assert!(
                 !resolver.is_fake_ip(std::net::IpAddr::V4(ip)).await,
                 "proxy server domain must bypass the fake-IP pool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hosts_entry_of_the_other_family_has_no_address() {
+        let mut hosts = crate::common::trie::StringTrie::new();
+        hosts.insert("v4.test", Arc::new("192.0.2.1".parse().unwrap()));
+        hosts.insert("v6.test", Arc::new("2001:db8::1".parse().unwrap()));
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.hosts = Some(hosts);
+        resolver.set_ipv6(true);
+
+        assert_eq!(resolver.resolve_v4("v6.test", true).await.unwrap(), None);
+        assert_eq!(resolver.resolve_v6("v4.test", true).await.unwrap(), None);
+        for (host, ip) in [("v4.test", "192.0.2.1"), ("v6.test", "2001:db8::1")] {
+            assert_eq!(
+                resolver.resolve(host, true).await.unwrap(),
+                Some(ip.parse().unwrap())
             );
         }
     }

@@ -45,10 +45,9 @@ pub async fn exchange_with_resolver<'a>(
 
                 Ok(res)
             }
-            None => {
-                res.metadata.response_code = ResponseCode::NXDomain;
-                Ok(res)
-            }
+            // The host exists but has no IPv4 address. NXDOMAIN would make
+            // clients give up on its IPv6 address too.
+            None => Ok(res),
         },
         Err(e) => {
             debug!("dns resolve error: {}", e);
@@ -66,6 +65,22 @@ mod tests {
         rr::{Name, RecordType, rdata::TXT},
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn host_without_ipv4_address_gets_an_empty_answer() {
+        let mut request = Message::query();
+        let name = Name::from_ascii("v6.test.").unwrap();
+        request.add_query(Query::query(name, RecordType::A));
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver.expect_resolve_v4().returning(|_, _| Ok(None));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let response = exchange_with_resolver(&resolver, &request, true)
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(response.answers.is_empty());
+    }
 
     #[tokio::test]
     async fn missing_question_is_rejected_before_resolution() {

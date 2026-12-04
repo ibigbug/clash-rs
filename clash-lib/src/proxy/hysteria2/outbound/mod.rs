@@ -188,8 +188,9 @@ impl Handler {
         let server_socket_addr = match self.opts.addr.clone() {
             SocksAddr::Ip(ip) => ip,
             SocksAddr::Domain(d, port) => {
+                // Not enhanced: the server must never resolve to a fake IP.
                 let ip = resolver
-                    .resolve(d.as_str(), true)
+                    .resolve(d.as_str(), false)
                     .await?
                     .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
                 SocketAddr::new(ip, port)
@@ -792,5 +793,46 @@ mod tests {
             .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
             .await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+
+    #[tokio::test]
+    async fn server_lookup_bypasses_fake_ip() {
+        let handler = Handler::new(HystOption {
+            name: "hy2".to_owned(),
+            addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
+            ports: None,
+            sni: None,
+            passwd: String::new(),
+            obfs: None,
+            skip_cert_verify: true,
+            alpn: vec![],
+            hop_interval: None,
+            up_down: None,
+            fingerprint: None,
+            ca: None,
+            udp_mtu: None,
+            disable_mtu_discovery: false,
+            ca_str: None,
+            cwnd: None,
+            tls_cert: None,
+            tls_key: None,
+        })
+        .unwrap();
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .withf(|host, enhanced| host == "hy2.test" && !enhanced)
+            .once()
+            .returning(|_, _| Ok(None));
+        let result = handler
+            .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
+            .await;
+        assert!(result.is_err());
     }
 }
