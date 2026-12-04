@@ -139,6 +139,10 @@ pub enum Config {
 
 impl Config {
     fn checked(mut config: InternalConfig) -> Result<InternalConfig> {
+        #[cfg(feature = "tun")]
+        if config.tun.enable {
+            tun::validate_device_id(&config.tun.device_id)?;
+        }
         if let Some(root) = config::safe_paths::SafePaths::current() {
             root.validate(&mut config)?;
         }
@@ -726,6 +730,8 @@ async fn create_components(
     }
 
     debug!("initializing router");
+    // Rule providers compile GeoSite groups whenever they refresh.
+    let keep_sites = !config.rule_providers.is_empty();
     let router = Arc::new(
         Router::new(
             config.rules,
@@ -738,6 +744,9 @@ async fn create_components(
         )
         .await,
     );
+    if !keep_sites {
+        geo_databases.release_sites();
+    }
 
     if let Some(rd) = &rule_dispatch
         && rd.router.set(router.clone()).is_err()

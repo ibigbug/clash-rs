@@ -122,6 +122,7 @@ pub struct Profile {
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub enable: bool,
+    pub stack: Option<def::TunStack>,
     pub device_id: String,
     pub route_all: bool,
     pub routes: Vec<IpNet>,

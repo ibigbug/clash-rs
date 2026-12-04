@@ -155,6 +155,27 @@ async fn config_api_updates_running_log_filter() {
     common::wait_port_ready(proxy_port).unwrap();
     check_level(&url, &proxy, &events, "debug").await;
 
+    #[cfg(feature = "tun")]
+    {
+        let invalid =
+            format!("{config}tun: {{enable: true, device: 'unsupported://test'}}\n");
+        let response = request(
+            &url,
+            Method::PUT,
+            json!({"payload": invalid}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        let error: Value = serde_json::from_slice(&response).unwrap();
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("invalid device id")
+        );
+        check_level(&url, &proxy, &events, "debug").await;
+    }
+
     // The YAML parses, but the missing MMDB has no usable download URL.
     let invalid =
         format!("{config}mmdb: missing.mmdb\nmmdb-download-url: 'not a URI'\n");

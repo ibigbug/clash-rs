@@ -267,10 +267,13 @@ impl EnhancedResolver {
             {
                 let mut filters = vec![];
 
-                filters.push(Box::new(GeoIPFilter::new(
-                    &cfg.fallback_filter.geo_ip_code,
-                    mmdb,
-                )) as Box<dyn FallbackIPFilter>);
+                if cfg.fallback_filter.geo_ip {
+                    filters.push(Box::new(GeoIPFilter::new(
+                        &cfg.fallback_filter.geo_ip_code,
+                        mmdb,
+                    ))
+                        as Box<dyn FallbackIPFilter>);
+                }
 
                 if let Some(ipcidr) = &cfg.fallback_filter.ip_cidr {
                     for subnet in ipcidr {
@@ -821,6 +824,13 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn answers_with_fake_ip(&self, host: &str) -> bool {
+        if self
+            .hosts
+            .as_ref()
+            .is_some_and(|hosts| hosts.search(host).is_some())
+        {
+            return false;
+        }
         self.fake_dns_for(host).is_some()
     }
 
@@ -936,6 +946,8 @@ mod tests {
         hosts.insert("local.test", Arc::new("2001:db8::7".parse().unwrap()));
         resolver.hosts = Some(hosts);
         let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
+
+        assert!(!resolver.answers_with_fake_ip("local.test").await);
 
         for ty in [
             rr::RecordType::AAAA,
@@ -1727,6 +1739,30 @@ dns:
                     .await
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_geoip_fallback_filter_can_be_disabled() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for (geo_ip, expected) in [(false, 1), (true, 2)] {
+            let cache_store = crate::app::profile::ThreadSafeCacheFile::new(
+                temp_dir.path().join("cache.db").to_str().unwrap(),
+                false,
+            );
+            let mut config = Config::default();
+            config.fallback_filter.geo_ip = geo_ip;
+            config.fallback_filter.ip_cidr =
+                Some(vec!["240.0.0.0/4".parse().unwrap()]);
+            let resolver = EnhancedResolver::new(
+                config,
+                cache_store,
+                None,
+                make_outbound_registry(&[]),
+                None,
+            )
+            .await;
+            assert_eq!(resolver.fallback_ip_filters.unwrap().len(), expected);
         }
     }
 

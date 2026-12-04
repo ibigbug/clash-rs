@@ -86,6 +86,10 @@ fn parse_guid(url: &Url) -> Result<Option<u128>, Error> {
         .transpose()
 }
 
+pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
+    DeviceSource::parse(device_id).map(drop)
+}
+
 /// Open (or create and set up) the TUN device configured in `cfg`.
 pub(super) async fn open_device(
     cfg: &TunConfig,

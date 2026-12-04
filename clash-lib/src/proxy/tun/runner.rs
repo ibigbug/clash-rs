@@ -69,6 +69,11 @@ impl Runner for TunRunner {
             return;
         }
 
+        if let Some(requested) = self.cfg.stack {
+            info!(
+                "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
+            );
+        }
         tokio::spawn(run(
             self.cfg.clone(),
             self.default_interface.clone(),

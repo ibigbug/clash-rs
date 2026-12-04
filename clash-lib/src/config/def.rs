@@ -49,6 +49,15 @@ impl Default for DnsHijack {
     }
 }
 
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunStack {
+    Mips,
+    System,
+    Gvisor,
+    Mixed,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunConfig {
@@ -57,6 +66,8 @@ pub struct TunConfig {
     pub enable: bool,
     #[serde(default)]
     pub auto_redirect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<TunStack>,
     /// Accepted for compatibility with shared profiles. Windows routing ignores
     /// this list.
     #[cfg(windows)]
