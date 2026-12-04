@@ -96,67 +96,51 @@ fn get_guid(iface: &OutboundInterface) -> Option<GUID> {
         }
     }
 }
-// SetInterfaceDnsSettings()
-// See https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setinterfacednssettings
+
 pub fn set_dns_v4(
     iface: &OutboundInterface,
     name_servers: &[Ipv4Addr],
 ) -> anyhow::Result<()> {
-    let mut dns_wstr = name_servers
-        .iter()
-        .map(|x| x.to_string())
-        .collect::<Vec<String>>()
-        .join(",")
-        .encode_utf16()
-        .collect::<Vec<u16>>();
-    dns_wstr.push(0); // ensure ending with null
-
-    let dns_settings = DNS_INTERFACE_SETTINGS {
-        Version: DNS_INTERFACE_SETTINGS_VERSION1,
-        Flags: DNS_SETTING_NAMESERVER as u64,
-        NameServer: PWSTR::from_raw(dns_wstr.as_mut_ptr()),
-        ..Default::default()
-    };
-
-    let guid =
-        get_guid(iface).ok_or(anyhow!("interface {} not found", iface.name))?;
-
-    unsafe { SetInterfaceDnsSettings(guid, &dns_settings) }
-        .to_hresult()
-        .ok()
-        .map_err(|e| anyhow::anyhow!(e))
+    set_dns(iface, DNS_SETTING_NAMESERVER, name_servers)
 }
 
-// SetInterfaceDnsSettings()
-// See https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setinterfacednssettings
 #[allow(dead_code)]
 pub fn set_dns_v6(
     iface: &OutboundInterface,
     name_servers: &[Ipv6Addr],
 ) -> anyhow::Result<()> {
-    let mut dns_wstr = name_servers
+    set_dns(
+        iface,
+        DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6,
+        name_servers,
+    )
+}
+
+fn set_dns(
+    iface: &OutboundInterface,
+    flags: u32,
+    servers: &[impl ToString],
+) -> anyhow::Result<()> {
+    let mut names: Vec<u16> = servers
         .iter()
-        .map(|x| x.to_string())
-        .collect::<Vec<String>>()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
         .join(",")
         .encode_utf16()
-        .collect::<Vec<u16>>();
-    dns_wstr.push(0); // ensure ending with null
-
-    let dns_settings = DNS_INTERFACE_SETTINGS {
+        .chain(Some(0))
+        .collect();
+    let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
-        Flags: (DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6) as u64,
-        NameServer: PWSTR::from_raw(dns_wstr.as_mut_ptr()),
+        Flags: u64::from(flags),
+        NameServer: PWSTR(names.as_mut_ptr()),
         ..Default::default()
     };
-
-    let guid =
-        get_guid(iface).ok_or(anyhow!("interface {} not found", iface.name))?;
-
-    unsafe { SetInterfaceDnsSettings(guid, &dns_settings) }
+    let guid = get_guid(iface)
+        .ok_or_else(|| anyhow!("interface {} not found", iface.name))?;
+    unsafe { SetInterfaceDnsSettings(guid, &settings) }
         .to_hresult()
         .ok()
-        .map_err(|e| anyhow::anyhow!(e))
+        .map_err(anyhow::Error::from)
 }
 
 /// Adding ipv4/v6 address to the interface.
