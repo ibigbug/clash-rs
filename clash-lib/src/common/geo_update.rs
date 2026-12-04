@@ -124,6 +124,12 @@ impl GeoDatabases {
             .map(|_| Arc::new(LiveSites(self.live.clone())) as GeoDataLookup)
     }
 
+    /// Frees the decoded GeoSite database and keeps the compiled groups. Only
+    /// call this when no more groups will be compiled.
+    pub fn release_sites(&self) {
+        self.live.write().unwrap().sites = None;
+    }
+
     pub fn is_configured(&self) -> bool {
         !self.sources.is_empty()
     }
@@ -169,6 +175,9 @@ impl GeoDatabases {
             // A rule provider can register another selector during staging.
             next.compile_active_groups(&current)?;
             persist_batch(files, backups)?;
+            if current.sites.is_none() {
+                next.sites = None;
+            }
             std::mem::swap(&mut *current, &mut next);
             drop(current);
             Ok(())
@@ -262,7 +271,13 @@ impl GeoDataLookupTrait for LiveSites {
         let key = if let Some((key, _)) = snapshot.groups.get_key_value(code) {
             key.clone()
         } else {
-            let group = snapshot.sites.as_ref().unwrap().compile(code)?;
+            let group = snapshot
+                .sites
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::Error::Operation("geosite database released".into())
+                })?
+                .compile(code)?;
             let key: Arc<str> = code.into();
             snapshot.groups.retain(|key, _| Arc::strong_count(key) > 1);
             snapshot.groups.insert(key.clone(), group);
@@ -361,6 +376,31 @@ fn persist_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_sites_keep_compiled_groups() {
+        // GeoSiteList { GeoSite { "TEST", [Domain { Full, "a.test" }] } }
+        let domain = b"\x08\x03\x12\x06a.test";
+        let mut site = b"\x0a\x04TEST\x12".to_vec();
+        site.push(domain.len() as u8);
+        site.extend_from_slice(domain);
+        let mut list = vec![0x0a, site.len() as u8];
+        list.extend(site);
+
+        let databases = GeoDatabases {
+            sources: vec![],
+            live: Arc::new(RwLock::new(Snapshot {
+                sites: Some(GeoData::decode(&list).unwrap()),
+                ..Default::default()
+            })),
+        };
+        let lookup = databases.sites().unwrap();
+        let group = lookup.matcher("test").unwrap();
+        databases.release_sites();
+        assert!(group.apply("a.test"));
+        assert!(!group.apply("b.test"));
+        assert!(lookup.matcher("other").is_err());
+    }
 
     #[test]
     fn failed_install_restores_earlier_files() -> anyhow::Result<()> {
