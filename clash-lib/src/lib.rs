@@ -559,6 +559,24 @@ impl RuntimeComponents {
     }
 }
 
+fn tun_outbound_interface(
+    config: &InternalConfig,
+) -> Result<Option<crate::app::net::OutboundInterface>> {
+    Ok(match &config.general.interface {
+        Some(interface) if cfg!(target_os = "freebsd") => {
+            return Err(Error::InvalidConfig(format!(
+                "explicit TUN outbound interface {interface} is unsupported on \
+                 FreeBSD"
+            )));
+        }
+        Some(interface) => Some(interface.resolve().ok_or_else(|| {
+            Error::InvalidConfig(format!("outbound interface {interface} not found"))
+        })?),
+        None if config.tun.auto_detect_interface == Some(false) => None,
+        None => get_outbound_interface(),
+    })
+}
+
 async fn create_components(
     cwd: PathBuf,
     cache_name: &str,
@@ -566,20 +584,7 @@ async fn create_components(
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
     let (default_interface, tun_mark) = if config.tun.enable {
-        let interface = match &config.general.interface {
-            Some(interface) if cfg!(target_os = "freebsd") => {
-                return Err(Error::InvalidConfig(format!(
-                    "explicit TUN outbound interface {interface} is unsupported on \
-                     FreeBSD"
-                )));
-            }
-            Some(interface) => Some(interface.resolve().ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "outbound interface {interface} not found"
-                ))
-            })?),
-            None => get_outbound_interface(),
-        };
+        let interface = tun_outbound_interface(&config)?;
         (interface, config.tun.so_mark)
     } else {
         (None, None)
@@ -885,6 +890,32 @@ mod tests {
                 index
             );
         }
+    }
+
+    #[test]
+    fn tun_outbound_interface_detection_respects_profile() {
+        let selected = |yaml: &str| {
+            let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
+            super::tun_outbound_interface(&config)
+                .map(|iface| iface.map(|i| i.index))
+        };
+        let detected = super::get_outbound_interface().map(|i| i.index);
+        assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
+        assert_eq!(
+            selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
+            detected
+        );
+        assert_eq!(
+            selected("tun: {enable: true, auto-detect-interface: false}").unwrap(),
+            None
+        );
+        assert!(
+            selected(
+                "interface: missing-clashrs-test-interface\ntun: {enable: true, \
+                 auto-detect-interface: false}"
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

@@ -61,6 +61,13 @@ the TUN adapter.
 
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
+## TUN outbound interface
+
+Set `tun.auto-detect-interface: false` to skip fallback outbound interface
+detection when ClashRS loads a TUN profile. If omitted or set to `true`,
+ClashRS detects the interface during setup. An explicit `interface` or
+`interface-name` takes precedence.
+
 ## Saved proxy selections
 
 With `profile.store-selected` enabled, ClashRS reads and writes selections in

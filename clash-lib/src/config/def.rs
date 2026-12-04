@@ -97,6 +97,8 @@ pub struct TunConfig {
     /// policy routing table on Linux only
     #[serde(default = "default_route_table")]
     pub route_table: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_detect_interface: Option<bool>,
     /// Will hijack UDP:53 DNS queries to the Clash DNS server if set to true
     /// setting to a list has the same effect as setting to true
     #[serde(default)]

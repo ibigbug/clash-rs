@@ -130,6 +130,7 @@ pub struct TunConfig {
     pub mtu: Option<u16>,
     pub so_mark: Option<SocketMark>,
     pub route_table: u32,
+    pub auto_detect_interface: Option<bool>,
     pub dns_hijack: bool,
 }
 
