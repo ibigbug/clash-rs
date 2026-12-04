@@ -112,6 +112,10 @@ pub trait ClashResolver: Sync + Send {
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
     fn fake_ip_enabled(&self) -> bool;
+    /// Whether an A query for `host` is answered with a fake IP.
+    async fn answers_with_fake_ip(&self, _host: &str) -> bool {
+        false
+    }
 
     fn ipv6(&self) -> bool;
     fn set_ipv6(&self, enable: bool);

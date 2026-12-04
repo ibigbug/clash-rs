@@ -815,6 +815,17 @@ impl ClashResolver for EnhancedResolver {
         }
     }
 
+    async fn answers_with_fake_ip(&self, host: &str) -> bool {
+        self.resolves_with_fake_ip(host)
+            && !self
+                .fake_dns
+                .as_ref()
+                .unwrap()
+                .read()
+                .await
+                .should_skip(host)
+    }
+
     fn fake_ip_enabled(&self) -> bool {
         self.fake_dns.is_some()
     }

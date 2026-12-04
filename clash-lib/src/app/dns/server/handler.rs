@@ -14,6 +14,17 @@ pub async fn exchange_with_resolver<'a>(
     let query = req.queries.first().ok_or_else(|| {
         watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
     })?;
+    // HTTPS and SVCB records can carry real addresses (ipv4hint, ipv6hint). A
+    // client that connects to one bypasses the fake IP and the domain rules.
+    if matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB) {
+        let host = query.name().to_ascii();
+        if resolver
+            .answers_with_fake_ip(host.trim_end_matches('.'))
+            .await
+        {
+            return Ok(build_dns_response_message(req, true, false));
+        }
+    }
     if query.query_type() != RecordType::A || !resolver.fake_ip_enabled() {
         return match resolver.exchange(req).await {
             Ok(m) => Ok(m),
@@ -76,6 +87,34 @@ mod tests {
             result,
             Err(watfaq_dns::DNSError::InvalidOpQuery(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn service_records_are_hidden_only_for_fake_ip_names() {
+        for kind in [RecordType::HTTPS, RecordType::SVCB] {
+            for fake in [true, false] {
+                let mut request = Message::query();
+                let name = Name::from_ascii("example.test.").unwrap();
+                request.add_query(Query::query(name, kind));
+                let mut resolver = MockClashResolver::new();
+                resolver.expect_fake_ip_enabled().return_const(true);
+                resolver
+                    .expect_answers_with_fake_ip()
+                    .withf(|host| host == "example.test")
+                    .return_const(fake);
+                let upstream = build_dns_response_message(&request, true, false);
+                resolver
+                    .expect_exchange()
+                    .times(usize::from(!fake))
+                    .returning(move |_| Ok(upstream.clone()));
+                let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+                let response = exchange_with_resolver(&resolver, &request, true)
+                    .await
+                    .unwrap();
+                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                assert!(response.answers.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
