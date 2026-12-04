@@ -218,21 +218,28 @@ mod tests {
         let gateway = |ipv6: bool, tun: &str| {
             Config::Str(format!(
                 "ipv6: true
-dns: {{enable: true, ipv6: {ipv6}, enhanced-mode:                  fake-ip, fake-ip-range6: 'fdfe:dcba:9876::/64', nameserver:                  [1.1.1.1]}}
+dns: {{enable: true, ipv6: {ipv6}, enhanced-mode: fake-ip, fake-ip-range6: \
+                 'fdfe:dcba:9876::/125', nameserver: [1.1.1.1]}}
 tun: {{enable: true{tun}}}"
             ))
             .try_parse()
             .map(|config| config.tun.gateway_v6.map(|net| net.to_string()))
         };
         let automatic = (!cfg!(target_vendor = "apple"))
-            .then(|| "fdfe:dcba:9876::1/64".to_owned());
+            .then(|| "fdfe:dcba:9876::1/125".to_owned());
         assert_eq!(gateway(true, "").unwrap(), automatic);
         assert_eq!(gateway(false, "").unwrap(), None);
-        for address in ["fd00::1/64", "fdfe:dcba:9876::3/64"] {
+        for address in [
+            "fd00::1/64",
+            "fdfe:dcba:9876::3/125",
+            "fdfe:dcba:9876::7/125",
+        ] {
             let tun = format!(", gateway-v6: '{address}'");
             assert_eq!(gateway(true, &tun).unwrap().as_deref(), Some(address));
         }
-        assert!(gateway(true, ", gateway-v6: 'fdfe:dcba:9876::4/64'").is_err());
+        for address in ["fdfe:dcba:9876::4/125", "fdfe:dcba:9876::6/125"] {
+            assert!(gateway(true, &format!(", gateway-v6: '{address}'")).is_err());
+        }
     }
 
     #[test]

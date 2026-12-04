@@ -55,6 +55,10 @@ pub struct EdnsClientSubnet {
 #[derive(Clone, Copy, Debug)]
 pub struct FakeIpRange<N>(pub(crate) Option<N>);
 
+pub(crate) fn fake_ipv6_lease_range(net: Ipv6Net) -> std::ops::RangeInclusive<u128> {
+    net.network().to_bits() + 4..=net.broadcast().to_bits() - 1
+}
+
 impl Default for FakeIpRange<Ipv4Net> {
     fn default() -> Self {
         // Retain the native Config default when fake-ip is enabled by a caller.
@@ -373,12 +377,14 @@ impl TryFrom<&crate::config::def::Config> for Config {
             .fake_ip_range6
             .parse()
             .map_err(|e| Error::InvalidConfig(format!("dns.fake-ip-range6: {e}")))?;
+        let ipv6 = c.ipv6 && dc.ipv6;
         if matches!(dc.enhanced_mode, crate::config::def::DNSMode::FakeIp)
             && fake_ip_range.0.is_none()
-            && fake_ip_range6.0.is_none()
+            && (!ipv6 || fake_ip_range6.0.is_none())
         {
             return Err(Error::InvalidConfig(
-                "fake-ip mode requires dns.fake-ip-range or dns.fake-ip-range6"
+                "fake-ip mode requires dns.fake-ip-range or dns.fake-ip-range6 \
+                 with both ipv6 and dns.ipv6 enabled"
                     .into(),
             ));
         }
@@ -427,7 +433,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
 
         Ok(Self {
             enable: dc.enable,
-            ipv6: c.ipv6 && dc.ipv6,
+            ipv6,
             fw_mark: c.routing_mark,
             nameserver: nameservers,
             fallback,
@@ -665,6 +671,21 @@ mod tests {
             "  fake-ip-range: ''\n  fake-ip-range6: ''",
         ] {
             assert!(parse(fields).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn ipv6_only_fake_ip_requires_both_ipv6_settings() {
+        for global in [false, true] {
+            for dns in [false, true] {
+                let yaml = format!(
+                    "ipv6: {global}\ndns: {{ipv6: {dns}, enhanced-mode: fake-ip, \
+                     fake-ip-range: '', fake-ip-range6: 'fd00::/64'}}"
+                );
+                let raw: crate::config::def::Config =
+                    serde_yaml::from_str(&yaml).unwrap();
+                assert_eq!(Config::try_from(raw).is_ok(), global && dns);
+            }
         }
     }
 

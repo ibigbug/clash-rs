@@ -64,11 +64,13 @@ fn set_fake_ip_gateway(
         }
         Some(gateway) => {
             if let Ok(gateway) = gateway.parse::<ipnet::Ipv6Net>()
-                && range.contains(&gateway.addr())
-                && u128::from(gateway.addr()) - network > 3
+                && dns::config::fake_ipv6_lease_range(range)
+                    .contains(&gateway.addr().to_bits())
             {
                 return Err(Error::InvalidConfig(format!(
-                    "tun.gateway-v6 {gateway} could be given to a domain: use                      one of the first four addresses of dns.fake-ip-range6 or                      one outside of it"
+                    "tun.gateway-v6 {gateway} could be given to a domain: use one \
+                     of the first four addresses of dns.fake-ip-range6, its last \
+                     address, or an address outside the range"
                 )));
             }
         }

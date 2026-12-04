@@ -43,7 +43,7 @@ mode: rule
 log-level: info
 
 # ── IPv6 ──────────────────────────────────────────────────────────────────────
-ipv6: false             # When false, AAAA DNS queries return empty answers
+ipv6: false             # Enable IPv6 globally
 
 # ── External Controller (REST API) ────────────────────────────────────────────
 external-controller: 127.0.0.1:9090
@@ -112,7 +112,7 @@ experimental:
 dns:
   enable: true
 
-  ipv6: false             # When false, AAAA queries return empty results
+  ipv6: false             # Enable IPv6 in the DNS resolver
 
   # DNS listen address — simple UDP-only form:
   #   listen: 127.0.0.1:53
@@ -147,7 +147,8 @@ dns:
   fake-ip-range: 198.18.0.1/16
   # fake-ip-range6: fdfe:dcba:9876::1/64
   # An empty range gives mapped domains an empty answer for that family.
-  # For IPv6-only fake IPs, set fake-ip-range to "" and configure the IPv6 pool.
+  # For IPv6-only fake IPs, set fake-ip-range to "", configure fake-ip-range6,
+  # and enable both ipv6 and dns.ipv6.
 
   # Domains that bypass fake-IP — always resolved to their real IPs
   fake-ip-filter:

@@ -846,12 +846,12 @@ impl ClashResolver for EnhancedResolver {
         let query = request.queries.first()?;
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
+        let hosts = self.hosts.as_ref().and_then(|hosts| hosts.search(host));
+        if hosts.is_none() && self.fake_dns_for(host).is_none() {
+            return None;
+        }
         let mut response = build_dns_response_message(request, true, false);
         if self.ipv6() {
-            let hosts = self.hosts.as_ref().and_then(|hosts| hosts.search(host));
-            if hosts.is_none() && self.fake_dns_for(host).is_none() {
-                return None;
-            }
             let ip = match hosts {
                 Some(record) => record.get_data().and_then(|ip| match ip {
                     net::IpAddr::V6(ip) => Some(*ip),
@@ -1080,6 +1080,12 @@ dns:
             );
             resolver.set_ipv6(false);
             assert!(!resolver.answers_with_fake_ip("Router.LAN").await);
+            assert!(
+                resolver
+                    .fake_ip_ipv6_response(&query("Router.LAN", RecordType::AAAA))
+                    .await
+                    .is_none()
+            );
             assert!(
                 exchange_with_resolver(&resolver, &aaaa, true)
                     .await

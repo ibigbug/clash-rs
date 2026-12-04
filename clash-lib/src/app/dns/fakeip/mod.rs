@@ -76,7 +76,7 @@ impl Pool {
                 u128::from(net.broadcast().to_bits()),
             ),
             ipnet::IpNet::V6(net) => {
-                (net.network().to_bits() + 4, net.broadcast().to_bits() - 1)
+                super::config::fake_ipv6_lease_range(net).into_inner()
             }
         };
         Self {

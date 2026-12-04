@@ -18,7 +18,8 @@ struct DnsMessageExchanger {
 
 impl watfaq_dns::DnsMessageExchanger for DnsMessageExchanger {
     fn ipv6(&self) -> bool {
-        self.resolver.ipv6()
+        // Fake-IP mode handles AAAA per domain, including filter exclusions.
+        self.resolver.ipv6() || self.resolver.fake_ip_enabled()
     }
 
     #[instrument(skip(self))]
