@@ -139,6 +139,10 @@ pub enum Config {
 
 impl Config {
     fn checked(mut config: InternalConfig) -> Result<InternalConfig> {
+        #[cfg(feature = "tun")]
+        if config.tun.enable {
+            tun::validate_device_id(&config.tun.device_id)?;
+        }
         if let Some(root) = config::safe_paths::SafePaths::current() {
             root.validate(&mut config)?;
         }
