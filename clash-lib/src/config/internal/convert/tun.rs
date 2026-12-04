@@ -194,6 +194,28 @@ mod tests {
     }
 
     #[test]
+    fn fake_ipv6_range_provides_the_default_gateway() {
+        let gateway = |ipv6: bool, tun: &str| {
+            Config::Str(format!(
+                "ipv6: true
+dns: {{enable: true, ipv6: {ipv6}, enhanced-mode:                  fake-ip, fake-ip-range6: 'fdfe:dcba:9876::/64', nameserver:                  [1.1.1.1]}}
+tun: {{enable: true{tun}}}"
+            ))
+            .try_parse()
+            .map(|config| config.tun.gateway_v6.map(|net| net.to_string()))
+        };
+        let automatic = (!cfg!(target_vendor = "apple"))
+            .then(|| "fdfe:dcba:9876::1/64".to_owned());
+        assert_eq!(gateway(true, "").unwrap(), automatic);
+        assert_eq!(gateway(false, "").unwrap(), None);
+        for address in ["fd00::1/64", "fdfe:dcba:9876::3/64"] {
+            let tun = format!(", gateway-v6: '{address}'");
+            assert_eq!(gateway(true, &tun).unwrap().as_deref(), Some(address));
+        }
+        assert!(gateway(true, ", gateway-v6: 'fdfe:dcba:9876::4/64'").is_err());
+    }
+
+    #[test]
     fn tun_auto_redirect_validation() {
         use crate::{Config, Error};
 

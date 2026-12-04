@@ -118,8 +118,8 @@ pub trait ClashResolver: Sync + Send {
         false
     }
 
-    /// Reply locally to AAAA or address hints for fake-IP clients, or forward
-    /// upstream.
+    /// The local reply to an AAAA query from a fake-IP client. `None` means the
+    /// query has to be forwarded upstream.
     async fn fake_ip_ipv6_response(
         &self,
         _request: &op::Message,

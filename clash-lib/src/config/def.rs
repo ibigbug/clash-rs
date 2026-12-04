@@ -715,7 +715,9 @@ pub struct DNS {
     /// Fake IP addresses pool CIDR
     #[educe(Default = "198.18.0.1/16")]
     pub fake_ip_range: String,
-    /// Optional IPv6 fake-IP pool CIDR, empty by default.
+    /// Optional IPv6 fake-IP pool CIDR, empty by default. Requires `ipv6`.
+    /// TUN takes its IPv6 address from this range unless `gateway-v6` is set,
+    /// except on macOS, where `gateway-v6` has to be set.
     pub fake_ip_range6: String,
     /// Fake IP addresses filter
     pub fake_ip_filter: Vec<String>,

@@ -319,6 +319,11 @@ impl Dispatcher {
                         continue;
                     }
                 };
+                // IP rules must not match a fake IP: fake IPv6 ranges usually
+                // sit inside the fc00::/7 block that LAN rules cover.
+                if dest.is_domain() && resolver.fake_ip_enabled() {
+                    sess.resolved_ip = None;
+                }
 
                 // Canonicalize IPv4-mapped IPv6 source addresses (e.g. a
                 // client connecting via IPv4 on a dual-stack inbound socket

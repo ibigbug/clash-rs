@@ -30,7 +30,10 @@ pub struct FakeDns {
 
 impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
-        self.skipped_hostnames.search(domain).is_some()
+        // Entries are stored in lowercase; clients may randomize the case.
+        self.skipped_hostnames
+            .search(&domain.to_ascii_lowercase())
+            .is_some()
     }
 
     pub async fn lookup_v4(&self, host: &str) -> Option<net::Ipv4Addr> {
@@ -253,6 +256,7 @@ mod tests {
         };
 
         assert!(pool.should_skip("example.com"));
+        assert!(pool.should_skip("ExAmPle.com"));
         assert!(!pool.should_skip("foo.com"));
     }
 

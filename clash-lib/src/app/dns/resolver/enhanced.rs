@@ -321,11 +321,17 @@ impl EnhancedResolver {
                     };
                     let mut skipped = trie::StringTrie::new();
                     for host in &cfg.fake_ip_filter {
-                        skipped.insert(host, Arc::new(true));
+                        skipped.insert(&host.to_ascii_lowercase(), Arc::new(true));
                     }
                     Some(FakeDns {
                         ipv4: cfg.fake_ip_range.0.map(|net| build_pool(net.into())),
-                        ipv6: cfg.fake_ip_range6.0.map(|net| build_pool(net.into())),
+                        // The TUN may have no IPv6 address if IPv6 is only
+                        // enabled at runtime.
+                        ipv6: cfg
+                            .fake_ip_range6
+                            .0
+                            .filter(|_| cfg.ipv6)
+                            .map(|net| build_pool(net.into())),
                         skipped_hostnames: skipped,
                     })
                 }
@@ -836,21 +842,19 @@ impl ClashResolver for EnhancedResolver {
             if hosts.is_none() && self.fake_dns_for(host).is_none() {
                 return None;
             }
-            if query.query_type() == rr::RecordType::AAAA {
-                let ip = match hosts {
-                    Some(record) => record.get_data().and_then(|ip| match ip {
-                        net::IpAddr::V6(ip) => Some(*ip),
-                        net::IpAddr::V4(_) => None,
-                    }),
-                    None => pool.lookup_v6(host).await,
-                };
-                if let Some(ip) = ip {
-                    response.add_answer(rr::Record::from_rdata(
-                        query.name().clone(),
-                        super::super::server::DEFAULT_DNS_SERVER_TTL,
-                        rr::RData::AAAA(rr::rdata::AAAA(ip)),
-                    ));
-                }
+            let ip = match hosts {
+                Some(record) => record.get_data().and_then(|ip| match ip {
+                    net::IpAddr::V6(ip) => Some(*ip),
+                    net::IpAddr::V4(_) => None,
+                }),
+                None => pool.lookup_v6(host).await,
+            };
+            if let Some(ip) = ip {
+                response.add_answer(rr::Record::from_rdata(
+                    query.name().clone(),
+                    super::super::server::DEFAULT_DNS_SERVER_TTL,
+                    rr::RData::AAAA(rr::rdata::AAAA(ip)),
+                ));
             }
         }
         Some(response)
@@ -1063,6 +1067,7 @@ dns:
                     .is_none()
             );
             resolver.set_ipv6(false);
+            assert!(!resolver.answers_with_fake_ip("Router.LAN").await);
             assert!(
                 exchange_with_resolver(&resolver, &aaaa, true)
                     .await

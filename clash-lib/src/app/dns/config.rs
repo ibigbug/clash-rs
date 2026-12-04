@@ -82,6 +82,11 @@ where
             Error::InvalidConfig(format!("invalid fake IP prefix: {value}"))
         })?;
         let net = prefix.into();
+        if net.network().is_multicast() {
+            return Err(Error::InvalidConfig(format!(
+                "fake IP prefix is multicast: {value}"
+            )));
+        }
         // IPv4 keeps its existing .2 start; IPv6 reserves ::0 through ::3
         // and the last address, matching mihomo.
         let min_host_bits = if net.network().is_ipv4() { 2 } else { 3 };
@@ -655,6 +660,7 @@ mod tests {
             "  fake-ip-range: 'fd00::/64'",
             "  fake-ip-range6: '198.18.0.1/16'",
             "  fake-ip-range6: 'fd00::/126'",
+            "  fake-ip-range6: 'ff00::/64'",
             "  fake-ip-range6: 'bad-prefix'",
             "  fake-ip-range: ''\n  fake-ip-range6: ''",
         ] {
