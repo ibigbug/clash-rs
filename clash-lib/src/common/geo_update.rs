@@ -20,8 +20,11 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
+
+const GEODATA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Database {
@@ -52,6 +55,21 @@ pub(crate) struct GeoDatabases {
 
 impl GeoDatabases {
     pub(crate) async fn load(
+        cwd: &Path,
+        config: &General,
+        client: &HttpClient,
+    ) -> crate::Result<Self> {
+        tokio::time::timeout(
+            GEODATA_DOWNLOAD_TIMEOUT,
+            Self::load_initial(cwd, config, client),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "initial GeoData load timed out")
+        })?
+    }
+
+    async fn load_initial(
         cwd: &Path,
         config: &General,
         client: &HttpClient,
@@ -136,7 +154,7 @@ impl GeoDatabases {
 
     pub async fn update(&self, client: &HttpClient) -> anyhow::Result<()> {
         let mut files = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            GEODATA_DOWNLOAD_TIMEOUT,
             self.stage_downloads(client),
         )
         .await
@@ -376,6 +394,53 @@ fn persist_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn initial_geodata_load_times_out_during_mmdb_body() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::{advance, pause, timeout},
+        };
+
+        crate::setup_default_crypto_provider();
+        let resolver =
+            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+        let client = HttpClient::new(resolver, None, None).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::Config::Str(format!(
+            "mmdb: missing.mmdb\nmmdb-download-url: 'http://{}/country'",
+            listener.local_addr().unwrap(),
+        ))
+        .try_parse()
+        .unwrap();
+        let mut load =
+            std::pin::pin!(GeoDatabases::load(cwd.path(), &config.general, &client));
+        let stall = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
+                .await
+                .unwrap();
+            while cwd.path().read_dir().unwrap().next().is_none() {
+                tokio::task::yield_now().await;
+            }
+            peer
+        };
+        let _peer = tokio::select! {
+            peer = timeout(Duration::from_secs(5), stall) => peer.unwrap(),
+            _ = &mut load => panic!("initial load finished before the body stalled"),
+        };
+
+        pause();
+        advance(GEODATA_DOWNLOAD_TIMEOUT).await;
+        let result = timeout(Duration::from_secs(1), &mut load).await;
+        assert!(
+            matches!(result, Ok(Err(crate::Error::Io(e))) if e.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(cwd.path().read_dir().unwrap().next().is_none());
+    }
 
     #[test]
     fn released_sites_keep_compiled_groups() {

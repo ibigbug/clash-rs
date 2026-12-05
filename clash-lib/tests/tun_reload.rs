@@ -9,6 +9,7 @@ use clash_lib::{Config, Options};
 use hickory_proto::{op, rr};
 use http_body_util::BodyExt;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod common;
 
@@ -59,15 +60,15 @@ async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
     wait_for_tun_address(true, "after startup").await;
 
     let url = format!("http://127.0.0.1:{port}/configs");
-    let reload = |payload: String| {
+    let send_reload = |payload: String| {
         let request = http::Request::put(&url)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(json!({"payload": payload}).to_string())
             .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            common::send_http_request(url.parse().unwrap(), request),
-        )
+        common::send_http_request(url.parse().unwrap(), request)
+    };
+    let reload = |payload| {
+        tokio::time::timeout(Duration::from_secs(20), send_reload(payload))
     };
     let unsupported_device =
         format!("{controller}tun: {{enable: true, device: 'fd://3'}}");
@@ -89,11 +90,14 @@ async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
         .await
         .unwrap();
     let bootstrap = dns.local_addr().unwrap();
-    // Fail after the new resolver has bootstrapped.
+    let mmdb_server = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mmdb_addr = mmdb_server.local_addr().unwrap();
     let invalid = format!(
         "{controller}tun: {{enable: false}}\n\
          dns: {{enable: true, default-nameserver: ['udp://{bootstrap}'], nameserver: ['https://upstream.test/dns-query']}}\n\
-         mmdb: missing.mmdb\nmmdb-download-url: 'not a URI'\n"
+         mmdb: missing.mmdb\nmmdb-download-url: 'http://{mmdb_addr}/country'\n"
     );
     let observe_bootstrap = async {
         let mut buf = [0; 4096];
@@ -112,15 +116,25 @@ async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
         dns.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
         tun_was_up
     };
-    let (response, tun_was_up) =
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(reload(invalid), observe_bootstrap)
+    let stall_geodata = async {
+        let (mut peer, _) = mmdb_server.accept().await.unwrap();
+        assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
+            .await
+            .unwrap();
+        peer
+    };
+    let (response, tun_was_up, _stalled_peer) =
+        tokio::time::timeout(Duration::from_secs(85), async {
+            tokio::join!(send_reload(invalid), observe_bootstrap, stall_geodata)
         })
         .await
         .unwrap();
-    assert_eq!(
-        response.unwrap().unwrap().status(),
-        http::StatusCode::INTERNAL_SERVER_ERROR
+    let response = response.unwrap();
+    assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("initial GeoData load timed out")
     );
     assert!(!tun_was_up, "bootstrap ran before the old TUN was removed");
     wait_for_tun_address(true, "after failed bootstrap").await;
