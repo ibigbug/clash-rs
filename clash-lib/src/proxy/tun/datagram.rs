@@ -4,6 +4,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, SocketMark},
     },
+    config::config::TunDnsHijack,
     proxy::{
         channel_datagram::ChannelDatagram, datagram::UdpPacket,
         dns_hijack::DnsHijacker,
@@ -19,7 +20,7 @@ pub(crate) async fn handle_inbound_datagram(
     resolver: ThreadSafeDNSResolver,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
-    dns_hijack: bool,
+    dns_hijack: TunDnsHijack,
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
@@ -59,7 +60,7 @@ pub(crate) async fn handle_inbound_datagram(
 
     // tun -> dispatcher
     let from_tun = async move {
-        let mut dns = dns_hijack.then(|| DnsHijacker::new(resolver));
+        let mut dns = DnsHijacker::new(resolver);
         while let Some(watfaq_netstack::UdpPacket {
             data,
             local_addr,
@@ -70,9 +71,7 @@ pub(crate) async fn handle_inbound_datagram(
                 continue;
             }
 
-            if let Some(dns) = dns.as_mut()
-                && remote_addr.port() == 53
-            {
+            if dns_hijack.matches(remote_addr, Network::Udp) {
                 trace!("tun dns hijack: {local_addr} -> {remote_addr}");
                 let mut dns_writer = dns_writer.clone();
                 dns.spawn(data.data().to_vec(), move |reply| async move {
@@ -133,7 +132,7 @@ mod tests {
             resolver,
             None,
             None,
-            true,
+            TunDnsHijack::Udp53,
         ));
         assert!(futures::poll!(&mut handler).is_pending());
         drop(handler);

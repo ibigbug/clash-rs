@@ -1,6 +1,9 @@
 use crate::{
-    app::net::OutboundInterface, common::errors::new_io_error,
-    config::internal::config::TunConfig, defer,
+    app::net::OutboundInterface,
+    common::errors::new_io_error,
+    config::internal::config::{TunConfig, TunDnsHijack},
+    defer,
+    session::Network,
 };
 use anyhow::anyhow;
 use ipnet::IpNet;
@@ -201,10 +204,40 @@ pub fn add_address(
     }
 }
 
-pub(super) fn covers_ipv4_default(cfg: &TunConfig) -> bool {
+fn covers_ipv4_default(cfg: &TunConfig) -> bool {
     cfg.route_all
         || IpNet::aggregate(&cfg.routes)
             .contains(&IpNet::V4(ipnet::Ipv4Net::default()))
+}
+
+pub(super) fn dns_server_v4(cfg: &TunConfig) -> Option<Ipv4Addr> {
+    if !covers_ipv4_default(cfg) {
+        return None;
+    }
+
+    let preferred = Ipv4Addr::new(1, 1, 1, 1);
+    if cfg
+        .dns_interception
+        .matches((preferred, 53).into(), Network::Udp)
+    {
+        return Some(preferred);
+    }
+
+    let TunDnsHijack::Destinations(targets) = &cfg.dns_interception else {
+        return None;
+    };
+    targets.iter().find_map(|target| {
+        let SocketAddr::V4(target) = target else {
+            return None;
+        };
+        let ip = *target.ip();
+        (target.port() == 53
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && ip != cfg.gateway.addr())
+        .then_some(ip)
+    })
 }
 
 #[cfg(test)]
@@ -368,6 +401,50 @@ pub fn add_route_that_does_not_work(
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn adapter_dns_uses_an_intercepted_ipv4_server() {
+        for (hijack, expected) in [
+            ("true", Some("1.1.1.1")),
+            ("['192.0.2.53:53', '1.1.1.1:53']", Some("1.1.1.1")),
+            ("['any:53']", Some("1.1.1.1")),
+            ("['[::]:53']", Some("1.1.1.1")),
+            ("['tcp://192.0.2.53:53']", Some("192.0.2.53")),
+            (
+                "['192.0.2.53:5353', '198.51.100.53:53']",
+                Some("198.51.100.53"),
+            ),
+            (
+                "['127.0.0.1:53', '224.0.0.1:53', '255.255.255.255:53']",
+                None,
+            ),
+            ("['198.18.0.1:53']", None),
+            ("['[2001:db8::53]:53']", None),
+            ("['any:5353']", None),
+            ("[]", None),
+            ("false", None),
+        ] {
+            let cfg = crate::Config::Str(format!(
+                "tun: {{gateway: 198.18.0.1/24, dns-hijack: {hijack}}}"
+            ))
+            .try_parse_strict()
+            .unwrap()
+            .tun;
+            assert_eq!(
+                dns_server_v4(&cfg),
+                expected.map(|ip| ip.parse().unwrap()),
+                "{hijack}"
+            );
+        }
+        let cfg = crate::Config::Str(
+            "tun: {route-address: [192.0.2.0/24], dns-hijack: ['192.0.2.53:53']}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        assert_eq!(dns_server_v4(&cfg), None);
+    }
 
     fn ip(address: SOCKADDR_INET) -> IpAddr {
         // The address family selects the active socket address variant.

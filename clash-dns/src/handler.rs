@@ -198,7 +198,7 @@ where
     }
 }
 
-static DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn get_dns_listener<X>(
     listen: DNSListenAddr,

@@ -138,12 +138,10 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
         }
 
         #[cfg(windows)]
-        if cfg.dns_hijack && windows::covers_ipv4_default(cfg) {
-            // The Windows resolver requires a DNS server on the TUN adapter.
-            let server = std::net::Ipv4Addr::new(1, 1, 1, 1);
-            if let Err(e) = windows::set_dns_v4(&tun_iface, &[server]) {
-                tracing::error!("failed to set TUN DNS server: {e}");
-            }
+        if let Some(server) = windows::dns_server_v4(cfg)
+            && let Err(e) = windows::set_dns_v4(&tun_iface, &[server])
+        {
+            tracing::error!("failed to set TUN DNS server: {e}");
         }
     }
 
