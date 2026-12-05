@@ -93,10 +93,8 @@ impl FibState {
 
 /// Self-heal a stale routing state at startup.
 ///
-/// clash's `TunRunner::shutdown()` (which calls [`maybe_routes_clean_up`]) is
-/// only invoked via the external controller/IPC, *not* on SIGTERM / SIGINT /
-/// `kill -9`. So if the previous clash process was killed mid-run, the FIB
-/// tables are left dirty:
+/// When the process is killed before the TUN runner can call
+/// [`maybe_routes_clean_up`], the FIB tables can be left dirty:
 ///   * FIB 0's default may still point at the (now-destroyed) tun, leaving the
 ///     host with no usable default route — even `route get default` fails,
 ///     which would make a fresh [`setup_policy_routing`] abort with "requires

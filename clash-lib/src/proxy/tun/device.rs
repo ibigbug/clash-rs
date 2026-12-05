@@ -6,6 +6,7 @@
 //! * `dev://NAME`, or a bare `NAME` — a named interface. It is reused when it
 //!   already exists; otherwise it is created and set up (addresses, routes).
 
+use std::sync::Arc;
 use url::Url;
 
 use crate::{Error, config::config::TunConfig};
@@ -93,11 +94,40 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
 /// Open (or create and set up) the TUN device configured in `cfg`.
 pub(super) async fn open_device(
     cfg: &TunConfig,
-) -> Result<tun_rs::AsyncDevice, Error> {
+    #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
+    #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
+) -> Result<Arc<tun_rs::AsyncDevice>, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
-        DeviceSource::Fd(fd) => open_fd(fd),
-        DeviceSource::Named(dev) => open_named(cfg, &dev).await,
+        #[cfg(unix)]
+        DeviceSource::Fd(fd) => {
+            use std::os::fd::AsRawFd;
+            if let Some(device) = retained_fd.get() {
+                return Ok(device.clone());
+            }
+            let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
+            {
+                Some(device) => device.clone(),
+                None => Arc::new(open_fd(fd)?),
+            };
+            Ok(retained_fd.get_or_init(|| device).clone())
+        }
+        #[cfg(not(unix))]
+        DeviceSource::Fd(fd) => open_fd(fd).map(Arc::new),
+        DeviceSource::Named(dev) => open_named(cfg, &dev).await.map(Arc::new),
     }
+}
+
+#[cfg(windows)]
+pub(super) async fn close_device(
+    device: &tun_rs::AsyncDevice,
+) -> std::io::Result<()> {
+    // The framed I/O workers hold device references beyond the forwarding
+    // future's lifetime. Disable the Wintun session to wake them, then reap
+    // both operations before dropping the adapter and its routes.
+    device.enabled(false)?;
+    let _ = std::future::poll_fn(|cx| device.poll_recv(cx, &mut [])).await;
+    let _ = std::future::poll_fn(|cx| device.poll_send(cx, &[])).await;
+    Ok(())
 }
 
 #[cfg(unix)]

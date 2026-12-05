@@ -1,16 +1,19 @@
 use std::{
     fs,
-    io::Cursor,
+    io::{self, Cursor},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use tracing::{info, warn};
 
 use crate::{
     Error,
-    common::{http::HttpClient, utils::download},
+    common::{http::HttpClient, utils::download_to_temp},
     config::safe_paths::SafePaths,
 };
+
+const DASHBOARD_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Downloads and extracts a dashboard archive (zip or tgz) to `dir`.
 ///
@@ -48,36 +51,22 @@ pub async fn download_dashboard<P: AsRef<Path>>(
 
     info!("downloading dashboard from {}", download_url);
 
-    let rand_part: u64 = rand::random::<u64>();
     let base_dir = dir.parent().unwrap_or(Path::new("."));
 
     // Ensure the directory that will hold the temp files exists.
     fs::create_dir_all(base_dir)?;
 
-    let tmp_path = base_dir.join(format!("_dashboard_tmp_{rand_part:016x}"));
-
-    // Clean up the temp file on any failure to avoid leaving stale files.
-    if let Err(e) = download(download_url, &tmp_path, http_client).await {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Error::InvalidConfig(format!(
-            "dashboard download failed: {e}"
-        )));
-    }
-
-    let bytes = match fs::read(&tmp_path) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = fs::remove_file(&tmp_path) {
-        warn!(
-            "failed to remove dashboard temp file {}: {}",
-            tmp_path.display(),
-            e
-        );
-    }
+    let archive = tokio::time::timeout(
+        DASHBOARD_DOWNLOAD_TIMEOUT,
+        download_to_temp(download_url, base_dir, http_client),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "dashboard download timed out")
+    })?
+    .map_err(|e| Error::InvalidConfig(format!("dashboard download failed: {e}")))?;
+    let bytes = fs::read(archive.path())?;
+    drop(archive);
 
     // Extract into a temporary directory first so the existing working
     // dashboard is not removed until we know extraction succeeded.
@@ -379,9 +368,64 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{io::Write, sync::Arc};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{advance, pause, resume, timeout},
+    };
 
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_download_times_out_waiting_for_headers_or_body() {
+        crate::setup_default_crypto_provider();
+        let resolver =
+            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+        let client = HttpClient::new(resolver, None, None).unwrap();
+
+        for send_headers in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("dashboard");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                format!("http://{}/dashboard.zip", listener.local_addr().unwrap());
+            let mut download =
+                std::pin::pin!(download_dashboard(&dir, &url, &client));
+            let stall = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
+                if send_headers {
+                    peer.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial",
+                    )
+                    .await
+                    .unwrap();
+                    while temp.path().read_dir().unwrap().next().is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                peer
+            };
+            let _peer = tokio::select! {
+                peer = timeout(Duration::from_secs(5), stall) => {
+                    peer.expect("download did not reach the stalled phase")
+                },
+                result = &mut download => panic!("download finished before deadline: {result:?}"),
+            };
+
+            pause();
+            advance(DASHBOARD_DOWNLOAD_TIMEOUT).await;
+            let result = timeout(Duration::from_secs(1), &mut download).await;
+            resume();
+
+            assert!(
+                matches!(result, Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::TimedOut)
+            );
+            assert!(temp.path().read_dir().unwrap().next().is_none());
+        }
+    }
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -395,6 +439,32 @@ mod tests {
             w.write_all(data).unwrap();
         }
         w.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn dashboard_download_extracts_completed_archive() {
+        crate::setup_default_crypto_provider();
+        let resolver =
+            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+        let client = HttpClient::new(resolver, None, None).unwrap();
+        let server = httpmock::MockServer::start_async().await;
+        let response = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET).path("/dashboard.zip");
+                then.status(200)
+                    .body(make_zip(&[("dist/index.html", b"hello")]));
+            })
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dashboard");
+
+        download_dashboard(&dir, &server.url("/dashboard.zip"), &client)
+            .await
+            .unwrap();
+
+        response.assert_async().await;
+        assert_eq!(fs::read(dir.join("index.html")).unwrap(), b"hello");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
     }
 
     /// Build an in-memory .tgz archive from a list of (path, content) pairs.
