@@ -98,6 +98,17 @@ pub struct StartupOverrides {
     pub compatibility: bool,
 }
 
+static HANDLE_SIGTERM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Make instances started from now on also shut down cleanly on SIGTERM
+/// (Unix), as on Ctrl-C. Off by default: a host process embedding the library
+/// may rely on the default action of SIGTERM, which handling it replaces for
+/// the whole process.
+pub fn handle_sigterm() {
+    HANDLE_SIGTERM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl StartupOverrides {
     const COMPAT_CACHE: &str = "clash-rs-cache.db";
     const COMPAT_GEOSITE: &str = "geosite.dat";
@@ -190,6 +201,8 @@ pub struct GlobalState {
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
+    /// Asks the main loop to shut down and start the process again.
+    restart: Arc<tokio::sync::Notify>,
 }
 
 /// Directory the process was launched from, if it has since moved elsewhere.
@@ -247,7 +260,7 @@ pub fn start_scaffold_with_overrides(
         let mut token_guard = SHUTDOWN_TOKEN.lock().unwrap();
         token_guard.push(shutdown_token.clone());
     }
-    rt.block_on(async {
+    let result = rt.block_on(async {
         match start_with_overrides(
             config,
             cwd,
@@ -264,8 +277,16 @@ pub fn start_scaffold_with_overrides(
             }
             Ok(_) => Ok(()),
         }
-    })
+    });
+    // Dropping the runtime would wait for any blocking task, such as a route
+    // command that hangs, without limit.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
 }
+
+/// How long to wait for leftover tasks once an instance has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Start a Clash instance in a background thread with independent lifecycle.
 /// Returns the thread handle and a CancellationToken to shut it down.
@@ -309,6 +330,7 @@ pub fn start_scaffold_instance(
         {
             eprintln!("Clash instance error: {}", e);
         }
+        rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     });
 
     Ok((handle, token))
@@ -399,11 +421,14 @@ async fn start_with_overrides(
     components.apply_runtime_settings().await;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let handle_sigterm = HANDLE_SIGTERM.load(std::sync::atomic::Ordering::Relaxed);
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
+        restart: restart.clone(),
     }));
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
@@ -424,12 +449,14 @@ async fn start_with_overrides(
     shared_components.read().unwrap().start_listeners();
 
     let cwd_clone = cwd.clone();
+    let final_components = shared_components.clone();
 
     let reload_token = shutdown_token.child_token();
-    let active_components = shared_components.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
-        // Listen for config reload signal and reload config
+        // Listen for config reload signal and reload config. A reload under
+        // way is finished before shutting down, so that the components
+        // left running are the ones stopped.
         loop {
             let command = tokio::select! {
                 biased;
@@ -443,8 +470,14 @@ async fn start_with_overrides(
                 ConfigCommand::Reload(config, done) => (*config, done),
                 ConfigCommand::UpdateGeo(done) => {
                     let components = shared_components.read().unwrap().clone();
-                    let result = components.update_geo().await;
-                    let _ = done.send(result);
+                    // May download for a while: do not hold up shutting down.
+                    tokio::select! {
+                        biased;
+                        () = reload_token.cancelled() => break,
+                        result = components.update_geo() => {
+                            let _ = done.send(result);
+                        }
+                    }
                     continue;
                 }
             };
@@ -469,6 +502,8 @@ async fn start_with_overrides(
                 config.tun.enable,
             )
             .await;
+            // Finished even when shutting down: it may already have started
+            // provider listeners, which only stopping the components ends.
             let new_components = match create_components(
                 cwd_clone.clone(),
                 cache_name,
@@ -479,16 +514,26 @@ async fn start_with_overrides(
             {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
+                    // Shutting down meanwhile: no TUN to bring back.
                     #[cfg(feature = "tun")]
-                    tun_reload.bootstrap_failed().await;
+                    if !reload_token.is_cancelled() {
+                        tun_reload.bootstrap_failed().await;
+                    }
                     error!("failed to reload config: {}", e);
                     let _ = done.send(Err(e));
                     continue;
                 }
             };
-
             #[cfg(feature = "tun")]
             let previous_tun = tun_reload.suspend().await;
+            // Shutting down meanwhile (stopping the previous TUN may take a
+            // while): activate nothing. Shutdown stops the previous
+            // components, whose TUN is suspended.
+            if reload_token.is_cancelled() {
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
+            }
             let activation = async {
                 #[cfg(feature = "tun")]
                 previous_tun
@@ -504,12 +549,25 @@ async fn start_with_overrides(
                 new_components.stop_on_failed_activation(activation).await
             {
                 #[cfg(feature = "tun")]
-                previous_tun
-                    .activation_failed(&new_components.tun_runner)
-                    .await;
+                if reload_token.is_cancelled() {
+                    new_components.tun_runner.stop().await;
+                } else {
+                    previous_tun
+                        .activation_failed(&new_components.tun_runner)
+                        .await;
+                }
                 error!("failed to activate reloaded config: {e}");
                 let _ = done.send(Err(e));
                 continue;
+            }
+            // Shutting down while the new TUN started: stop it rather than
+            // switch over.
+            if reload_token.is_cancelled() {
+                #[cfg(feature = "tun")]
+                new_components.tun_runner.stop().await;
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
             }
             old_components.stop_listeners().await;
             new_components.apply_runtime_settings().await;
@@ -536,22 +594,99 @@ async fn start_with_overrides(
 
             let _ = done.send(Ok(()));
         }
+        // Release the API listener before the process restarts or `start`
+        // returns.
+        api_runner.shutdown();
+        let _ = api_runner.join().await;
         Ok::<(), Error>(())
     });
 
-    let signal = tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
+    let mut restarting = false;
+    let result = tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
+        () = terminate_signal(handle_sigterm) => Ok(()),
         () = shutdown_token.cancelled() => Ok(()),
+        () = restart.notified() => {
+            restarting = true;
+            Ok(())
+        }
     };
+
+    info!("shutting down, interrupt again to exit right away");
+    // Stops the API server and the reload loop.
     shutdown_token.cancel();
-    if let Err(e) = reload_task.await {
-        error!("reload task failed: {e}");
+    // Owns all that is left to stop: a reload under way stops what it built
+    // once it sees the shutdown, then the components in use are stopped.
+    let mut stop = Box::pin(async move {
+        let _ = reload_task.await;
+        let components = final_components.read().unwrap().clone();
+        #[cfg(feature = "tun")]
+        components.tun_runner.stop().await;
+        components.stop_listeners().await;
+    });
+    let finished = tokio::select! {
+        // A signal that comes with the end of clean-up still means: exit.
+        biased;
+        () = interrupt_signal() => {
+            warn!("interrupted, exiting without cleaning up");
+            Err(None)
+        }
+        () = terminate_signal(handle_sigterm) => {
+            warn!("terminated, exiting without cleaning up");
+            Err(None)
+        }
+        () = &mut stop => Ok(()),
+        () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
+            let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
+            error!("{msg}, exiting anyway");
+            Err(Some(msg))
+        }
+    };
+    if let Err(timed_out) = finished {
+        // Clean-up goes on for as long as the runtime runs: a host process
+        // that keeps it gets everything stopped once the stuck call returns.
+        // Do not start another instance on top of it.
+        tokio::spawn(stop);
+        return match timed_out {
+            Some(msg) => Err(Error::Operation(msg)),
+            None => result,
+        };
     }
-    let components = active_components.read().unwrap().clone();
-    #[cfg(feature = "tun")]
-    components.tun_runner.stop().await;
-    components.stop_listeners().await;
-    signal.map_err(Error::Io)
+    if restarting {
+        let e = app::api::exec_self();
+        error!("failed to restart: {e}");
+        return Err(Error::Io(e));
+    }
+    result
+}
+
+/// How long shutting down may take before the process exits regardless. Only
+/// a stuck route command, device or download could take this long.
+const SHUTDOWN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// Resolves on Ctrl-C, never if it cannot be handled.
+async fn interrupt_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
+    }
+}
+
+/// Resolves on SIGTERM when `enabled` (Unix), never otherwise.
+async fn terminate_signal(enabled: bool) {
+    #[cfg(unix)]
+    if enabled {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+                return;
+            }
+            Err(e) => warn!("cannot handle SIGTERM: {e}"),
+        }
+    }
+    let _ = enabled;
+    std::future::pending().await
 }
 
 pub struct RuntimeComponents {
@@ -988,6 +1123,138 @@ mod tests {
         })
         .await
         .expect("the discarded statistics manager still has an owner");
+    }
+
+    /// A reload stuck downloading a provider outlives a timed-out shutdown. A
+    /// listener another provider already started is released once the
+    /// download ends, while the host runtime keeps running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timed_out_shutdown_stops_a_stalled_reload_later() {
+        use std::net::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::setup_default_crypto_provider();
+        let free_port = || {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let bound = |port: u16| match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
+            Err(e) => panic!("could not probe port {port}: {e}"),
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let (api, candidate) = (free_port(), free_port());
+        // Providers load one after another, in no set order. The first
+        // download gets a listener at once; the second waits to be released.
+        let listeners = format!(
+            "listeners:\n  - {{name: candidate, type: socks, listen: 127.0.0.1, \
+             port: {candidate}}}\n"
+        );
+        let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall.local_addr().unwrap();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let released = release.clone();
+        tokio::spawn(async move {
+            for body in [listeners, "listeners: []\n".to_owned()] {
+                let (mut conn, _) = stall.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = conn.read(&mut buf).await;
+                if body.starts_with("listeners: []") {
+                    released.notified().await;
+                }
+                let _ = conn
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: \
+                             close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let controller = format!("127.0.0.1:{api}");
+        let config = Config::Str(
+            serde_json::json!({"external-controller": controller}).to_string(),
+        )
+        .try_parse()
+        .unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let (log_tx, _) = tokio::sync::broadcast::channel(16);
+        let instance = tokio::spawn(super::start(
+            config,
+            cwd.path().to_string_lossy().into_owned(),
+            None,
+            log_tx,
+            token.clone(),
+        ));
+        let client = reqwest::Client::new();
+        let configs = format!("http://{controller}/configs");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.get(&configs).send().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the API never came up");
+
+        let reload = serde_json::json!({
+            "external-controller": controller,
+            "inbound-providers": {
+                "first": {
+                    "type": "http",
+                    "url": format!("http://{stall_addr}/a.yaml"),
+                    "path": "a.yaml",
+                    "interval": 3600
+                },
+                "second": {
+                    "type": "http",
+                    "url": format!("http://{stall_addr}/b.yaml"),
+                    "path": "b.yaml",
+                    "interval": 3600
+                }
+            }
+        });
+        tokio::spawn(
+            client
+                .put(&configs)
+                .header("content-type", "application/json")
+                .body(serde_json::json!({"payload": reload.to_string()}).to_string())
+                .send(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !bound(candidate) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the reload never started the candidate listener");
+
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(10), instance)
+            .await
+            .expect("start did not return after its shutdown timeout")
+            .unwrap();
+        assert!(
+            matches!(&result, Err(crate::Error::Operation(m)) if m.contains("shutdown did not finish")),
+            "{result:?}"
+        );
+        assert!(bound(candidate), "the reload should still be downloading");
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while bound(candidate) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the candidate listener was left running");
     }
 
     #[test]

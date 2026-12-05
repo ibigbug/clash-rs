@@ -44,19 +44,47 @@ struct PolicyEntry<'a> {
     args: &'a [&'a str],
 }
 
+/// Protocol id our rules are tagged with, so that they can be told apart from
+/// identical rules of other programs (wg-quick adds the same
+/// `suppress_prefixlength` rule) and found again after a crash. Not one of the
+/// ids in iproute2's `rt_protos`.
+const RULE_PROTOCOL: &str = "236";
+
+/// Whether `ip rule` takes `protocol` (iproute2 4.17 and later). Without it
+/// rules are not tagged, and leftovers from a crash are not removed.
+fn rule_protocol_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::process::Command::new("ip")
+            .args(["rule", "help"])
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stderr).contains("protocol")
+                    || String::from_utf8_lossy(&o.stdout).contains("protocol")
+            })
+    })
+}
+
 impl PolicyEntry<'_> {
     fn change(&self, action: &str) -> std::io::Result<()> {
         let args = [self.family, self.kind, action];
-        warn!("executing: ip {} {}", args.join(" "), self.args.join(" "));
+        let tag: &[&str] = if self.kind == "rule" && rule_protocol_supported() {
+            &["protocol", RULE_PROTOCOL]
+        } else {
+            &[]
+        };
+        let shown = [self.args, tag].concat().join(" ");
+        warn!("executing: ip {} {}", args.join(" "), shown);
         let output = std::process::Command::new("ip")
             .args(args)
             .args(self.args)
+            .args(tag)
             .output()?;
         if !output.status.success() {
             return Err(new_io_error(format!(
                 "ip {} {} failed: {}",
                 args.join(" "),
-                self.args.join(" "),
+                shown,
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
@@ -110,6 +138,9 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
     }
 
     if device.is_some() {
+        for family in ["-4", "-6"] {
+            remove_stale_rules(family);
+        }
         for (i, entry) in entries.iter().enumerate() {
             if let Err(error) = entry.change("add") {
                 for applied in entries[..i].iter().rev() {
@@ -130,6 +161,100 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+/// Remove the rules a previous run could not (it crashed or was killed), so
+/// they do not pile up: those tagged with [`RULE_PROTOCOL`].
+fn remove_stale_rules(family: &str) {
+    if !rule_protocol_supported() {
+        return;
+    }
+    // Numeric, as `rt_protos` may give our protocol a name. Older iproute2
+    // lacks -N and prints the name if one is configured.
+    let list = |numeric: bool| {
+        std::process::Command::new("ip")
+            .args(numeric.then_some("-N"))
+            .args([family, "rule", "show"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| (String::from_utf8_lossy(&o.stdout).into_owned(), numeric))
+    };
+    let Some((rules, numeric)) = list(true).or_else(|| list(false)) else {
+        return;
+    };
+    for (pref, tagged) in stale_rules(&rules, numeric) {
+        let pref = pref.to_string();
+        let args = [
+            family,
+            "rule",
+            "del",
+            "pref",
+            &pref,
+            "protocol",
+            RULE_PROTOCOL,
+        ];
+        // A named protocol may be ours. The kernel deletes the rule only if
+        // its protocol is ours, so trying is harmless.
+        if tagged {
+            warn!("removing stale TUN rule: ip {}", args.join(" "));
+        }
+        match std::process::Command::new("ip").args(args).output() {
+            Ok(output) if !output.status.success() => {
+                if tagged {
+                    warn!(
+                        "failed to remove stale TUN rule: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                }
+            }
+            Ok(_) if !tagged => {
+                warn!("removed stale TUN rule: ip {}", args.join(" "))
+            }
+            Ok(_) => {}
+            Err(e) => warn!("failed to remove stale TUN rule: {e}"),
+        }
+    }
+}
+
+/// The preferences of the rules that may be tagged with [`RULE_PROTOCOL`] in
+/// `ip rule show` output, and whether they certainly are. Without `numeric`
+/// output, a protocol given by name may be ours too.
+fn stale_rules(rules: &str, numeric: bool) -> Vec<(u32, bool)> {
+    rules
+        .lines()
+        .filter_map(|line| {
+            let (pref, rule) = line.split_once(':')?;
+            let rule: Vec<&str> = rule.split_whitespace().collect();
+            let proto = rule.windows(2).find(|w| w[0] == "proto")?[1];
+            let tagged = proto == RULE_PROTOCOL;
+            let named = !numeric && !proto.bytes().all(|b| b.is_ascii_digit());
+            (tagged || named).then(|| Some((pref.trim().parse().ok()?, tagged)))?
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn finds_stale_rules() {
+    let rules = "0:\tfrom all lookup local
+32760:\tfrom all dport 53 lookup 2468 proto 236
+32761:\tfrom all lookup main suppress_prefixlength 0 proto 236
+32762:\tnot from all fwmark 0xd3d lookup 2468 proto 236
+32763:\tfrom all lookup main suppress_prefixlength 0
+32764:\tfrom all lookup 2468 proto 2360
+32766:\tfrom all lookup main
+32767:\tfrom all lookup default
+";
+    let tagged = [(32760, true), (32761, true), (32762, true)];
+    assert_eq!(stale_rules(rules, true), tagged);
+    assert_eq!(stale_rules(rules, false), tagged);
+    let named = "32760:\tfrom all lookup 2468 proto clash
+32761:\tfrom all lookup main proto 236
+32762:\tfrom all lookup 2468 proto 5
+";
+    assert_eq!(stale_rules(named, true), [(32761, true)]);
+    assert_eq!(stale_rules(named, false), [(32760, false), (32761, true)]);
 }
 
 pub fn setup_policy_routing(
@@ -200,8 +325,25 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         String::from_utf8(output.stdout).unwrap()
     };
     let before = ip_rule(&["show"]);
-    ip_rule(&["add", "not", "fwmark", "1234", "table", "23457"]);
-    ip_rule(&["add", "dport", "53", "table", "23457"]);
+    ip_rule(&[
+        "add",
+        "not",
+        "fwmark",
+        "1234",
+        "table",
+        "23457",
+        "protocol",
+        RULE_PROTOCOL,
+    ]);
+    ip_rule(&[
+        "add",
+        "dport",
+        "53",
+        "table",
+        "23457",
+        "protocol",
+        RULE_PROTOCOL,
+    ]);
     // The suppress_prefixlength rule normally installed between them is
     // missing.
     let cfg = TunConfig {
@@ -213,5 +355,53 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         ..Default::default()
     };
     assert!(maybe_routes_clean_up(&cfg).is_err());
+    assert_eq!(ip_rule(&["show"]), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn setup_replaces_rules_left_by_a_crash() {
+    let ip_rule = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(["-4", "rule"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The same rule from another program (wg-quick) must be left alone.
+    ip_rule(&["add", "table", "main", "suppress_prefixlength", "0"]);
+    crate::defer! {
+        let _ = std::process::Command::new("ip")
+            .args(["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
+            .output();
+    }
+    let before = ip_rule(&["show"]);
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23458,
+        so_mark: Some(1234.into()),
+        dns_hijack: true,
+        ..Default::default()
+    };
+    let iface = crate::app::net::get_interface_by_name("lo").unwrap();
+    // A run that exited without cleaning up.
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let _ = std::process::Command::new("ip")
+        .args(["-4", "route", "del", "default", "table", "23458"])
+        .output();
+    let after_one = ip_rule(&["show"]);
+
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let rules = ip_rule(&["show"]);
+    assert_eq!(rules.lines().count(), after_one.lines().count(), "{rules}");
+    maybe_routes_clean_up(&cfg).unwrap();
     assert_eq!(ip_rule(&["show"]), before);
 }

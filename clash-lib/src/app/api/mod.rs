@@ -8,6 +8,7 @@ use crate::RuntimeComponents;
 #[cfg(feature = "dashboard")]
 mod embedded_dashboard;
 mod handlers;
+pub(crate) use handlers::restart::exec_self;
 mod ipc;
 mod middlewares;
 mod runner;

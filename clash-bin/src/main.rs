@@ -308,6 +308,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    clash::handle_sigterm();
     clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),

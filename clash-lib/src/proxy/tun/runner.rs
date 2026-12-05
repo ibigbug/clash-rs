@@ -43,6 +43,8 @@ use crate::{
 
 struct ForwardingTask {
     cancel: CancellationToken,
+    /// The device was created by this process, so closing it removes it.
+    created: bool,
     task: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
@@ -62,12 +64,29 @@ impl TunState {
             }
             state => state,
         };
-        if let Self::Stopping(ForwardingTask { task, .. }) = self {
+        if let Self::Stopping(ForwardingTask { task, created, .. }) = self {
+            #[cfg(windows)]
+            let created = *created;
+            #[cfg(not(windows))]
+            let _ = created;
             if let Err(e) = task.await {
                 error!("TUN task failed: {e}");
             }
             *self = Self::Stopped;
-            if let Err(e) = routes::maybe_routes_clean_up(cfg) {
+            // Route commands block, and may hang.
+            let cfg = cfg.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
+                    error!("failed to clean up routes: {e}");
+                }
+                // Wintun removes the adapter in the background. Opening the
+                // same name before it is gone would reuse the dying adapter.
+                #[cfg(windows)]
+                if created {
+                    super::device::wait_until_removed(&cfg);
+                }
+            });
+            if let Err(e) = cleanup.await {
                 error!("failed to clean up routes: {e}");
             }
         }
@@ -126,7 +145,7 @@ impl TunRunner {
             }
             TunState::Stopped => {}
         }
-        let device = open_device(
+        let (device, created) = open_device(
             &self.cfg,
             #[cfg(unix)]
             &self.retained_fd,
@@ -150,7 +169,11 @@ impl TunRunner {
             cancel.clone(),
         );
         let task = tokio::spawn(runner);
-        *state = TunState::Forwarding(ForwardingTask { cancel, task });
+        *state = TunState::Forwarding(ForwardingTask {
+            cancel,
+            created,
+            task,
+        });
         Ok(())
     }
 
@@ -463,6 +486,7 @@ async fn finished_tun_task_is_reopened() {
     }
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: CancellationToken::new(),
+        created: false,
         task,
     });
     assert!(
@@ -484,6 +508,7 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
     });
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: cancel.clone(),
+        created: false,
         task,
     });
 
