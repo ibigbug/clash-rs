@@ -20,9 +20,9 @@ use windows::{
             IpHelper::{
                 CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
                 DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-                DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, GetIfEntry2,
-                IP_ADDRESS_PREFIX, InitializeIpForwardEntry, MIB_IF_ROW2,
-                MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
+                DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, GetBestInterfaceEx,
+                GetIfEntry2, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
+                MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
                 SetInterfaceDnsSettings,
             },
             Rras::{
@@ -210,7 +210,24 @@ fn covers_ipv4_default(cfg: &TunConfig) -> bool {
             .contains(&IpNet::V4(ipnet::Ipv4Net::default()))
 }
 
-pub(super) fn dns_server_v4(cfg: &TunConfig) -> Option<Ipv4Addr> {
+pub(super) fn adapter_dns_server(
+    cfg: &TunConfig,
+    tun_index: u32,
+) -> Option<Ipv4Addr> {
+    dns_server_v4(cfg, |ip| {
+        let destination: SOCKADDR_INET = SocketAddr::from((ip, 0)).into();
+        let mut index = 0;
+        let result = unsafe {
+            GetBestInterfaceEx((&raw const destination).cast(), &mut index)
+        };
+        result == ERROR_SUCCESS.0 && index == tun_index
+    })
+}
+
+fn dns_server_v4(
+    cfg: &TunConfig,
+    routed_to_tun: impl Fn(Ipv4Addr) -> bool,
+) -> Option<Ipv4Addr> {
     if !covers_ipv4_default(cfg) {
         return None;
     }
@@ -219,6 +236,7 @@ pub(super) fn dns_server_v4(cfg: &TunConfig) -> Option<Ipv4Addr> {
     if cfg
         .dns_interception
         .matches((preferred, 53).into(), Network::Udp)
+        && routed_to_tun(preferred)
     {
         return Some(preferred);
     }
@@ -235,7 +253,8 @@ pub(super) fn dns_server_v4(cfg: &TunConfig) -> Option<Ipv4Addr> {
             && !ip.is_loopback()
             && !ip.is_multicast()
             && !ip.is_broadcast()
-            && ip != cfg.gateway.addr())
+            && ip != cfg.gateway.addr()
+            && routed_to_tun(ip))
         .then_some(ip)
     })
 }
@@ -431,7 +450,7 @@ mod tests {
             .unwrap()
             .tun;
             assert_eq!(
-                dns_server_v4(&cfg),
+                dns_server_v4(&cfg, |_| true),
                 expected.map(|ip| ip.parse().unwrap()),
                 "{hijack}"
             );
@@ -443,7 +462,21 @@ mod tests {
         .try_parse_strict()
         .unwrap()
         .tun;
-        assert_eq!(dns_server_v4(&cfg), None);
+        assert_eq!(dns_server_v4(&cfg, |_| true), None);
+    }
+
+    #[test]
+    fn adapter_dns_skips_servers_routed_over_another_interface() {
+        let cfg = crate::Config::Str(
+            "tun: {dns-hijack: ['192.168.1.1:53', '1.1.1.1:53', '9.9.9.9:53']}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        let reachable = Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(dns_server_v4(&cfg, |ip| ip == reachable), Some(reachable));
+        assert_eq!(dns_server_v4(&cfg, |_| false), None);
     }
 
     fn ip(address: SOCKADDR_INET) -> IpAddr {

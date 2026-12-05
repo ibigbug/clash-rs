@@ -138,7 +138,7 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
         }
 
         #[cfg(windows)]
-        if let Some(server) = windows::dns_server_v4(cfg)
+        if let Some(server) = windows::adapter_dns_server(cfg, tun_iface.index)
             && let Err(e) = windows::set_dns_v4(&tun_iface, &[server])
         {
             tracing::error!("failed to set TUN DNS server: {e}");
