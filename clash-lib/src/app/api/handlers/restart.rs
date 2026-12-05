@@ -1,6 +1,13 @@
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::{io, path::PathBuf, sync::OnceLock};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{Json, response::IntoResponse};
 use serde_json::Map;
@@ -28,7 +35,11 @@ pub(crate) fn wait_for_previous_process() {
     // Opening fails when the process has already exited.
     if let Ok(process) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
         let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-        unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 10_000) };
+        let waited =
+            unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 10_000) };
+        if waited == windows::Win32::Foundation::WAIT_TIMEOUT {
+            eprintln!("previous process {pid} is still running, starting anyway");
+        }
     }
 }
 
@@ -67,8 +78,20 @@ pub(super) fn executable() -> io::Result<PathBuf> {
     Ok(EXECUTABLE.get_or_init(|| exec).clone())
 }
 
-/// Restart after a delay that lets the API response reach the client.
-pub(super) fn schedule(exec: PathBuf) {
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a restart has been scheduled and not failed yet.
+pub(super) fn pending() -> bool {
+    PENDING.load(Ordering::SeqCst)
+}
+
+/// Restart after a delay that lets the API response reach the client. Returns
+/// false if a restart is already pending: on Windows a second one would start a
+/// second process.
+pub(super) fn schedule(exec: PathBuf) -> bool {
+    if PENDING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -120,14 +143,21 @@ pub(super) fn schedule(exec: PathBuf) {
         if let Ok(dir) = working_dir {
             let _ = std::env::set_current_dir(dir);
         }
+        PENDING.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 pub async fn handle() -> impl IntoResponse {
+    if super::upgrade::in_progress() {
+        return (http::StatusCode::CONFLICT, "an upgrade is in progress")
+            .into_response();
+    }
     match executable() {
         Ok(exec) => {
             let mut map = Map::new();
             map.insert("status".to_owned(), "ok".into());
+            // A restart that is already pending answers this request too.
             schedule(exec);
             Json(map).into_response()
         }

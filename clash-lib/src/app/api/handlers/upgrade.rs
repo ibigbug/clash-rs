@@ -42,23 +42,19 @@ struct Asset {
 /// Replace the running binary with the latest stable release and restart.
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Ok(guard) = IN_PROGRESS.try_lock() else {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"message": "an upgrade is already in progress"})),
-        )
-            .into_response();
+        return conflict("an upgrade is already in progress");
     };
+    // The binary on disk may already be the new one.
+    if restart::pending() {
+        return conflict("a restart is pending");
+    }
     // This client follows the routing rules, so GitHub is reached through a
     // proxy when the config says so.
     let client = state.components.read().unwrap().geo_client.clone();
     // A separate task, so that closing the page does not abort the upgrade.
     let task = tokio::spawn(async move {
         let result = upgrade(&client).await;
-        if matches!(result, Ok(Some(_))) {
-            // Stay locked until the restart: upgrading again would overwrite
-            // the backup.
-            std::mem::forget(guard);
-        }
+        drop(guard);
         result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
     });
     match task.await.unwrap_or_else(|e| Err(e.into())) {
@@ -79,6 +75,15 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         )
             .into_response(),
     }
+}
+
+fn conflict(message: &str) -> axum::response::Response {
+    (StatusCode::CONFLICT, Json(json!({"message": message}))).into_response()
+}
+
+/// Whether an upgrade is running, during which a restart would interrupt it.
+pub(super) fn in_progress() -> bool {
+    IN_PROGRESS.try_lock().is_err()
 }
 
 async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
@@ -123,10 +128,15 @@ async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
     .await
     .context("timed out downloading the new binary")?
     .with_context(|| format!("failed to download {name} to {}", dir.display()))?;
-    ensure!(
-        hex::encode(Sha256::digest(fs::read(download.path())?)) == digest,
-        "{name} does not match its SHA-256 digest"
-    );
+    let (download, actual) = tokio::task::spawn_blocking(move || {
+        // Make sure the content is on disk before the file takes the place of
+        // the binary.
+        download.as_file().sync_all()?;
+        let hash = sha256(download.path())?;
+        anyhow::Ok((download, hash))
+    })
+    .await??;
+    ensure!(actual == digest, "{name} does not match its SHA-256 digest");
 
     // Linux refuses to execute a file that is still open for writing.
     let new = download.into_temp_path();
@@ -137,6 +147,18 @@ async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
     replace(&exe, new)?;
     restart::schedule(exe);
     Ok(Some(version.to_owned()))
+}
+
+fn sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buf)? {
+            0 => return Ok(hex::encode(hasher.finalize())),
+            n => hasher.update(&buf[..n]),
+        }
+    }
 }
 
 /// Nightlies carry the version of the release they follow, so only the numeric
@@ -180,6 +202,17 @@ fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
     let mut old = exe.as_os_str().to_owned();
     old.push(".old");
     let old = PathBuf::from(old);
+    // On Unix the binary can be swapped in one step, so it never goes missing.
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(&old);
+        if fs::hard_link(exe, &old).is_ok() {
+            new.persist(exe)
+                .map_err(|e| e.error)
+                .context("failed to install the new binary")?;
+            return Ok(());
+        }
+    }
     fs::rename(exe, &old)
         .with_context(|| format!("failed to back up {}", exe.display()))?;
     if let Err(e) = new.persist(exe) {
@@ -201,6 +234,16 @@ mod tests {
         assert!(!is_newer("0.11.0", "0.11.0").unwrap());
         assert!(!is_newer("0.10.12", "0.11.0").unwrap());
         assert!(is_newer("latest", "0.11.0").is_err());
+    }
+
+    #[test]
+    fn hashes_files() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), "abc").unwrap();
+        assert_eq!(
+            sha256(file.path()).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
