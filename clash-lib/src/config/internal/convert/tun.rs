@@ -1,4 +1,5 @@
 use ipnet::IpNet;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::{
     Error,
@@ -27,6 +28,11 @@ pub fn convert(
                 // Use the same mark for the policy rule and outbound sockets.
                 so_mark.get_or_insert_with(|| t.route_table.into());
             }
+            let dns_interception = match t.dns_hijack {
+                def::DnsHijack::Switch(true) => config::TunDnsHijack::Udp53,
+                def::DnsHijack::Switch(false) => config::TunDnsHijack::Disabled,
+                def::DnsHijack::List(entries) => dns_targets(&entries)?,
+            };
             Ok(config::TunConfig {
                 enable: t.enable,
                 stack: t.stack,
@@ -50,14 +56,41 @@ pub fn convert(
                 so_mark,
                 route_table: t.route_table,
                 auto_detect_interface: t.auto_detect_interface,
-                dns_hijack: match t.dns_hijack {
-                    def::DnsHijack::Switch(b) => b,
-                    def::DnsHijack::List(_) => true,
-                },
+                dns_hijack: dns_interception.is_enabled(),
+                dns_interception,
             })
         }
         None => Ok(config::TunConfig::default()),
     }
+}
+
+fn dns_targets(entries: &[String]) -> Result<config::TunDnsHijack, Error> {
+    if entries.is_empty() {
+        return Ok(config::TunDnsHijack::Disabled);
+    }
+    let targets = entries
+        .iter()
+        .map(|entry| {
+            // Mihomo accepts transport prefixes and matches either transport.
+            let address = entry
+                .split_once("://")
+                .map_or(entry.as_str(), |(_, address)| address);
+            let target = match address.strip_prefix("any:") {
+                Some(port) => port
+                    .parse()
+                    .ok()
+                    .map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+                None => address.parse().ok(),
+            };
+            target.ok_or_else(|| {
+                Error::InvalidConfig(
+                    "invalid tun.dns-hijack address; expected IP:port or any:port"
+                        .into(),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(config::TunDnsHijack::Destinations(targets.into()))
 }
 
 // Windows and macOS install two /1 routes to outrank the physical default
@@ -113,7 +146,7 @@ fn collect_routes(network: IpNet, excluded: &[IpNet], routes: &mut Vec<IpNet>) {
 
 #[cfg(test)]
 mod tests {
-    use crate::Config;
+    use crate::{Config, session::Network};
     use ipnet::IpNet;
 
     fn parsed(yaml: &str) -> crate::config::config::TunConfig {
@@ -121,6 +154,50 @@ mod tests {
             .try_parse_strict()
             .unwrap()
             .tun
+    }
+
+    #[test]
+    fn tun_dns_hijack_matches_listed_destinations_on_both_transports() {
+        let hijack = parsed(
+            "dns-hijack: ['192.0.2.53:53', 'tcp://[2001:db8::53]:53', 'any:5353']",
+        )
+        .dns_interception;
+        for network in [Network::Udp, Network::Tcp] {
+            for address in [
+                "192.0.2.53:53",
+                "[2001:db8::53]:53",
+                "192.0.2.1:5353",
+                "[2001:db8::1]:5353",
+            ] {
+                assert!(hijack.matches(address.parse().unwrap(), network));
+            }
+            assert!(!hijack.matches("192.0.2.1:53".parse().unwrap(), network));
+            assert!(!hijack.matches("192.0.2.53:54".parse().unwrap(), network));
+        }
+    }
+
+    #[test]
+    fn tun_dns_hijack_boolean_keeps_legacy_udp_behavior() {
+        let destination = "192.0.2.53:53".parse().unwrap();
+        let enabled = parsed("dns-hijack: true").dns_interception;
+        assert!(enabled.matches(destination, Network::Udp));
+        assert!(!enabled.matches(destination, Network::Tcp));
+        for yaml in ["", "dns-hijack: false", "dns-hijack: []"] {
+            let disabled = parsed(yaml).dns_interception;
+            assert!(!disabled.matches(destination, Network::Udp));
+            assert!(!disabled.matches(destination, Network::Tcp));
+        }
+    }
+
+    #[test]
+    fn tun_dns_hijack_rejects_invalid_destinations() {
+        for address in ["any:65536", "192.0.2.53", "host.example:53"] {
+            let err = Config::Str(format!("tun: {{dns-hijack: ['{address}']}}"))
+                .try_parse_strict()
+                .err()
+                .expect("invalid DNS destination must fail");
+            assert!(err.to_string().contains("tun.dns-hijack"));
+        }
     }
 
     #[test]
