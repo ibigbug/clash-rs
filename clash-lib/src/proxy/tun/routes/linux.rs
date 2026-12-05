@@ -170,7 +170,7 @@ fn remove_stale_rules(family: &str) {
         return;
     }
     // Numeric, as `rt_protos` may give our protocol a name. Older iproute2
-    // lacks -N, and prints a name only if one is configured.
+    // lacks -N and prints the name if one is configured.
     let list = |numeric: bool| {
         std::process::Command::new("ip")
             .args(numeric.then_some("-N"))
@@ -178,11 +178,12 @@ fn remove_stale_rules(family: &str) {
             .output()
             .ok()
             .filter(|o| o.status.success())
+            .map(|o| (String::from_utf8_lossy(&o.stdout).into_owned(), numeric))
     };
-    let Some(output) = list(true).or_else(|| list(false)) else {
+    let Some((rules, numeric)) = list(true).or_else(|| list(false)) else {
         return;
     };
-    for pref in stale_rules(&String::from_utf8_lossy(&output.stdout)) {
+    for (pref, tagged) in stale_rules(&rules, numeric) {
         let pref = pref.to_string();
         let args = [
             family,
@@ -193,29 +194,42 @@ fn remove_stale_rules(family: &str) {
             "protocol",
             RULE_PROTOCOL,
         ];
-        warn!("removing stale TUN rule: ip {}", args.join(" "));
+        // A named protocol may be ours. The kernel deletes the rule only if
+        // its protocol is ours, so trying is harmless.
+        if tagged {
+            warn!("removing stale TUN rule: ip {}", args.join(" "));
+        }
         match std::process::Command::new("ip").args(args).output() {
-            Ok(output) if !output.status.success() => warn!(
-                "failed to remove stale TUN rule: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
+            Ok(output) if !output.status.success() => {
+                if tagged {
+                    warn!(
+                        "failed to remove stale TUN rule: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                }
+            }
+            Ok(_) if !tagged => {
+                warn!("removed stale TUN rule: ip {}", args.join(" "))
+            }
             Ok(_) => {}
             Err(e) => warn!("failed to remove stale TUN rule: {e}"),
         }
     }
 }
 
-/// The preferences of the rules tagged with [`RULE_PROTOCOL`] in `ip rule
-/// show` output.
-fn stale_rules(rules: &str) -> Vec<u32> {
+/// The preferences of the rules that may be tagged with [`RULE_PROTOCOL`] in
+/// `ip rule show` output, and whether they certainly are. Without `numeric`
+/// output, a protocol given by name may be ours too.
+fn stale_rules(rules: &str, numeric: bool) -> Vec<(u32, bool)> {
     rules
         .lines()
         .filter_map(|line| {
             let (pref, rule) = line.split_once(':')?;
             let rule: Vec<&str> = rule.split_whitespace().collect();
-            rule.windows(2)
-                .any(|w| w == ["proto", RULE_PROTOCOL])
-                .then(|| pref.trim().parse().ok())?
+            let proto = rule.windows(2).find(|w| w[0] == "proto")?[1];
+            let tagged = proto == RULE_PROTOCOL;
+            let named = !numeric && !proto.bytes().all(|b| b.is_ascii_digit());
+            (tagged || named).then(|| Some((pref.trim().parse().ok()?, tagged)))?
         })
         .collect()
 }
@@ -232,7 +246,15 @@ fn finds_stale_rules() {
 32766:\tfrom all lookup main
 32767:\tfrom all lookup default
 ";
-    assert_eq!(stale_rules(rules), [32760, 32761, 32762]);
+    let tagged = [(32760, true), (32761, true), (32762, true)];
+    assert_eq!(stale_rules(rules, true), tagged);
+    assert_eq!(stale_rules(rules, false), tagged);
+    let named = "32760:\tfrom all lookup 2468 proto clash
+32761:\tfrom all lookup main proto 236
+32762:\tfrom all lookup 2468 proto 5
+";
+    assert_eq!(stale_rules(named, true), [(32761, true)]);
+    assert_eq!(stale_rules(named, false), [(32760, false), (32761, true)]);
 }
 
 pub fn setup_policy_routing(
