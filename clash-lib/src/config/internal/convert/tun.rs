@@ -560,4 +560,17 @@ tun: {{enable: true{tun}}}"
         );
         assert!(dns("198.18.0.2/32").is_empty());
     }
+
+    #[test]
+    fn mihomo_profile_accepts_disabled_ipv4_fake_ip_pool() {
+        let tun = parsed("enable: true, stack: mixed").gateway;
+        let no_pool = Config::Str(
+            "tun: {enable: true, stack: mixed}\ndns: {fake-ip-range: ''}".into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        assert_eq!(tun.prefix_len(), 30);
+        assert_eq!(no_pool.gateway.to_string(), "198.18.0.1/24");
+    }
 }
