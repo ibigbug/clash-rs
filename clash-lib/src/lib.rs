@@ -95,9 +95,17 @@ pub struct StartupOverrides {
     #[cfg(windows)]
     pub controller_pipe_sddl: Option<String>,
     pub compatibility: bool,
-    /// Also shut down cleanly on SIGTERM (Unix). Off by default: a host
-    /// process embedding the library may rely on its default action.
-    pub handle_sigterm: bool,
+}
+
+static HANDLE_SIGTERM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Make instances started from now on also shut down cleanly on SIGTERM
+/// (Unix), as on Ctrl-C. Off by default: a host process embedding the library
+/// may rely on the default action of SIGTERM, which handling it replaces for
+/// the whole process.
+pub fn handle_sigterm() {
+    HANDLE_SIGTERM.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl StartupOverrides {
@@ -254,7 +262,7 @@ pub fn start_scaffold_with_overrides(
         let mut token_guard = SHUTDOWN_TOKEN.lock().unwrap();
         token_guard.push(shutdown_token.clone());
     }
-    rt.block_on(async {
+    let result = rt.block_on(async {
         match start_with_overrides(
             config,
             cwd,
@@ -271,8 +279,16 @@ pub fn start_scaffold_with_overrides(
             }
             Ok(_) => Ok(()),
         }
-    })
+    });
+    // Dropping the runtime would wait for any blocking task, such as a route
+    // command that hangs, without limit.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
 }
+
+/// How long to wait for leftover tasks once an instance has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Start a Clash instance in a background thread with independent lifecycle.
 /// Returns the thread handle and a CancellationToken to shut it down.
@@ -316,6 +332,7 @@ pub fn start_scaffold_instance(
         {
             eprintln!("Clash instance error: {}", e);
         }
+        rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     });
 
     Ok((handle, token))
@@ -400,7 +417,7 @@ async fn start_with_overrides(
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let restart = Arc::new(tokio::sync::Notify::new());
-    let handle_sigterm = overrides.handle_sigterm;
+    let handle_sigterm = HANDLE_SIGTERM.load(std::sync::atomic::Ordering::Relaxed);
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         #[cfg(feature = "tun")]
@@ -583,7 +600,8 @@ async fn start_with_overrides(
         components.stop_all().await;
     };
     tokio::select! {
-        () = stop => {}
+        // A signal that comes with the end of clean-up still means: exit.
+        biased;
         () = interrupt_signal() => {
             warn!("interrupted, exiting without cleaning up");
             restarting = false;
@@ -592,8 +610,13 @@ async fn start_with_overrides(
             warn!("terminated, exiting without cleaning up");
             restarting = false;
         }
+        () = stop => {}
         () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
-            error!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}, exiting anyway")
+            // Clean-up is still running: do not start another instance on
+            // top of it.
+            let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
+            error!("{msg}, exiting anyway");
+            return Err(Error::Operation(msg));
         }
     }
     if restarting {
@@ -1070,7 +1093,6 @@ mod tests {
             #[cfg(windows)]
             controller_pipe_sddl: None,
             compatibility: true,
-            ..Default::default()
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");

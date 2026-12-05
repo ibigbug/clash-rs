@@ -53,14 +53,10 @@ pub fn exec_self() -> std::io::Error {
         Err(e) => return e,
     };
 
-    // The arguments may contain paths relative to the launch directory. It
-    // can be gone or inaccessible by now, which does not matter if they are
-    // all absolute.
-    if let Some(dir) = crate::LAUNCH_DIR.get()
-        && let Err(e) = std::env::set_current_dir(dir)
-    {
-        tracing::warn!("cannot return to {}: {e}", dir.display());
-    }
+    // The arguments may contain paths relative to the launch directory, so the
+    // new instance starts there. It can be gone or inaccessible by now, which
+    // does not matter if they are all absolute.
+    let launch_dir = crate::LAUNCH_DIR.get();
 
     tracing::info!("restarting {}", exec.display());
     let mut command = std::process::Command::new(exec);
@@ -68,10 +64,31 @@ pub fn exec_self() -> std::io::Error {
 
     #[cfg(unix)]
     {
-        command.exec()
+        // exec keeps the working directory: move there, and back if exec
+        // fails, so that a host process is left where it was.
+        let previous = std::env::current_dir();
+        if let Some(dir) = launch_dir
+            && let Err(e) = std::env::set_current_dir(dir)
+        {
+            tracing::warn!("cannot return to {}: {e}", dir.display());
+        }
+        let e = command.exec();
+        if launch_dir.is_some()
+            && let Ok(dir) = previous
+        {
+            let _ = std::env::set_current_dir(dir);
+        }
+        e
     }
     #[cfg(windows)]
     {
+        match launch_dir {
+            Some(dir) if dir.is_dir() => {
+                command.current_dir(dir);
+            }
+            Some(dir) => tracing::warn!("cannot return to {}", dir.display()),
+            None => {}
+        }
         match command
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
@@ -84,6 +101,7 @@ pub fn exec_self() -> std::io::Error {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = (launch_dir, command);
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "restart is not supported on this platform",

@@ -107,12 +107,15 @@ fn add_scoped_default(args: Vec<String>) -> std::io::Result<()> {
         .arg("add")
         .args(&args)
         .output()?;
-    if output.status.success() {
+    // `route` can report a routing socket error and still exit with 0.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let exists = stderr.contains("File exists")
+        || String::from_utf8_lossy(&output.stdout).contains("File exists");
+    if output.status.success() && !exists {
         ADDED.lock().unwrap().push(args);
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("File exists") {
+    if exists {
         // It may point at a gateway that is gone (the network changed since
         // a crashed run added it): make it use the current one.
         warn!(

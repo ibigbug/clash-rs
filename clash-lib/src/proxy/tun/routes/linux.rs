@@ -169,15 +169,19 @@ fn remove_stale_rules(family: &str) {
     if !rule_protocol_supported() {
         return;
     }
-    let Ok(output) = std::process::Command::new("ip")
-        .args([family, "rule", "show"])
-        .output()
-    else {
+    // Numeric, as `rt_protos` may give our protocol a name. Older iproute2
+    // lacks -N, and prints a name only if one is configured.
+    let list = |numeric: bool| {
+        std::process::Command::new("ip")
+            .args(numeric.then_some("-N"))
+            .args([family, "rule", "show"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let Some(output) = list(true).or_else(|| list(false)) else {
         return;
     };
-    if !output.status.success() {
-        return;
-    }
     for pref in stale_rules(&String::from_utf8_lossy(&output.stdout)) {
         let pref = pref.to_string();
         let args = [
