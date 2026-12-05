@@ -43,7 +43,10 @@ export function Settings() {
   }, []);
 
   function handleSave() {
+    const previousUrl = getApiUrl();
     setApiUrl(apiUrl);
+    // A result from another core must not show up for this one.
+    if (getApiUrl() !== previousUrl) upgradeMutation.reset();
     setSecret(secret);
     setSaved(true);
     saveTimersRef.current.push(window.setTimeout(() => setSaved(false), 2000));

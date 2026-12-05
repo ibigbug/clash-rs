@@ -166,10 +166,12 @@ pub async fn handle() -> impl IntoResponse {
     if let Some(response) = embedded() {
         return response;
     }
-    if super::upgrade::in_progress() {
+    // Held until the restart is scheduled, so that no upgrade starts in
+    // between.
+    let Ok(_upgrade) = super::upgrade::IN_PROGRESS.try_lock() else {
         return (http::StatusCode::CONFLICT, "an upgrade is in progress")
             .into_response();
-    }
+    };
     match executable() {
         Ok(exec) => {
             let mut map = Map::new();

@@ -28,7 +28,12 @@ const LATEST_RELEASE: &str =
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-static IN_PROGRESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static IN_PROGRESS: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+/// The new binary is in place and only a restart is missing. Upgrading again
+/// would replace the backup of the version that is still running.
+static INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Deserialize)]
 pub struct UpgradeQuery {
@@ -83,6 +88,9 @@ pub async fn handle(
     if restart::pending() {
         return conflict("a restart is pending");
     }
+    if INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return conflict("the upgrade is installed; restart to finish it");
+    }
     // This client follows the routing rules, so GitHub is reached through a
     // proxy when the config says so.
     let client = state.components.read().unwrap().geo_client.clone();
@@ -117,11 +125,6 @@ pub async fn handle(
 
 fn conflict(message: &str) -> axum::response::Response {
     (StatusCode::CONFLICT, Json(json!({"message": message}))).into_response()
-}
-
-/// Whether an upgrade is running, during which a restart would interrupt it.
-pub(super) fn in_progress() -> bool {
-    IN_PROGRESS.try_lock().is_err()
 }
 
 async fn upgrade(
@@ -186,6 +189,7 @@ async fn upgrade(
     check_binary(&new, version).await?;
 
     replace(&exe, new)?;
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     restart::schedule(exe);
     Ok(Some(version.to_owned()))
 }
@@ -237,8 +241,7 @@ async fn check_binary(path: &Path, version: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Windows cannot overwrite a running executable but can rename it. Keeping
-/// the old binary as `<name>.old` also leaves a way back.
+/// Install the new binary. The old one stays as `<name>.old`, a way back.
 fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
     let mut old = exe.as_os_str().to_owned();
     old.push(".old");
@@ -247,17 +250,36 @@ fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let _ = fs::remove_file(&old);
-        if fs::hard_link(exe, &old).is_ok() {
-            new.persist(exe)
-                .map_err(|e| e.error)
-                .context("failed to install the new binary")?;
-            return Ok(());
+        if fs::hard_link(exe, &old).is_err() {
+            fs::copy(exe, &old)
+                .with_context(|| format!("failed to back up {}", exe.display()))?;
         }
+        new.persist(exe)
+            .map_err(|e| e.error)
+            .context("failed to install the new binary")?;
+        // A rename is only durable once its directory is.
+        if let Some(dir) = exe.parent()
+            && let Err(e) = fs::File::open(dir).and_then(|dir| dir.sync_all())
+        {
+            warn!("failed to sync {}: {e}", dir.display());
+        }
+        Ok(())
     }
-    fs::rename(exe, &old)
+    #[cfg(not(unix))]
+    replace_by_rename(exe, &old, new)
+}
+
+/// Windows cannot replace a running executable, only rename it.
+#[cfg(not(unix))]
+fn replace_by_rename(
+    exe: &Path,
+    old: &Path,
+    new: tempfile::TempPath,
+) -> anyhow::Result<()> {
+    fs::rename(exe, old)
         .with_context(|| format!("failed to back up {}", exe.display()))?;
     if let Err(e) = new.persist(exe) {
-        fs::rename(&old, exe).with_context(|| {
+        fs::rename(old, exe).with_context(|| {
             format!("failed to restore {} from {}", exe.display(), old.display())
         })?;
         return Err(e).context("failed to install the new binary");
