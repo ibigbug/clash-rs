@@ -156,8 +156,7 @@ impl Handler {
         {
             return Ok(engine.clone());
         }
-        let interface_bound = policy.as_ref().is_some_and(|p| p.interface.is_some());
-        let opts = self.wind_opts(resolver, interface_bound).await;
+        let opts = self.wind_opts(resolver).await;
         let resolver_rule = opts.host_resolver_rules.clone();
         if let Some(engine) = cached.as_ref()
             && (resolver_rule.is_none() || resolver_rule == engine.resolver_rule)
@@ -192,7 +191,6 @@ impl Handler {
     async fn wind_opts(
         &self,
         resolver: &ThreadSafeDNSResolver,
-        interface_bound: bool,
     ) -> NaiveOutboundOpts {
         let mut wind = self.opts.wind.clone();
         if wind.host_resolver_rules.is_some()
@@ -205,14 +203,7 @@ impl Handler {
         let timeout = (self.opts.request_timeout / 2)
             .min(Duration::from_secs(3))
             .max(Duration::from_millis(100));
-        match resolve_server_rule(
-            &self.opts.server,
-            resolver,
-            timeout,
-            interface_bound,
-        )
-        .await
-        {
+        match resolve_server_rule(&self.opts.server, resolver, timeout).await {
             Some(rule) => {
                 tracing::debug!(
                     "Naive pins server {} with {rule}",
@@ -244,31 +235,20 @@ async fn resolve_server_rule(
     server: &str,
     resolver: &ThreadSafeDNSResolver,
     timeout: Duration,
-    interface_bound: bool,
 ) -> Option<String> {
     if server.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
 
-    let mut ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
+    let ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
         .await
         .ok()?
         .ok()?;
+    // Upstream DNS owns these answers. The socket policy affects dialing,
+    // including through another TUN, but does not invalidate a DNS answer.
     // A pinned IPv6 address has no Happy Eyeballs fallback.
-    ips.sort_by_key(std::net::IpAddr::is_ipv6);
-    for ip in ips {
-        // A physical interface bypasses the local TUN. Upstream proxy DNS
-        // can also return addresses in the benchmarking block without a
-        // corresponding lease in our own fake-IP store.
-        if interface_bound
-            && (matches!(ip, std::net::IpAddr::V4(v4) if v4.is_benchmarking())
-                || resolver.is_fake_ip(ip).await)
-        {
-            continue;
-        }
-        return Some(host_resolver_rule(server, ip));
-    }
-    None
+    let ip = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first())?;
+    Some(host_resolver_rule(server, *ip))
 }
 
 fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
@@ -580,9 +560,7 @@ mod dns_tests {
         mock.expect_resolve_all()
             .returning(|_, _| Ok(vec!["203.0.113.7".parse().unwrap()]));
 
-        let opts = handler("proxy.example")
-            .wind_opts(&resolver(mock), false)
-            .await;
+        let opts = handler("proxy.example").wind_opts(&resolver(mock)).await;
         assert_eq!(
             opts.host_resolver_rules.as_deref(),
             Some("MAP proxy.example 203.0.113.7")
@@ -596,9 +574,7 @@ mod dns_tests {
             Some("MAP proxy.example 203.0.113.9".into());
 
         // No expectations: the preconfigured rule must skip resolution.
-        let opts = handler
-            .wind_opts(&resolver(MockClashResolver::new()), false)
-            .await;
+        let opts = handler.wind_opts(&resolver(MockClashResolver::new())).await;
         assert_eq!(
             opts.host_resolver_rules.as_deref(),
             Some("MAP proxy.example 203.0.113.9")
@@ -609,7 +585,7 @@ mod dns_tests {
     async fn wind_opts_leaves_ip_literals_alone() {
         // No expectations: an IP literal needs no lookup.
         let opts = handler("203.0.113.7")
-            .wind_opts(&resolver(MockClashResolver::new()), false)
+            .wind_opts(&resolver(MockClashResolver::new()))
             .await;
         assert!(opts.host_resolver_rules.is_none());
     }
@@ -635,7 +611,6 @@ mod dns_tests {
                 "203.0.113.7",
                 &resolver(mock),
                 Duration::from_secs(1),
-                false,
             )
             .await
             .is_none()
@@ -656,7 +631,6 @@ mod dns_tests {
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            false,
         )
         .await
         .expect("real address must be pinned");
@@ -673,7 +647,6 @@ mod dns_tests {
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            false,
         )
         .await
         .expect("real address must be pinned");
@@ -691,7 +664,6 @@ mod dns_tests {
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            false,
         )
         .await;
         assert_eq!(rule.as_deref(), Some("MAP proxy.example 198.18.0.7"));
@@ -709,35 +681,9 @@ mod dns_tests {
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            false,
         )
         .await;
         assert_eq!(rule.as_deref(), Some("MAP proxy.example 198.18.0.7"));
-    }
-
-    #[tokio::test]
-    async fn bound_engine_skips_upstream_synthetic_addresses_and_local_leases() {
-        let benchmark = "198.18.0.7".parse().unwrap();
-        let leased = "10.0.0.7".parse().unwrap();
-        let v6 = "2001:db8::7".parse().unwrap();
-        let v4 = "192.0.2.7".parse().unwrap();
-        for (answers, expected) in [
-            (vec![leased, benchmark], None),
-            (
-                vec![benchmark, v6, leased],
-                Some("MAP proxy.example [2001:db8::7]"),
-            ),
-            (vec![v6, leased, v4], Some("MAP proxy.example 192.0.2.7")),
-        ] {
-            let mut mock = MockClashResolver::new();
-            mock.expect_resolve_all()
-                .returning(move |_, _| Ok(answers.clone()));
-            mock.expect_is_fake_ip().returning(move |ip| ip == leased);
-            let opts = handler("proxy.example")
-                .wind_opts(&resolver(mock), true)
-                .await;
-            assert_eq!(opts.host_resolver_rules.as_deref(), expected);
-        }
     }
 
     #[tokio::test]
@@ -749,7 +695,6 @@ mod dns_tests {
                 "proxy.example",
                 &resolver(mock),
                 Duration::from_secs(1),
-                false,
             )
             .await
             .is_none()
@@ -763,7 +708,6 @@ mod dns_tests {
                 "proxy.example",
                 &resolver(mock),
                 Duration::from_secs(1),
-                false,
             )
             .await
             .is_none()
