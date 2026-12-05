@@ -41,3 +41,8 @@ impl From<UdpPacket> for WindPacket {
 pub(super) fn udp_reply(packet: WindPacket, local: SocksAddr) -> UdpPacket {
     UdpPacket::new(packet.payload.to_vec(), packet.target.into(), local)
 }
+
+impl super::ProxyStream
+    for tokio::io::Join<wind_quic::quinn::QuinnRecv, wind_quic::quinn::QuinnSend>
+{
+}

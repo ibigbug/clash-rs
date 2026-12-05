@@ -593,10 +593,9 @@ pub struct OutboundHysteria2 {
     pub obfs: Option<Hysteria2Obfs>,
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
-    /// set brutal congestion control, need compare with tx which is received by
-    /// auth request
+    /// Client upload capacity in decimal Mbps (zero selects automatic control).
     pub up: Option<u64>,
-    /// receive_bps: send by auth request
+    /// Download capacity in decimal Mbps advertised to the server.
     pub down: Option<u64>,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,

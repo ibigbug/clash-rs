@@ -1,11 +1,9 @@
-//! Hysteria2 protocol support: outbound client and inbound server, plus the
-//! shared QUIC framing/codec, congestion control, and UDP fragmentation used by
-//! both sides.
+//! Wind-backed Hysteria 2 outbound and native Quinn inbound.
 
 mod codec;
-mod congestion;
 mod datagram;
 mod salamander;
+mod socket;
 mod stream;
 mod udp_hop;
 

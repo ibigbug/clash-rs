@@ -1,6 +1,5 @@
-//! A `quinn` bidirectional stream (`SendStream` + `RecvStream`) exposed as a
-//! single `AsyncRead + AsyncWrite` object for the dispatcher. Shared by the
-//! Hysteria2 outbound (client) and inbound (server) sides.
+//! Incoming QUIC stream including any payload read ahead with the request
+//! header.
 
 use std::{
     pin::Pin,
@@ -19,17 +18,6 @@ pub struct HystStream {
 }
 
 impl HystStream {
-    pub fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
-        Self {
-            send,
-            recv,
-            prefix: Bytes::new(),
-        }
-    }
-
-    /// Like [`new`](Self::new) but delivers `prefix` before the stream — used
-    /// by the server to preserve payload bytes pipelined into the request
-    /// frame.
     pub fn with_prefix(
         send: quinn::SendStream,
         recv: quinn::RecvStream,

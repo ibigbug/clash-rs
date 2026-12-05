@@ -1,9 +1,4 @@
-use super::{
-    codec::{self, Fragments, Hy2TcpCodec},
-    congestion::{Burtal, DynController},
-    datagram::{HysteriaDatagramOutbound, UdpSession},
-    stream::HystStream,
-};
+use super::datagram::HysteriaDatagramOutbound;
 use crate::{
     app::{
         dispatcher::{
@@ -17,35 +12,29 @@ use crate::{
     proxy::{
         ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, converters::hysteria2::PortGenerator,
-        datagram::UdpPacket, utils::new_udp_socket,
+        utils::new_udp_socket,
     },
     session::{Session, SocksAddr},
 };
-use anyhow::anyhow;
-use bytes::{Bytes, BytesMut};
 use erased_serde::Serialize as ErasedSerialize;
-use futures::{SinkExt, StreamExt};
-use h3::client::SendRequest;
-use h3_quinn::{Connection as H3QuinnConnection, OpenStreams};
-
-type H3ClientConnection = h3::client::Connection<H3QuinnConnection, Bytes>;
-type H3ClientGuard = (H3ClientConnection, SendRequest<OpenStreams, Bytes>);
-use quinn::{
-    ClientConfig, Connection, TokioRuntime, crypto::rustls::QuicClientConfig,
-};
-use quinn_proto::TransportConfig;
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
+    io,
     net::SocketAddr,
-    num::ParseIntError,
     path::PathBuf,
-    str::FromStr,
-    sync::{Arc, RwLock, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tokio::sync::Mutex;
-use tracing::{debug, trace, warn};
-
+use tracing::warn;
+use wind_hysteria2::{Hysteria2Options, Hysteria2Outbound, Hysteria2Session};
+use wind_quic::quinn::QuinnConnection;
+use wind_quinn::{
+    ClientConfig, EndpointConfig, TokioRuntime, TransportConfig,
+    crypto::rustls::QuicClientConfig,
+};
 #[derive(Clone)]
 pub struct SalamanderObfs {
     pub key: Vec<u8>,
@@ -67,7 +56,8 @@ pub struct HystOption {
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
     pub hop_interval: Option<std::time::Duration>,
-    #[allow(dead_code)]
+    /// Upload and download in decimal Mbps. Zero selects automatic control per
+    /// direction.
     pub up_down: Option<(u64, u64)>,
     pub fingerprint: Option<String>,
     pub ca: Option<PathBuf>,
@@ -83,36 +73,19 @@ pub struct HystOption {
     pub tls_key: Option<String>,
 }
 
-enum CcRx {
-    Auto,
-    Fixed(#[allow(dead_code)] u64),
-}
-
-impl FromStr for CcRx {
-    type Err = ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.eq_ignore_ascii_case("auto") {
-            Ok(Self::Auto)
-        } else {
-            let n = s.parse::<u64>()?;
-            Ok(Self::Fixed(n))
-        }
-    }
-}
-
 pub struct Handler {
     opts: HystOption,
-    ep_config: quinn::EndpointConfig,
-    client_config: quinn::ClientConfig,
-    conn: Mutex<Option<Arc<HysteriaConnection>>>,
-    next_session_id: AtomicU32,
-    // a send request guard to keep the connection alive
-    guard: Mutex<Option<H3ClientGuard>>,
-    // support udp is decided by server
-    support_udp: RwLock<bool>,
+    crypto: Arc<QuicClientConfig>,
+    ctx: Arc<wind_core::AppContext>,
+    outbound: Hysteria2Outbound,
+    support_udp: AtomicBool,
 }
 
+impl Drop for Handler {
+    fn drop(&mut self) {
+        self.ctx.token.cancel();
+    }
+}
 impl Debug for Handler {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HystClient").finish()
@@ -138,248 +111,153 @@ impl Handler {
         )
         .map_err(|e| std::io::Error::new(e.kind(), format!("hysteria2 TLS: {e}")))?;
 
-        // should set alpn_protocol `h3` default
+        // Set ALPN to `h3` default
         tls_config.alpn_protocols = if opts.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
             opts.alpn.iter().map(|x| x.as_bytes().to_vec()).collect()
         };
 
-        let mut transport = TransportConfig::default();
-        if opts.disable_mtu_discovery {
-            tracing::debug!("disable mtu discovery");
-            transport.mtu_discovery_config(None);
-        }
-        // TODO
-        // transport.congestion_controller_factory(DynCongestion);
-        transport.max_idle_timeout(Some(
-            Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
-        ));
-        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-
-        let quic_config: QuicClientConfig = tls_config.try_into().unwrap();
-        let mut client_config = ClientConfig::new(Arc::new(quic_config));
-        client_config.transport_config(Arc::new(transport));
-        let ep_config = quinn::EndpointConfig::default();
-
+        let crypto = Arc::new(
+            QuicClientConfig::try_from(tls_config).map_err(io::Error::other)?,
+        );
+        let ctx = Arc::new(wind_core::AppContext::default());
+        let bandwidth = |mbps: u64| {
+            mbps.checked_mul(125_000).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Hysteria 2 bandwidth exceeds u64 bytes per second",
+                )
+            })
+        };
+        let (upload, download) = opts.up_down.unwrap_or_default();
+        let options = Hysteria2Options::new(
+            opts.addr.clone().into(),
+            opts.passwd.clone(),
+            opts.sni.clone(),
+            opts.skip_cert_verify,
+        )
+        .map_err(io::Error::other)?
+        .with_bandwidth(bandwidth(upload)?, bandwidth(download)?, false);
+        let outbound = Hysteria2Outbound::new(ctx.clone(), options);
         Ok(Self {
             opts,
-            ep_config,
-            client_config,
-            next_session_id: AtomicU32::new(0),
-            conn: Mutex::new(None),
-            guard: Mutex::new(None),
-            support_udp: RwLock::new(true),
+            crypto,
+            ctx,
+            outbound,
+            support_udp: AtomicBool::new(true),
         })
     }
 
-    // connect and auth
-    async fn new_authed_connection_inner(
+    async fn endpoint(
         &self,
         sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> anyhow::Result<(Connection, H3ClientGuard)> {
-        tracing::trace!(
-            "hysteria2 new_authed_connection_inner: starting connection to {:?}",
-            self.opts.addr
-        );
-        // Everytime we enstablish a new session, we should lookup the server
-        // address. maybe it changed since it use ddns
-        let server_socket_addr = match self.opts.addr.clone() {
-            SocksAddr::Ip(ip) => ip,
-            SocksAddr::Domain(d, port) => {
-                // Not enhanced: the server must never resolve to a fake IP.
-                let ip = resolver
-                    .resolve(d.as_str(), false)
-                    .await?
-                    .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
-                SocketAddr::new(ip, port)
-            }
-        };
-
-        // Here maybe we should use a AsyncUdpSocket which implement salamander
-        // obfs and port hopping
-        let create_socket = || async {
-            new_udp_socket(
-                None,
-                sess.iface.as_ref(),
-                sess.so_mark,
-                Some(server_socket_addr),
-            )
-            .await
-        };
-
-        let mut ep = match (self.opts.ports.as_ref(), self.opts.obfs.as_ref()) {
-            (Some(port_gen), Some(Obfs::Salamander(salamander_obfs))) => {
-                let udp_hop = super::udp_hop::UdpHop::new(
-                    server_socket_addr,
-                    port_gen.clone(),
-                    self.opts.hop_interval,
-                    sess.iface.clone(),
-                    sess.so_mark,
-                )?;
-                let obfs = super::salamander::Salamander::from_abstract(
-                    Arc::new(udp_hop),
-                    salamander_obfs.key.to_vec(),
-                );
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(obfs),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (Some(port_gen), None) => {
-                let udp_hop = super::udp_hop::UdpHop::new(
-                    server_socket_addr,
-                    port_gen.clone(),
-                    self.opts.hop_interval,
-                    sess.iface.clone(),
-                    sess.so_mark,
-                )?;
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(udp_hop),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (None, Some(Obfs::Salamander(salamander_obfs))) => {
-                let socket = create_socket().await?;
-                let obfs = super::salamander::Salamander::new(
-                    socket.into_std()?,
-                    salamander_obfs.key.to_vec(),
-                )?;
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(obfs),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (None, None) => {
-                let socket = create_socket().await?;
-                quinn::Endpoint::new(
-                    self.ep_config.clone(),
-                    None,
-                    socket.into_std()?,
-                    Arc::new(TokioRuntime),
-                )?
-            }
-        };
-
-        ep.set_default_client_config(self.client_config.clone());
-
-        tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
-        let session = ep
-            .connect(server_socket_addr, self.opts.sni.as_deref().unwrap_or(""))?
-            .await?;
-        tracing::trace!("hysteria2 QUIC connection established");
-        let (guard, _rx, udp) = Self::auth(&session, &self.opts.passwd).await?;
-        tracing::trace!("hysteria2 authentication successful, udp={}", udp);
-        *self.support_udp.write().unwrap() = udp;
-        // todo set congestion controller according to cc_rx
-
-        match session
-            .congestion_state()
-            .into_any()
-            .downcast::<DynController>()
+        peer: SocketAddr,
+    ) -> io::Result<wind_quinn::Endpoint> {
+        use quinn::Runtime;
+        let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(ports) =
+            &self.opts.ports
         {
-            Ok(any) => {
-                any.set_controller(Box::new(Burtal::new(0, session.clone())));
+            Arc::new(super::udp_hop::UdpHop::new(
+                peer,
+                ports.clone(),
+                self.opts.hop_interval,
+                sess.iface.clone(),
+                sess.so_mark,
+            )?)
+        } else {
+            let socket =
+                new_udp_socket(None, sess.iface.as_ref(), sess.so_mark, Some(peer))
+                    .await?
+                    .into_std()?;
+            if self.opts.obfs.is_none() {
+                return wind_quinn::Endpoint::new(
+                    EndpointConfig::default(),
+                    None,
+                    socket,
+                    Arc::new(TokioRuntime),
+                );
             }
-            Err(_) => {
-                trace!("congestion controller is not set");
+            quinn::TokioRuntime.wrap_udp_socket(socket)?
+        };
+        let socket = match &self.opts.obfs {
+            Some(Obfs::Salamander(obfs)) => {
+                Arc::new(super::salamander::Salamander::from_abstract(
+                    socket,
+                    obfs.key.clone(),
+                )) as Arc<dyn quinn::AsyncUdpSocket>
             }
-        }
-
-        Ok((session, guard))
+            None => socket,
+        };
+        wind_quinn::Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            super::socket::adapt(socket),
+            Arc::new(TokioRuntime),
+        )
     }
 
-    async fn auth(
-        conn: &quinn::Connection,
-        passwd: &str,
-    ) -> anyhow::Result<(H3ClientGuard, CcRx, bool)> {
-        let h3_conn = H3QuinnConnection::new(conn.clone());
-
-        let (driver, mut sender) =
-            h3::client::builder().build::<_, _, Bytes>(h3_conn).await?;
-
-        let req = http::Request::post("https://hysteria/auth")
-            .header("Hysteria-Auth", passwd)
-            .header("Hysteria-CC-RX", "0")
-            .header("Hysteria-Padding", codec::padding(64..=512))
-            .body(())
-            .unwrap();
-        let mut r = sender.send_request(req).await?;
-        r.finish().await?;
-
-        let r = r.recv_response().await?;
-
-        const HYSTERIA_STATUS_OK: u16 = 233;
-        if r.status() != HYSTERIA_STATUS_OK {
-            return Err(anyhow!("auth failed: response status code {}", r.status()));
-        }
-
-        // MUST have Hysteria-CC-RX and Hysteria-UDP headers according to
-        // hysteria2 document
-        let cc_rx = r
-            .headers()
-            .get("Hysteria-CC-RX")
-            .ok_or_else(|| anyhow!("auth failed: missing Hysteria-CC-RX header"))?
-            .to_str()?
-            .parse()?;
-
-        let support_udp = r
-            .headers()
-            .get("Hysteria-UDP")
-            .ok_or_else(|| anyhow!("auth failed: missing Hysteria-UDP header"))?
-            .to_str()?
-            .parse()?;
-
-        Ok(((driver, sender), cc_rx, support_udp))
-    }
-
-    pub async fn new_authed_connection(
+    async fn session(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<Arc<HysteriaConnection>> {
-        let mut quinn_conn_lock = self.conn.lock().await;
+    ) -> io::Result<Arc<Hysteria2Session>> {
+        let session = self
+            .outbound
+            .session_with(|brutal| async move {
+                let server_socket_addr = match self.opts.addr.clone() {
+                    SocksAddr::Ip(ip) => ip,
+                    SocksAddr::Domain(d, port) => {
+                        // Not enhanced: the server must never resolve to a fake
+                        // IP.
+                        let ip = resolver
+                            .resolve(d.as_str(), false)
+                            .await
+                            .map_err(io::Error::other)?
+                            .ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "resolve domain {d} failed"
+                                ))
+                            })?;
+                        SocketAddr::new(ip, port)
+                    }
+                };
 
-        match (*quinn_conn_lock).as_ref().filter(|s| {
-            match s.conn.close_reason() {
-                // rust should have inspect method on Option and Result!
-                Some(reason) => {
-                    tracing::debug!("old connection closed: {:?}", reason);
-                    false
+                let ep = self.endpoint(sess, server_socket_addr).await?;
+                let mut transport = TransportConfig::default();
+                if self.opts.disable_mtu_discovery {
+                    transport.mtu_discovery_config(None);
                 }
-                None => true,
-            }
-        }) {
-            Some(s) => Ok(s.clone()),
-            None => {
-                let (session, (driver, guard)) = self
-                    .new_authed_connection_inner(sess, resolver)
+                transport.max_idle_timeout(Some(
+                    Self::DEFAULT_MAX_IDLE_TIMEOUT
+                        .try_into()
+                        .map_err(io::Error::other)?,
+                ));
+                transport
+                    .keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+                if let Some(factory) = brutal {
+                    transport.congestion_controller_factory(factory);
+                }
+                let mut config = ClientConfig::new(self.crypto.clone());
+                config.transport_config(Arc::new(transport));
+                ep.set_default_client_config(config);
+                let host = self
+                    .opts
+                    .sni
+                    .clone()
+                    .unwrap_or_else(|| server_socket_addr.ip().to_string());
+                let conn = ep
+                    .connect(server_socket_addr, &host)
+                    .map_err(io::Error::other)?
                     .await
-                    .map_err(|e| {
-                        std::io::Error::other(format!(
-                            "connect to {} failed: {}",
-                            self.opts.addr, e
-                        ))
-                    })?;
-                let session = Arc::new(session);
-                let hyst_conn = HysteriaConnection::new_with_task_loop(
-                    session,
-                    self.opts.udp_mtu,
-                    Some(driver),
-                    Some(guard),
-                );
-                *quinn_conn_lock = Some(hyst_conn.clone());
-                *self.guard.lock().await = None;
-                Ok(hyst_conn)
-            }
-        }
+                    .map_err(io::Error::other)?;
+                Ok::<_, io::Error>(QuinnConnection::with_endpoint(conn, ep))
+            })
+            .await
+            .map_err(io::Error::other)?;
+        self.support_udp
+            .store(session.supports_udp(), Ordering::Relaxed);
+        Ok(session)
     }
 }
 
@@ -400,7 +278,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        *self.support_udp.read().unwrap()
+        self.support_udp.load(Ordering::Relaxed)
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -412,8 +290,11 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
-        let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
-        let hy_stream = authed_conn.connect_tcp(sess).await?;
+        let authed_conn = self.session(sess, resolver).await?;
+        let hy_stream = authed_conn
+            .open_tcp(&sess.destination.clone().into())
+            .await
+            .map_err(io::Error::other)?;
         Ok(Box::new(InstrumentedStreamWrapper::new(
             Box::new(hy_stream) as crate::proxy::AnyStream,
         )))
@@ -425,11 +306,17 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
-        let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
-        let next_session_id = self
-            .next_session_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
+        let authed_conn = self.session(sess, resolver).await?;
+        if !authed_conn.supports_udp() {
+            return Err(io::Error::other(
+                "Hysteria 2 server does not support UDP relay",
+            ));
+        }
+        let hy_datagram = HysteriaDatagramOutbound::new(
+            authed_conn,
+            sess,
+            self.opts.udp_mtu.map_or(usize::MAX, |m| m as usize),
+        );
         let s = InstrumentedDatagramWrapper::new(hy_datagram);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
@@ -476,213 +363,13 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-pub struct HysteriaConnection {
-    pub conn: Arc<quinn::Connection>,
-    pub udp_sessions: Arc<tokio::sync::Mutex<HashMap<u32, UdpSession>>>,
-
-    // config
-    pub udp_mtu: Option<usize>,
-
-    pub _h3_conn: tokio::sync::Mutex<Option<H3ClientConnection>>,
-    pub _h3_guard: tokio::sync::Mutex<Option<SendRequest<OpenStreams, Bytes>>>,
-}
-
-impl HysteriaConnection {
-    pub fn new_with_task_loop(
-        conn: Arc<quinn::Connection>,
-        udp_mtu: Option<u32>,
-        h3_conn: Option<H3ClientConnection>,
-        h3_guard: Option<SendRequest<OpenStreams, Bytes>>,
-    ) -> Arc<Self> {
-        let s = Arc::new(Self {
-            conn,
-            udp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            udp_mtu: udp_mtu.map(|x| x as usize),
-            _h3_conn: tokio::sync::Mutex::new(h3_conn),
-            _h3_guard: tokio::sync::Mutex::new(h3_guard),
-        });
-        tokio::spawn(Self::spawn_tasks(s.clone()));
-
-        s
-    }
-
-    async fn spawn_tasks(self: Arc<Self>) {
-        tracing::trace!("hysteria2 spawn_tasks: starting datagram receive loop");
-        let err = loop {
-            tokio::select! {
-                res = self.conn.read_datagram() => {
-                    match res {
-                        Ok(pkt) => {
-                            tracing::trace!("hysteria2 received datagram: {} bytes", pkt.len());
-                            self.clone().recv_packet(pkt).await
-                        },
-                        Err(e) => {
-                            tracing::error!("hysteria2 read datagram error: {}", e);
-                            break e;
-                        }
-                    }
-                }
-            }
-        };
-        tracing::warn!("hysteria2 connection error: {:?}", err);
-    }
-
-    pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<HystStream> {
-        let (mut tx, mut rx) = self.conn.open_bi().await?;
-        tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
-            .send(&sess.destination)
-            .await?;
-
-        match tokio_util::codec::FramedRead::new(&mut rx, Hy2TcpCodec)
-            .next()
-            .await
-        {
-            Some(Ok(resp)) => {
-                if resp.status != 0x00 {
-                    return Err(std::io::Error::other(format!(
-                        "server response error, msg: {:?}",
-                        resp.msg
-                    )));
-                } else {
-                    debug!(
-                        "hysteria2 tcp request success: status: {}, msg: {:?}",
-                        resp.status, resp.msg
-                    );
-                }
-            }
-            _ => {
-                return Err(std::io::Error::other(
-                    "not receive hysteria2 response from server",
-                ));
-            }
-        };
-
-        Ok(HystStream::new(tx, rx))
-    }
-
-    pub async fn connect_udp(
-        self: Arc<Self>,
-        sess: &Session,
-        session_id: u32,
-    ) -> HysteriaDatagramOutbound {
-        tracing::trace!(
-            "hysteria connect udp, sess: {:?}, session_id: {}",
-            sess,
-            session_id
-        );
-        HysteriaDatagramOutbound::new(
-            session_id,
-            self.clone(),
-            sess.destination.clone(),
-        )
-        .await
-    }
-
-    pub fn send_packet(
-        &self,
-        pkt: Bytes,
-        addr: SocksAddr,
-        session_id: u32,
-        pkt_id: u16,
-    ) -> std::io::Result<()> {
-        tracing::trace!(
-            "hysteria2 send_packet: session_id={}, pkt_id={}, addr={:?}, \
-             data_len={}",
-            session_id,
-            pkt_id,
-            addr,
-            pkt.len()
-        );
-
-        let max_frag_size = match self.udp_mtu.or(self.conn.max_datagram_size()) {
-            Some(x) => {
-                tracing::trace!("hysteria2 max_frag_size={}", x);
-                x
-            }
-            None => {
-                tracing::error!("hysteria2 udp mtu not set");
-                return Err(std::io::Error::other(
-                    "hysteria2 udp mtu not set, please check your \
-                     disable_mtu_discovery and udp_mtu option",
-                ));
-            }
-        };
-        let fragments = Fragments::new(session_id, pkt_id, addr, max_frag_size, pkt);
-        let mut frag_count = 0;
-        for frag in fragments {
-            frag_count += 1;
-            tracing::trace!(
-                "hysteria2 sending fragment #{} for session_id={}",
-                frag_count,
-                session_id
-            );
-            self.conn
-                .send_datagram(frag)
-                .map_err(std::io::Error::other)?;
-        }
-        tracing::trace!(
-            "hysteria2 sent {} fragments for session_id={}",
-            frag_count,
-            session_id
-        );
-        Ok(())
-    }
-
-    pub async fn recv_packet(self: Arc<Self>, pkt: Bytes) {
-        tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
-        let mut buf: BytesMut = pkt.into();
-        let pkt = match codec::HysUdpPacket::decode(&mut buf) {
-            Ok(pkt) => pkt,
-            Err(e) => {
-                tracing::warn!("hysteria2 dropping malformed udp datagram: {e}");
-                return;
-            }
-        };
-        let session_id = pkt.session_id;
-        let mut udp_sessions = self.udp_sessions.lock().await;
-        match udp_sessions.get_mut(&session_id) {
-            Some(session) => {
-                tracing::trace!(
-                    "hysteria2 found session {}, feeding packet",
-                    session_id
-                );
-                if let Some(pkt) = session.feed(pkt) {
-                    tracing::trace!(
-                        "hysteria2 complete packet received for session {}: {} \
-                         bytes to {:?}",
-                        session_id,
-                        pkt.data.len(),
-                        session.local_addr
-                    );
-                    let _ = session
-                        .incoming
-                        .send(UdpPacket {
-                            data: pkt.data,
-                            src_addr: pkt.addr,
-                            dst_addr: session.local_addr.clone(),
-                            inbound_user: None,
-                        })
-                        .await;
-                } else {
-                    tracing::trace!(
-                        "hysteria2 packet fragment buffered for session {}",
-                        session_id
-                    );
-                }
-            }
-            _ => {
-                tracing::warn!("hysteria2 udp session not found: {}", session_id);
-            }
-        }
-    }
-}
-
 #[cfg(all(test, docker_test))]
 mod tests {
 
     use std::{
         io::Write,
         net::{IpAddr, Ipv4Addr},
+        str::FromStr,
     };
 
     use crate::{
@@ -809,12 +496,13 @@ mod resolve_tests {
 
     #[tokio::test]
     async fn server_lookup_bypasses_fake_ip() {
+        crate::setup_default_crypto_provider();
         let handler = Handler::new(HystOption {
             name: "hy2".to_owned(),
             addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
             ports: None,
             sni: None,
-            passwd: String::new(),
+            passwd: "test".into(),
             obfs: None,
             skip_cert_verify: true,
             alpn: vec![],
@@ -837,7 +525,7 @@ mod resolve_tests {
             .once()
             .returning(|_, _| Ok(None));
         let result = handler
-            .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
+            .session(&Session::default(), Arc::new(resolver))
             .await;
         assert!(result.is_err());
     }

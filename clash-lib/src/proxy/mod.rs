@@ -72,7 +72,6 @@ pub mod vless;
 pub mod vmess;
 #[cfg(feature = "wireguard")]
 pub mod wg;
-#[cfg(any(feature = "naive", feature = "tuic"))]
 mod wind;
 
 pub mod group;

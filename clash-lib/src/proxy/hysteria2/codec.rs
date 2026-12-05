@@ -6,6 +6,7 @@ use rand::distr::Distribution;
 use std::{io::ErrorKind, str::FromStr};
 use tokio_util::codec::{Decoder, Encoder};
 
+#[cfg(test)]
 pub struct Hy2TcpCodec;
 
 /// ### format
@@ -168,6 +169,7 @@ impl Encoder<Hy2TcpResp> for Hy2TcpRespEncoder {
     }
 }
 
+#[cfg(test)]
 impl Decoder for Hy2TcpCodec {
     type Error = std::io::Error;
     type Item = Hy2TcpResp;
@@ -212,42 +214,6 @@ pub fn padding(range: std::ops::RangeInclusive<u32>) -> Vec<u8> {
         .sample_iter(rand::rng())
         .take(len)
         .collect()
-}
-
-impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
-    type Error = std::io::Error;
-
-    fn encode(
-        &mut self,
-        item: &'_ SocksAddr,
-        buf: &mut BytesMut,
-    ) -> Result<(), Self::Error> {
-        const REQ_ID: VarInt = VarInt::from_u32(0x401);
-
-        let padding = padding(64..=512);
-        let padding_var = VarInt::from_u32(padding.len() as u32);
-
-        let addr = item.to_string().into_bytes();
-        let addr_var = VarInt::from_u32(addr.len() as u32);
-
-        buf.reserve(
-            var_size(REQ_ID)
-                + var_size(padding_var)
-                + var_size(addr_var)
-                + addr.len()
-                + padding.len(),
-        );
-
-        REQ_ID.encode(buf);
-
-        addr_var.encode(buf);
-        buf.put_slice(&addr);
-
-        padding_var.encode(buf);
-        buf.put_slice(&padding);
-
-        Ok(())
-    }
 }
 
 /// Compute the number of bytes needed to encode this value

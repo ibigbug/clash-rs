@@ -18,8 +18,9 @@ aws-lc-rs = [
     "watfaq-dns/aws-lc-rs",
     "rcgen/aws_lc_rs",
     "shadowquic?/aws-lc-rs",
-    "wind-quic?/aws-lc-rs",
+    "wind-quic/aws-lc-rs",
     "wind-tuic?/aws-lc-rs",
+    "wind-hysteria2/aws-lc-rs",
 ]
 ring = [
     "rustls/ring",
@@ -31,14 +32,15 @@ ring = [
     "watfaq-dns/ring",
     "rcgen/ring",
     "shadowquic?/ring",
-    "wind-quic?/ring",
+    "wind-quic/ring",
     "wind-tuic?/ring",
+    "wind-hysteria2/ring",
 ]
 
 # Protos
 shadowsocks = ["dep:shadowsocks", "dep:blake3"]
-tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn"]
-naive = ["dep:wind-naive", "dep:wind-core"]
+tuic = ["dep:wind-tuic"]
+naive = ["dep:wind-naive"]
 naive-dynamic = ["naive", "wind-naive/dynamic"]
 naive-static = ["naive", "wind-naive/static-link"]
 naive-download = ["naive", "wind-naive/download-static"]
@@ -195,15 +197,16 @@ tor-rtcompat = { version = "0.48", optional = true, default-features = false, fe
 
 
 # Keep all Wind crates on the same exact revision.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false, features = ["client", "decode", "quinn"] }
-wind-core = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", optional = true, default-features = false, features = ["client", "quinn"] }
+wind-core = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", default-features = false }
 # Cronet loads at runtime wherever the target supports it. Apple targets link the
 # static archive by default and only load a shared library with naive-dynamic;
 # Android links statically only when the naive-static feature is enabled.
-wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false }
-wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false, features = ["quinn"] }
-# Keep Wind's Quinn fork separate from the crates.io Quinn used by Hysteria2.
-wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", branch = "bbrv3", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", optional = true, default-features = false }
+wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", default-features = false, features = ["quinn"] }
+wind-hysteria2 = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", default-features = false, features = ["client"] }
+# The Hysteria 2 inbound and h3-quinn still use crates.io Quinn.
+wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", branch = "bbrv3", default-features = false, features = ["runtime-tokio"] }
 
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio"] }
 
@@ -260,8 +263,8 @@ moka = { version = "0.12", features = ["future"] }
 # quinn/tls.rs imports `quinn::outbound`, which only exists with `client`.
 # Without it, a build without the `tuic` feature (e.g. `cargo test -p
 # clash-lib`) fails to compile wind-tuic.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", default-features = false, features = ["server", "client", "quinn"] }
-wind-base = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78" }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6", default-features = false, features = ["server", "client", "quinn"] }
+wind-base = { git = "https://github.com/rust-proxy/wind", rev = "7b99d3de3177d373cd7d0b5020238cb6fc9458d6" }
 eyre = "0.6"
 
 [build-dependencies]

@@ -102,11 +102,6 @@ impl Drop for Handler {
 
 impl DialWithConnector for Handler {}
 
-type TuicTcpStream =
-    tokio::io::Join<wind_quic::quinn::QuinnRecv, wind_quic::quinn::QuinnSend>;
-
-impl crate::proxy::ProxyStream for TuicTcpStream {}
-
 #[async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {

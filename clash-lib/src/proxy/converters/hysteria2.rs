@@ -140,7 +140,9 @@ impl TryFrom<OutboundHysteria2> for Handler {
             ports: ports_gen,
             hop_interval,
             obfs,
-            up_down: value.up.zip(value.down),
+            up_down: value.up.or(value.down).map(|_| {
+                (value.up.unwrap_or_default(), value.down.unwrap_or_default())
+            }),
             ca_str: value.ca_str,
             cwnd: value.cwnd,
             udp_mtu: value.udp_mtu,
@@ -150,6 +152,27 @@ impl TryFrom<OutboundHysteria2> for Handler {
         };
 
         Ok(Handler::new(opts)?)
+    }
+}
+
+#[test]
+fn single_direction_bandwidth_is_validated() {
+    crate::setup_default_crypto_provider();
+    let base = OutboundHysteria2 {
+        name: "hy2".into(),
+        server: "localhost".into(),
+        port: 443,
+        password: "test".into(),
+        ..Default::default()
+    };
+    for (up, down) in [(Some(u64::MAX), None), (None, Some(u64::MAX))] {
+        let err = Handler::try_from(OutboundHysteria2 {
+            up,
+            down,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("bandwidth exceeds u64"));
     }
 }
 

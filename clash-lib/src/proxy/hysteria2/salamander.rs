@@ -10,7 +10,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::ready;
 use generic_array::typenum::U32;
 use quinn::{
-    AsyncUdpSocket, TokioRuntime,
+    AsyncUdpSocket,
     udp::{RecvMeta, Transmit},
 };
 type Blake2b256 = Blake2b<U32>;
@@ -65,16 +65,6 @@ pub struct Salamander {
 }
 
 impl Salamander {
-    pub fn new(socket: std::net::UdpSocket, key: Vec<u8>) -> std::io::Result<Self> {
-        use quinn::Runtime;
-        let inner = TokioRuntime.wrap_udp_socket(socket)?;
-
-        std::io::Result::Ok(Self {
-            inner,
-            obfs: SalamanderObfs::new(key),
-        })
-    }
-
     pub fn from_abstract(inner: Arc<dyn AsyncUdpSocket>, key: Vec<u8>) -> Self {
         Self {
             inner,
