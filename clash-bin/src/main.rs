@@ -304,7 +304,7 @@ fn main() -> anyhow::Result<()> {
              recommended to enable this if you are using clash verge."
         );
         if cli.directory.is_some() {
-            std::env::set_current_dir(&directory)?;
+            clash::change_working_dir(&directory)?;
         }
     }
 

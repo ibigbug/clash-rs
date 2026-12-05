@@ -27,7 +27,7 @@ use crate::{
 
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
 use thiserror::Error;
@@ -192,6 +192,20 @@ pub struct GlobalState {
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
+}
+
+/// Directory the process was launched from, if it has since moved elsewhere.
+static LAUNCH_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Change the working directory of the process. A restart returns to the
+/// original one, as relative command-line arguments refer to it.
+pub fn change_working_dir(dir: &Path) -> std::io::Result<()> {
+    let launch_dir = std::env::current_dir();
+    std::env::set_current_dir(dir)?;
+    if let Ok(launch_dir) = launch_dir {
+        LAUNCH_DIR.get_or_init(|| launch_dir);
+    }
+    Ok(())
 }
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
