@@ -12,6 +12,16 @@ pub async fn handle() -> impl IntoResponse {
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
+                // The arguments may contain paths relative to the launch
+                // directory. It can be gone or inaccessible by now, which does
+                // not matter if they are all absolute.
+                let working_dir = std::env::current_dir();
+                if let Some(dir) = crate::LAUNCH_DIR.get()
+                    && let Err(e) = std::env::set_current_dir(dir)
+                {
+                    tracing::warn!("cannot return to {}: {e}", dir.display());
+                }
+
                 #[cfg(unix)]
                 {
                     use tracing::info;
@@ -42,6 +52,11 @@ pub async fn handle() -> impl IntoResponse {
                             error!("Failed to restart: {}", e);
                         }
                     }
+                }
+
+                // Still running, so the restart failed.
+                if let Ok(dir) = working_dir {
+                    let _ = std::env::set_current_dir(dir);
                 }
             });
             Json(map).into_response()
