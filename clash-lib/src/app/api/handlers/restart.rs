@@ -148,7 +148,24 @@ pub(super) fn schedule(exec: PathBuf) -> bool {
     true
 }
 
+/// Like Mihomo, refuse to touch the executable of an application that embeds
+/// the library: it is not clash-rs.
+pub(super) fn embedded() -> Option<axum::response::Response> {
+    (!crate::is_standalone()).then(|| {
+        (
+            http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "message": "not available when clash-rs is embedded"
+            })),
+        )
+            .into_response()
+    })
+}
+
 pub async fn handle() -> impl IntoResponse {
+    if let Some(response) = embedded() {
+        return response;
+    }
     if super::upgrade::in_progress() {
         return (http::StatusCode::CONFLICT, "an upgrade is in progress")
             .into_response();

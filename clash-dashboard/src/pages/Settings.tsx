@@ -109,13 +109,15 @@ export function Settings() {
               <div className="text-[13px] font-mono text-white/80">v{data.version}</div>
               {upgradeMutation.data && (
                 <div className="text-[12px] text-white/80">
-                  {upgradeMutation.data.updated
-                    ? t('settings.updateDone', { version: upgradeMutation.data.version })
-                    : t('settings.updateCurrent')}
+                  {t('settings.updateDone', { version: upgradeMutation.data.version })}
                 </div>
               )}
               {upgradeMutation.error && (
-                <div className="text-[12px] text-white/80 break-words">{upgradeMutation.error.message}</div>
+                <div className="text-[12px] text-white/80 break-words">
+                  {upgradeMutation.error.message.includes('already using latest version')
+                    ? t('settings.updateCurrent')
+                    : upgradeMutation.error.message}
+                </div>
               )}
             </>
           ) : (

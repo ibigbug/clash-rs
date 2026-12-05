@@ -6,7 +6,11 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Query, State},
+    response::IntoResponse,
+};
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +31,12 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 static IN_PROGRESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Deserialize)]
+pub struct UpgradeQuery {
+    channel: Option<String>,
+    force: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
@@ -40,7 +50,32 @@ struct Asset {
 }
 
 /// Replace the running binary with the latest stable release and restart.
-pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Requests and responses follow Mihomo's `POST /upgrade`, as clients such as
+/// Clash Verge rely on them.
+pub async fn handle(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<UpgradeQuery>,
+) -> impl IntoResponse {
+    if let Some(response) = restart::embedded() {
+        return response;
+    }
+    match query
+        .channel
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("" | "auto" | "release") => {}
+        Some(channel) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"message": format!("unsupported channel '{channel}'")})),
+            )
+                .into_response();
+        }
+    }
+    // Reinstalls the latest release even when it is not newer.
+    let force = query.force.as_deref() == Some("true");
     let Ok(guard) = IN_PROGRESS.try_lock() else {
         return conflict("an upgrade is already in progress");
     };
@@ -53,7 +88,7 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let client = state.components.read().unwrap().geo_client.clone();
     // A separate task, so that closing the page does not abort the upgrade.
     let task = tokio::spawn(async move {
-        let result = upgrade(&client).await;
+        let result = upgrade(&client, force).await;
         drop(guard);
         result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
     });
@@ -63,12 +98,15 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(json!({"status": "ok", "updated": true, "version": version}))
                 .into_response()
         }
-        Ok(None) => Json(json!({
-            "status": "ok",
-            "updated": false,
-            "version": env!("CLASH_VERSION_OVERRIDE"),
-        }))
-        .into_response(),
+        // Mihomo reports this as an error, with this exact message.
+        Ok(None) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": format!(
+                "update error: already using latest version {}",
+                env!("CLASH_VERSION_OVERRIDE")
+            )})),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"message": format!("{e:#}")})),
@@ -86,7 +124,10 @@ pub(super) fn in_progress() -> bool {
     IN_PROGRESS.try_lock().is_err()
 }
 
-async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
+async fn upgrade(
+    client: &HttpClient,
+    force: bool,
+) -> anyhow::Result<Option<String>> {
     let metadata = tokio::time::timeout(
         CHECK_TIMEOUT,
         download_to_temp(LATEST_RELEASE, &std::env::temp_dir(), client),
@@ -98,7 +139,7 @@ async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
         .context("unexpected release metadata")?;
 
     let version = release.tag_name.trim_start_matches('v');
-    if !is_newer(version, env!("CARGO_PKG_VERSION"))? {
+    if !force && !is_newer(version, env!("CARGO_PKG_VERSION"))? {
         return Ok(None);
     }
 
