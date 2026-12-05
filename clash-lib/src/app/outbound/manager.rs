@@ -1073,10 +1073,11 @@ impl OutboundManager {
                     .unwrap_or_else(|| {
                         "http://www.gstatic.com/generate_204".to_string()
                     }),
-                health_check
-                    .as_ref()
-                    .and_then(|h| h.interval)
-                    .unwrap_or(300),
+                match &health_check {
+                    // An interval of 0 turns automatic checks off.
+                    Some(h) if h.enable == Some(false) => 0,
+                    h => h.as_ref().and_then(|h| h.interval).unwrap_or(300),
+                },
                 health_check.as_ref().and_then(|h| h.lazy).unwrap_or(true),
                 proxy_manager.clone(),
             );
@@ -1276,5 +1277,41 @@ mod tests {
 
         let not_found = mgr.get_outbound("non-existent-node").await;
         assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_health_check_honors_enable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider.yaml"),
+            "proxies: [{name: a, type: socks5, server: 127.0.0.1, port: 1}]",
+        )
+        .unwrap();
+
+        for enable in [true, false] {
+            let resolver = Arc::new(MockClashResolver::new());
+            let proxy_manager = ProxyManager::new(resolver.clone(), None);
+            let provider = serde_yaml::from_str::<HashMap<String, _>>(&format!(
+                "{{name: p, type: file, path: provider.yaml, health-check: \
+                 {{enable: {enable}, interval: 300}}}}"
+            ))
+            .unwrap();
+            let _manager = OutboundManager::new_with_proxy_manager(
+                vec![],
+                vec![],
+                HashMap::from([("p".to_owned(), provider.try_into().unwrap())]),
+                vec![],
+                resolver,
+                ThreadSafeCacheFile::new("", false),
+                dir.path().to_str().unwrap().to_owned(),
+                proxy_manager.clone(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(proxy_manager.check_round() > 0, enable);
+        }
     }
 }

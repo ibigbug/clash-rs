@@ -152,9 +152,11 @@ impl ProxySetProvider {
                         inner.proxies.clone_from(&input);
                     }
                     hc.update(input).await;
-                    tokio::spawn(async move {
-                        hc.check(false).await;
-                    });
+                    if hc.auto() {
+                        tokio::spawn(async move {
+                            hc.check(false).await;
+                        });
+                    }
                 })
             },
         );
