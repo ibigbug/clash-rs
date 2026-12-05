@@ -279,6 +279,19 @@ mod tests {
     }
 
     #[test]
+    fn mihomo_profile_accepts_disabled_ipv4_fake_ip_pool() {
+        let tun = parsed("enable: true, stack: mixed").gateway;
+        let no_pool = Config::Str(
+            "tun: {enable: true, stack: mixed}\ndns: {fake-ip-range: ''}".into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        assert_eq!(tun.prefix_len(), 30);
+        assert_eq!(no_pool.gateway.to_string(), "198.18.0.1/24");
+    }
+
+    #[test]
     fn verge_dialog_defaults_and_variants() {
         let yaml = include_str!("../../../../tests/data/config/verge-tun.yaml");
         for (stack, mode) in [
@@ -291,7 +304,9 @@ mod tests {
                 .replace("stack: mips", &format!("stack: {stack}"))
                 .replace("dns-mode: ''", &format!("dns-mode: '{mode}'"));
             let cfg = def::check_unknown_fields(&yaml).unwrap();
-            let tun = convert(cfg.tun, cfg.ipv6, "198.19.0.1/16").unwrap();
+            let tun =
+                convert(cfg.tun, cfg.ipv6, Some("198.19.0.1/16".parse().unwrap()))
+                    .unwrap();
             assert!(tun.enable && tun.route_all);
             assert_eq!(tun.mtu, Some(1500));
             assert_eq!(tun.device_id, "Mihomo");
