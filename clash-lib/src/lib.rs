@@ -380,9 +380,7 @@ async fn start_with_overrides(
     #[cfg(feature = "tun")]
     {
         let activation = components.tun_runner.start().await;
-        components
-            .stop_statistics_on_failed_activation(activation)
-            .await?;
+        components.stop_on_failed_activation(activation).await?;
     }
     components.apply_runtime_settings().await;
 
@@ -488,9 +486,8 @@ async fn start_with_overrides(
                 Ok::<(), Error>(())
             }
             .await;
-            if let Err(e) = new_components
-                .stop_statistics_on_failed_activation(activation)
-                .await
+            if let Err(e) =
+                new_components.stop_on_failed_activation(activation).await
             {
                 #[cfg(feature = "tun")]
                 previous_tun
@@ -565,12 +562,9 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
-    async fn stop_statistics_on_failed_activation(
-        &self,
-        activation: Result<()>,
-    ) -> Result<()> {
+    async fn stop_on_failed_activation(&self, activation: Result<()>) -> Result<()> {
         if activation.is_err() {
-            self.statistics_manager.stop().await;
+            self.stop_listeners().await;
         }
         activation
     }
@@ -902,15 +896,36 @@ mod tests {
 
     #[cfg(feature = "tun")]
     #[tokio::test(start_paused = true)]
-    async fn failed_tun_activation_preserves_settings_and_stops_statistics() {
+    async fn failed_tun_activation_preserves_settings_and_releases_resources() {
+        use std::net::TcpListener;
+
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let provider_path = cwd.path().join("inbound-provider.yaml");
+        std::fs::write(
+            &provider_path,
+            format!(
+                "listeners:\n  - {{name: candidate-socks, type: socks, listen: \
+                 127.0.0.1, port: {}}}\n",
+                addr.port(),
+            ),
+        )
+        .unwrap();
         let old = crate::proxy::anytls::duplex_buffer_size();
         let candidate = old + 19;
-        let mut config = Config::Str(format!(
-            "tun: {{enable: false, device: 'invalid://test'}}\nexperimental: \
-             {{anytls-duplex-buffer-size: {candidate}}}"
-        ))
+        let mut config = Config::Str(
+            serde_json::json!({
+                "tun": {"enable": false, "device": "invalid://test"},
+                "experimental": {"anytls-duplex-buffer-size": candidate},
+                "inbound-providers": {
+                    "candidate": {"type": "file", "path": provider_path}
+                }
+            })
+            .to_string(),
+        )
         .try_parse()
         .unwrap();
         // Exercise activation after profile validation has completed.
@@ -919,15 +934,31 @@ mod tests {
             super::create_components(cwd.path().into(), "cache.db", config, None)
                 .await
                 .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpListener::bind(addr) {
+                    Ok(probe) => drop(probe),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
+                    Err(e) => panic!("could not probe candidate listener: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the candidate provider never bound its port");
         let statistics = std::sync::Arc::downgrade(&components.statistics_manager);
         let activation = components.tun_runner.start().await;
         assert!(
             components
-                .stop_statistics_on_failed_activation(activation)
+                .stop_on_failed_activation(activation)
                 .await
                 .is_err()
         );
         assert_eq!(crate::proxy::anytls::duplex_buffer_size(), old);
+        assert!(
+            TcpListener::bind(addr).is_ok(),
+            "the discarded provider listener still owns its port"
+        );
 
         drop(components);
         tokio::time::timeout(Duration::from_secs(2), async {

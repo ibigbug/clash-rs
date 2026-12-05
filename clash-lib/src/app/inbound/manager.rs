@@ -205,6 +205,9 @@ impl InboundManager {
 
                 Box::pin(async move {
                     let mut provider_handles_guard = provider_handles.write().await;
+                    if cancellation_token.is_cancelled() {
+                        return;
+                    }
                     let mut old_handles = provider_handles_guard
                         .remove(&provider_name)
                         .unwrap_or_default();
