@@ -9,7 +9,9 @@ use crate::{
         dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
-        net::{get_outbound_interface, set_net_config},
+        net::{
+            OutboundInterface, SocketMark, get_outbound_interface, set_net_config,
+        },
         outbound::manager::OutboundManager,
         profile,
         remote_content_manager::ProxyManager,
@@ -21,7 +23,6 @@ use crate::{
         http::{HttpClient, new_http_client},
     },
     config::{InternalConfig, def, internal::proxy::OutboundProxy},
-    proxy::anytls,
     runner::Runner,
 };
 
@@ -195,9 +196,6 @@ enum ConfigCommand {
 }
 
 pub struct GlobalState {
-    #[cfg(feature = "tun")]
-    tunnel_runner: ArcRunner,
-    dns_listener: ArcRunner,
     reload_tx: mpsc::Sender<ConfigCommand>,
     cwd: String,
     /// Path to the config file used at startup. Used by the dashboard "Reload"
@@ -415,14 +413,18 @@ async fn start_with_overrides(
     let components =
         create_components(cwd.clone(), cache_name, config, None).await?;
 
+    #[cfg(feature = "tun")]
+    {
+        let activation = components.tun_runner.start().await;
+        components.stop_on_failed_activation(activation).await?;
+    }
+    components.apply_runtime_settings().await;
+
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let restart = Arc::new(tokio::sync::Notify::new());
     let handle_sigterm = HANDLE_SIGTERM.load(std::sync::atomic::Ordering::Relaxed);
 
     let global_state = Arc::new(Mutex::new(GlobalState {
-        #[cfg(feature = "tun")]
-        tunnel_runner: components.tun_runner.clone(),
-        dns_listener: components.dns_listener.clone(),
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
@@ -444,17 +446,7 @@ async fn start_with_overrides(
     // initialized before it can be initialized. start it manually.
     api_runner.run_async();
 
-    {
-        let mut g = global_state.lock().await;
-        let c = shared_components.read().unwrap();
-        #[cfg(feature = "tun")]
-        {
-            g.tunnel_runner = c.tun_runner.clone();
-        }
-        g.dns_listener = c.dns_listener.clone();
-    }
-
-    shared_components.read().unwrap().start_all();
+    shared_components.read().unwrap().start_listeners();
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
@@ -504,8 +496,15 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
-            // May download providers for a while. Nothing is started yet, so
-            // shutting down can drop it.
+            #[cfg(feature = "tun")]
+            let tun_reload = tun::TunReload::before_bootstrap(
+                &old_components.tun_runner,
+                config.tun.enable,
+            )
+            .await;
+            // May download providers for a while. Nothing new is started yet,
+            // so shutting down can drop it; the main loop stops the previous
+            // components, including a TUN suspended above.
             let created = tokio::select! {
                 biased;
                 () = reload_token.cancelled() => break,
@@ -519,39 +518,43 @@ async fn start_with_overrides(
             let new_components = match created {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
+                    #[cfg(feature = "tun")]
+                    tun_reload.bootstrap_failed().await;
                     error!("failed to reload config: {}", e);
                     let _ = done.send(Err(e));
                     continue;
                 }
             };
 
-            // An embedded runtime can leave logging entirely to its host.
-            if logging::manages_log_level()
-                && let Err(e) = logging::set_log_level(log_level)
+            #[cfg(feature = "tun")]
+            let previous_tun = tun_reload.suspend().await;
+            let activation = async {
+                #[cfg(feature = "tun")]
+                previous_tun
+                    .start_replacement(&new_components.tun_runner)
+                    .await?;
+                if logging::manages_log_level() {
+                    logging::set_log_level(log_level)?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(e) =
+                new_components.stop_on_failed_activation(activation).await
             {
-                error!("failed to reload log filter: {e}");
-                let _ = done.send(Err(e.into()));
+                #[cfg(feature = "tun")]
+                previous_tun
+                    .activation_failed(&new_components.tun_runner)
+                    .await;
+                error!("failed to activate reloaded config: {e}");
+                let _ = done.send(Err(e));
                 continue;
             }
-
-            old_components.stop_all().await;
-            // Shutting down meanwhile: do not start what is about to be
-            // stopped. The main loop stops the old components (a no-op now).
-            if reload_token.is_cancelled() {
-                let _ = done.send(Err(Error::Operation("shutting down".into())));
-                break;
-            }
-            new_components.start_all();
+            old_components.stop_listeners().await;
+            new_components.apply_runtime_settings().await;
+            new_components.start_listeners();
             tokio::task::yield_now().await;
             *shared_components.write().unwrap() = new_components.clone();
-            {
-                let mut g = global_state.lock().await;
-                #[cfg(feature = "tun")]
-                {
-                    g.tunnel_runner = new_components.tun_runner.clone();
-                }
-                g.dns_listener = new_components.dns_listener.clone();
-            }
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");
@@ -597,7 +600,9 @@ async fn start_with_overrides(
         // Bounded: a reload still downloading is dropped.
         let _ = reload_task.await;
         let components = final_components.read().unwrap().clone();
-        components.stop_all().await;
+        #[cfg(feature = "tun")]
+        components.tun_runner.stop().await;
+        components.stop_listeners().await;
     };
     tokio::select! {
         // A signal that comes with the end of clean-up still means: exit.
@@ -666,7 +671,10 @@ pub struct RuntimeComponents {
     pub statistics_manager: Arc<StatisticsManager>,
 
     #[cfg(feature = "tun")]
-    pub tun_runner: ArcRunner,
+    tun_runner: tun::TunRunner,
+    default_interface: Option<OutboundInterface>,
+    tun_mark: Option<SocketMark>,
+    experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
     pub dns_listen: DNSListenAddr,
@@ -674,6 +682,13 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
+    async fn stop_on_failed_activation(&self, activation: Result<()>) -> Result<()> {
+        if activation.is_err() {
+            self.stop_listeners().await;
+        }
+        activation
+    }
+
     async fn update_geo(&self) -> anyhow::Result<()> {
         if self.geo_databases.is_configured() {
             self.geo_databases.update(&self.geo_client).await?;
@@ -682,19 +697,31 @@ impl RuntimeComponents {
         Ok(())
     }
 
-    pub fn start_all(&self) {
-        #[cfg(feature = "tun")]
-        self.tun_runner.run_async();
+    async fn apply_runtime_settings(&self) {
+        use crate::proxy::anytls;
+        let settings = &self.experimental;
+        crate::app::dispatcher::set_closed_flows_cap(
+            settings
+                .closed_flows_cap
+                .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP),
+        );
+        anytls::set_buffer_config(
+            settings
+                .anytls_duplex_buffer_size
+                .unwrap_or(anytls::DEFAULT_DUPLEX_BUFFER_SIZE),
+            settings
+                .anytls_relay_buffer_size
+                .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
+        );
+        set_net_config(self.default_interface.clone(), self.tun_mark).await;
+    }
+
+    fn start_listeners(&self) {
         self.dns_listener.run_async();
         self.inbound_manager.run_async();
     }
 
-    pub async fn stop_all(&self) {
-        #[cfg(feature = "tun")]
-        {
-            self.tun_runner.shutdown();
-            let _ = self.tun_runner.join().await;
-        }
+    async fn stop_listeners(&self) {
         self.dns_listener.shutdown();
         let _ = self.dns_listener.join().await;
         self.inbound_manager.shutdown();
@@ -920,26 +947,6 @@ async fn create_components(
         config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
     ));
 
-    let closed_flows_cap = config
-        .experimental
-        .as_ref()
-        .and_then(|e| e.closed_flows_cap)
-        .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP);
-    crate::app::dispatcher::set_closed_flows_cap(closed_flows_cap);
-
-    // Set AnyTLS buffer sizes from experimental config (or reset to defaults)
-    let duplex = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_duplex_buffer_size)
-        .unwrap_or(anytls::DEFAULT_DUPLEX_BUFFER_SIZE);
-    let relay = config
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.anytls_relay_buffer_size)
-        .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE);
-    anytls::set_buffer_config(duplex, relay);
-
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));
 
@@ -968,13 +975,12 @@ async fn create_components(
     #[cfg(feature = "tun")]
     debug!("initializing tun runner");
     #[cfg(feature = "tun")]
-    let tun_runner: ArcRunner = Arc::new(tun::TunRunner::new(
+    let tun_runner = tun::TunRunner::new(
         config.tun,
         default_interface.clone(),
         dispatcher.clone(),
         dns_resolver.clone(),
-        Some(cancellation_token.child_token()),
-    )?);
+    );
 
     debug!("initializing dns listener");
     let dns_listener: ArcRunner = Arc::new(dns::DnsRunner::new(
@@ -985,10 +991,10 @@ async fn create_components(
         Some(cancellation_token.child_token()),
     ));
 
-    // Publish the process defaults only once the replacement is usable.
-    set_net_config(default_interface, tun_mark).await;
     info!("all components initialized");
     Ok(RuntimeComponents {
+        default_interface,
+        tun_mark,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
@@ -1000,6 +1006,7 @@ async fn create_components(
         inbound_manager,
         #[cfg(feature = "tun")]
         tun_runner,
+        experimental: config.experimental.unwrap_or_default(),
         dns_listener,
         dns_listen,
         dns_enabled: dns_enable,
@@ -1012,6 +1019,82 @@ mod tests {
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(start_paused = true)]
+    async fn failed_tun_activation_preserves_settings_and_releases_resources() {
+        use std::net::TcpListener;
+
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let provider_path = cwd.path().join("inbound-provider.yaml");
+        std::fs::write(
+            &provider_path,
+            format!(
+                "listeners:\n  - {{name: candidate-socks, type: socks, listen: \
+                 127.0.0.1, port: {}}}\n",
+                addr.port(),
+            ),
+        )
+        .unwrap();
+        let old = crate::proxy::anytls::duplex_buffer_size();
+        let candidate = old + 19;
+        let mut config = Config::Str(
+            serde_json::json!({
+                "tun": {"enable": false, "device": "invalid://test"},
+                "experimental": {"anytls-duplex-buffer-size": candidate},
+                "inbound-providers": {
+                    "candidate": {"type": "file", "path": provider_path}
+                }
+            })
+            .to_string(),
+        )
+        .try_parse()
+        .unwrap();
+        // Exercise activation after profile validation has completed.
+        config.tun.enable = true;
+        let components =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await
+                .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpListener::bind(addr) {
+                    Ok(probe) => drop(probe),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
+                    Err(e) => panic!("could not probe candidate listener: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the candidate provider never bound its port");
+        let statistics = std::sync::Arc::downgrade(&components.statistics_manager);
+        let activation = components.tun_runner.start().await;
+        assert!(
+            components
+                .stop_on_failed_activation(activation)
+                .await
+                .is_err()
+        );
+        assert_eq!(crate::proxy::anytls::duplex_buffer_size(), old);
+        assert!(
+            TcpListener::bind(addr).is_ok(),
+            "the discarded provider listener still owns its port"
+        );
+
+        drop(components);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while statistics.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the discarded statistics manager still has an owner");
+    }
 
     #[test]
     fn tun_resolves_outbound_interface_by_name_and_address() {

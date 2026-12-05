@@ -10,18 +10,22 @@
 //! ```
 //!
 //! When any loop ends or the runner is cancelled, the runner drops the other
-//! loops, including the UDP forwarding session, closes the device and removes
-//! the routes it added. Accepted TCP streams run in separate tasks until their
-//! own I/O ends. [`Runner::join`] waits for all of that, so a caller about to
-//! exit or restart the process leaves no routes behind.
+//! loops, including the UDP forwarding session. Accepted TCP streams run in
+//! separate tasks until their own I/O ends.
+//!
+//! A disabled runner does nothing. A stopped runner opens and configures the
+//! device before spawning forwarding. Stop signals and joins the task, then
+//! cleans up routes. A finished task takes the same path before restart.
+//! Forwarding owns named devices. On Unix the runner retains an external fd
+//! across stops and shares the device if the next profile names the same fd.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
-use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, future::BoxFuture};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -35,16 +39,60 @@ use crate::{
         datagram::handle_inbound_datagram, device::open_device, routes,
         stream::handle_inbound_stream,
     },
-    runner::Runner,
 };
+
+struct ForwardingTask {
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<Result<(), Error>>,
+}
+
+enum TunState {
+    Disabled,
+    Stopped,
+    Forwarding(ForwardingTask),
+    Stopping(ForwardingTask),
+}
+
+impl TunState {
+    async fn stop(&mut self, cfg: &TunConfig) {
+        *self = match std::mem::replace(self, Self::Stopped) {
+            Self::Forwarding(task) => {
+                task.cancel.cancel();
+                Self::Stopping(task)
+            }
+            state => state,
+        };
+        if let Self::Stopping(ForwardingTask { task, .. }) = self {
+            if let Err(e) = task.await {
+                error!("TUN task failed: {e}");
+            }
+            *self = Self::Stopped;
+            // Route commands block, and may hang.
+            let cfg = cfg.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
+                    error!("failed to clean up routes: {e}");
+                }
+                // Wintun removes the adapter in the background. Opening the
+                // same name before it is gone would reuse the dying adapter.
+                #[cfg(windows)]
+                super::device::wait_until_removed(&cfg);
+            });
+            if let Err(e) = cleanup.await {
+                error!("failed to clean up routes: {e}");
+            }
+        }
+    }
+}
 
 pub struct TunRunner {
     cfg: TunConfig,
     default_interface: Option<OutboundInterface>,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
-    cancellation_token: CancellationToken,
-    task: Mutex<Option<tokio::task::JoinHandle<Result<(), Error>>>>,
+    state: tokio::sync::Mutex<TunState>,
+    #[cfg(unix)]
+    retained_fd: std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
 }
 
 impl TunRunner {
@@ -53,89 +101,155 @@ impl TunRunner {
         default_interface: Option<OutboundInterface>,
         dispatcher: Arc<Dispatcher>,
         resolver: ThreadSafeDNSResolver,
-        cancellation_token: Option<CancellationToken>,
-    ) -> Result<TunRunner, Error> {
-        Ok(Self {
+    ) -> Self {
+        let state = if cfg.enable {
+            TunState::Stopped
+        } else {
+            TunState::Disabled
+        };
+        Self {
             cfg,
             default_interface,
             dispatcher,
             resolver,
-            cancellation_token: cancellation_token.unwrap_or_default(),
-            task: Mutex::new(None),
-        })
-    }
-}
-
-impl Runner for TunRunner {
-    fn run_async(&self) {
-        if !self.cfg.enable {
-            info!("tun is disabled, skipping");
-            return;
+            state: tokio::sync::Mutex::new(state),
+            #[cfg(unix)]
+            retained_fd: Default::default(),
         }
+    }
 
+    pub(crate) async fn start(&self) -> Result<(), Error> {
+        self.start_after(None).await
+    }
+
+    async fn start_after(
+        &self,
+        _previous: Option<&SuspendedTun<'_>>,
+    ) -> Result<(), Error> {
+        let mut state = self.state.lock().await;
+        match &*state {
+            TunState::Disabled => return Ok(()),
+            TunState::Forwarding(task) if !task.task.is_finished() => {
+                return Ok(());
+            }
+            TunState::Forwarding(_) | TunState::Stopping(_) => {
+                state.stop(&self.cfg).await;
+            }
+            TunState::Stopped => {}
+        }
+        let device = open_device(
+            &self.cfg,
+            #[cfg(unix)]
+            &self.retained_fd,
+            #[cfg(unix)]
+            _previous.and_then(|previous| previous.0.retained_fd.get()),
+        )
+        .await
+        .inspect_err(log_init_error)?;
         if let Some(requested) = self.cfg.stack {
             info!(
                 "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
             );
         }
-        let task = tokio::spawn(run(
+        let cancel = CancellationToken::new();
+        let runner = run(
+            device,
             self.cfg.clone(),
             self.default_interface.clone(),
             self.dispatcher.clone(),
             self.resolver.clone(),
-            self.cancellation_token.clone(),
-        ));
-        *self.task.lock().unwrap() = Some(task);
+            cancel.clone(),
+        );
+        let task = tokio::spawn(runner);
+        *state = TunState::Forwarding(ForwardingTask { cancel, task });
+        Ok(())
     }
 
-    fn shutdown(&self) {
-        info!("shutting down tun runner");
-        self.cancellation_token.cancel();
+    pub(crate) async fn stop(&self) {
+        self.state.lock().await.stop(&self.cfg).await;
     }
+}
 
-    /// Wait until the device is closed and its routes are removed.
-    fn join(&self) -> BoxFuture<'_, Result<(), Error>> {
-        let task = self.task.lock().unwrap().take();
-        async move {
-            match task {
-                // Its result was already logged.
-                Some(task) => task.await.map(drop).map_err(|e| {
-                    Error::Operation(format!("tun runner task failed: {e}"))
-                }),
-                None => Ok(()),
-            }
+/// The previous TUN normally keeps forwarding through bootstrap. Disabling TUN
+/// on Windows releases Wintun before DNS bootstrap. A failed activation stops
+/// the replacement before restoring the previous runner.
+pub(crate) enum TunReload<'a> {
+    Pending(&'a TunRunner),
+    Suspended(SuspendedTun<'a>),
+}
+
+impl<'a> TunReload<'a> {
+    pub(crate) async fn before_bootstrap(
+        previous: &'a TunRunner,
+        enable_tun: bool,
+    ) -> Self {
+        if cfg!(windows) && !enable_tun {
+            previous.stop().await;
+            Self::Suspended(SuspendedTun(previous))
+        } else {
+            Self::Pending(previous)
         }
-        .boxed()
+    }
+
+    pub(crate) async fn bootstrap_failed(self) {
+        if let Self::Suspended(previous) = self {
+            previous.restore().await;
+        }
+    }
+
+    pub(crate) async fn suspend(self) -> SuspendedTun<'a> {
+        match self {
+            Self::Pending(previous) => {
+                previous.stop().await;
+                SuspendedTun(previous)
+            }
+            Self::Suspended(previous) => previous,
+        }
+    }
+}
+
+pub(crate) struct SuspendedTun<'a>(&'a TunRunner);
+
+impl SuspendedTun<'_> {
+    pub(crate) async fn start_replacement(
+        &self,
+        next: &TunRunner,
+    ) -> Result<(), Error> {
+        next.start_after(Some(self)).await
+    }
+
+    pub(crate) async fn activation_failed(self, next: &TunRunner) {
+        next.stop().await;
+        self.restore().await;
+    }
+
+    async fn restore(self) {
+        if let Err(e) = self.0.start().await {
+            error!("failed to restore previous TUN: {e}");
+        }
     }
 }
 
 async fn run(
+    device: Arc<tun_rs::AsyncDevice>,
     cfg: TunConfig,
     default_interface: Option<OutboundInterface>,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    // Stopped before it got going: nothing to set up only to tear it down.
-    if cancellation_token.is_cancelled() {
-        return Ok(());
-    }
-    let (device, created) = open_device(&cfg).await.inspect_err(log_init_error)?;
     let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
 
+    #[cfg(windows)]
+    let closing_device = device.clone();
     let framed = tun_rs::async_framed::DeviceFramed::new(
         device,
         tun_rs::async_framed::BytesCodec::new(),
     );
-    let (tun_sink, tun_stream) = framed.split::<Bytes>();
+    let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
     let (stack_sink, stack_stream) = stack.split();
 
     let res = tokio::select! {
-        biased;
-        () = cancellation_token.cancelled() => {
-            info!("tun stop signal received");
-            Ok(())
-        }
         e = stack_to_tun(stack_stream, tun_sink) => Err(e),
         e = tun_to_stack(tun_stream, stack_sink) => Err(e),
         e = accept_tcp(
@@ -152,28 +266,20 @@ async fn run(
             cfg.so_mark,
             cfg.dns_hijack,
         ) => Err(stopped("UDP handler")),
+        () = cancellation_token.cancelled() => {
+            info!("tun stop signal received");
+            Ok(())
+        }
     };
+
+    #[cfg(windows)]
+    if let Err(e) = super::device::close_device(&closing_device).await {
+        error!("failed to close TUN device: {e}");
+    }
 
     match &res {
         Ok(()) => info!("tun runner exited"),
         Err(e) => error!("tun runner error: {}", e),
-    }
-
-    if created {
-        // The device (dropped with the loops above) is closed first, which
-        // takes the routes through it along.
-        let cleanup = tokio::task::spawn_blocking(move || {
-            if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
-                error!("failed to clean up routes: {}", e);
-            }
-            // Wintun removes the adapter in the background. Opening the same
-            // name before it is gone would reuse the dying adapter.
-            #[cfg(windows)]
-            crate::proxy::tun::device::wait_until_removed(&cfg);
-        });
-        if let Err(e) = cleanup.await {
-            error!("failed to clean up routes: {}", e);
-        }
     }
     res
 }
@@ -340,4 +446,121 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     )
+}
+
+#[cfg(test)]
+async fn invalid_tun_runner() -> TunRunner {
+    crate::setup_default_crypto_provider();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut cfg =
+        crate::Config::Str("tun: {enable: false, device: 'invalid://test'}".into())
+            .try_parse()
+            .unwrap();
+    // Exercise activation after profile validation has completed.
+    cfg.tun.enable = true;
+    crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+        .await
+        .unwrap()
+        .tun_runner
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn finished_tun_task_is_reopened() {
+    let runner = invalid_tun_runner().await;
+    let task = tokio::spawn(async { Ok(()) });
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
+        cancel: CancellationToken::new(),
+        task,
+    });
+    assert!(
+        runner.start().await.is_err(),
+        "must attempt to open the configured device"
+    );
+    assert!(matches!(*runner.state.lock().await, TunState::Stopped));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn interrupted_tun_stop_is_completed_before_reopening() {
+    let runner = invalid_tun_runner().await;
+    let cancel = CancellationToken::new();
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async {
+        wait_for_release.await.unwrap();
+        Ok(())
+    });
+    *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
+        cancel: cancel.clone(),
+        task,
+    });
+
+    {
+        let mut stop = std::pin::pin!(runner.stop());
+        assert!(futures::poll!(&mut stop).is_pending());
+    }
+    assert!(cancel.is_cancelled());
+    assert!(matches!(*runner.state.lock().await, TunState::Stopping(_)));
+
+    let mut restart = std::pin::pin!(runner.start());
+    assert!(futures::poll!(&mut restart).is_pending());
+    release.send(()).unwrap();
+    assert!(
+        restart.await.is_err(),
+        "must reopen the device after joining"
+    );
+    assert!(matches!(*runner.state.lock().await, TunState::Stopped));
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[tokio::test]
+#[ignore = "requires a disposable Linux network namespace with /dev/net/tun"]
+async fn external_fd_survives_runner_restart() {
+    use std::os::fd::IntoRawFd;
+    crate::setup_default_crypto_provider();
+    let fd = tun_rs::DeviceBuilder::new()
+        .name("reloadfd0")
+        .build_sync()
+        .unwrap()
+        .into_raw_fd();
+    let present = || {
+        std::fs::read_to_string("/proc/self/net/dev")
+            .unwrap()
+            .lines()
+            .any(|line| line.trim_start().starts_with("reloadfd0:"))
+    };
+    assert!(present());
+    let cwd = tempfile::tempdir().unwrap();
+    let make_runner = async || {
+        let cfg = crate::Config::Str(format!(
+            "tun: {{enable: true, device: 'fd://{fd}'}}"
+        ))
+        .try_parse()
+        .unwrap();
+        crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+            .await
+            .unwrap()
+            .tun_runner
+    };
+    let runner = make_runner().await;
+    runner.start().await.unwrap();
+    runner.stop().await;
+    assert!(present(), "runner dropped the external TUN before restart");
+    runner.start().await.unwrap();
+    let next = make_runner().await;
+    let reload = TunReload::before_bootstrap(&runner, true).await;
+    let previous = reload.suspend().await;
+    previous.start_replacement(&next).await.unwrap();
+    assert!(Arc::ptr_eq(
+        runner.retained_fd.get().unwrap(),
+        next.retained_fd.get().unwrap(),
+    ));
+    drop(runner);
+    assert!(present());
+    next.stop().await;
+    drop(next);
+    assert!(!present());
 }
