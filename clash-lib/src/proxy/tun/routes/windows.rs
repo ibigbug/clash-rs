@@ -250,6 +250,7 @@ fn dns_server_v4(
         };
         let ip = *target.ip();
         (target.port() == 53
+            && !ip.is_unspecified()
             && !ip.is_loopback()
             && !ip.is_multicast()
             && !ip.is_broadcast()
@@ -468,14 +469,18 @@ mod tests {
     #[test]
     fn adapter_dns_skips_servers_routed_over_another_interface() {
         let cfg = crate::Config::Str(
-            "tun: {dns-hijack: ['192.168.1.1:53', '1.1.1.1:53', '9.9.9.9:53']}"
+            "tun: {dns-hijack: ['any:53', '192.168.1.1:53', '1.1.1.1:53', \
+             '9.9.9.9:53']}"
                 .into(),
         )
         .try_parse_strict()
         .unwrap()
         .tun;
         let reachable = Ipv4Addr::new(9, 9, 9, 9);
-        assert_eq!(dns_server_v4(&cfg, |ip| ip == reachable), Some(reachable));
+        assert_eq!(
+            dns_server_v4(&cfg, |ip| ip == reachable || ip.is_unspecified()),
+            Some(reachable)
+        );
         assert_eq!(dns_server_v4(&cfg, |_| false), None);
     }
 
