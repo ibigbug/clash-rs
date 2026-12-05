@@ -1,4 +1,6 @@
 mod socket_mark;
+#[cfg(windows)]
+mod windows_route;
 pub use socket_mark::SocketMark;
 
 use network_interface::{
@@ -143,6 +145,16 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
+
+    #[cfg(windows)]
+    if let Some(outbound) = windows_route::default_interface() {
+        trace!(
+            "found Windows default outbound interface: {:?}, took: {}ms",
+            outbound,
+            now.elapsed().as_millis()
+        );
+        return Some(outbound);
+    }
 
     let mut all_outbounds = network_interface::NetworkInterface::show()
         .ok()?
