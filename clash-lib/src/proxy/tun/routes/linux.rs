@@ -44,19 +44,47 @@ struct PolicyEntry<'a> {
     args: &'a [&'a str],
 }
 
+/// Protocol id our rules are tagged with, so that they can be told apart from
+/// identical rules of other programs (wg-quick adds the same
+/// `suppress_prefixlength` rule) and found again after a crash. Not one of the
+/// ids in iproute2's `rt_protos`.
+const RULE_PROTOCOL: &str = "236";
+
+/// Whether `ip rule` takes `protocol` (iproute2 4.17 and later). Without it
+/// rules are not tagged, and leftovers from a crash are not removed.
+fn rule_protocol_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::process::Command::new("ip")
+            .args(["rule", "help"])
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stderr).contains("protocol")
+                    || String::from_utf8_lossy(&o.stdout).contains("protocol")
+            })
+    })
+}
+
 impl PolicyEntry<'_> {
     fn change(&self, action: &str) -> std::io::Result<()> {
         let args = [self.family, self.kind, action];
-        warn!("executing: ip {} {}", args.join(" "), self.args.join(" "));
+        let tag: &[&str] = if self.kind == "rule" && rule_protocol_supported() {
+            &["protocol", RULE_PROTOCOL]
+        } else {
+            &[]
+        };
+        let shown = [self.args, tag].concat().join(" ");
+        warn!("executing: ip {} {}", args.join(" "), shown);
         let output = std::process::Command::new("ip")
             .args(args)
             .args(self.args)
+            .args(tag)
             .output()?;
         if !output.status.success() {
             return Err(new_io_error(format!(
                 "ip {} {} failed: {}",
                 args.join(" "),
-                self.args.join(" "),
+                shown,
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
@@ -111,7 +139,7 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
 
     if device.is_some() {
         for family in ["-4", "-6"] {
-            remove_stale_rules(family, &table);
+            remove_stale_rules(family);
         }
         for (i, entry) in entries.iter().enumerate() {
             if let Err(error) = entry.change("add") {
@@ -136,11 +164,11 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
 }
 
 /// Remove the rules a previous run could not (it crashed or was killed), so
-/// they do not pile up: every rule looking up our table, and the
-/// `suppress_prefixlength` rule installed right next to them. A
-/// `suppress_prefixlength` rule elsewhere may belong to another program
-/// (wg-quick adds the same one) and is left alone.
-fn remove_stale_rules(family: &str, table: &str) {
+/// they do not pile up: those tagged with [`RULE_PROTOCOL`].
+fn remove_stale_rules(family: &str) {
+    if !rule_protocol_supported() {
+        return;
+    }
     let Ok(output) = std::process::Command::new("ip")
         .args([family, "rule", "show"])
         .output()
@@ -150,15 +178,19 @@ fn remove_stale_rules(family: &str, table: &str) {
     if !output.status.success() {
         return;
     }
-    for (pref, table) in stale_rules(&String::from_utf8_lossy(&output.stdout), table)
-    {
+    for pref in stale_rules(&String::from_utf8_lossy(&output.stdout)) {
         let pref = pref.to_string();
-        let mut args = vec![family, "rule", "del", "pref", &pref, "table", table];
-        if table == "main" {
-            args.extend(["suppress_prefixlength", "0"]);
-        }
+        let args = [
+            family,
+            "rule",
+            "del",
+            "pref",
+            &pref,
+            "protocol",
+            RULE_PROTOCOL,
+        ];
         warn!("removing stale TUN rule: ip {}", args.join(" "));
-        match std::process::Command::new("ip").args(&args).output() {
+        match std::process::Command::new("ip").args(args).output() {
             Ok(output) if !output.status.success() => warn!(
                 "failed to remove stale TUN rule: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -169,39 +201,17 @@ fn remove_stale_rules(family: &str, table: &str) {
     }
 }
 
-/// From `ip rule show` output, the rules [`remove_stale_rules`] removes: their
-/// preference and the table they look up (`main` for `suppress_prefixlength`).
-fn stale_rules<'a>(rules: &str, table: &'a str) -> Vec<(u32, &'a str)> {
-    const MAIN: [&str; 6] = [
-        "from",
-        "all",
-        "lookup",
-        "main",
-        "suppress_prefixlength",
-        "0",
-    ];
-    let rules: Vec<(u32, Vec<&str>)> = rules
+/// The preferences of the rules tagged with [`RULE_PROTOCOL`] in `ip rule
+/// show` output.
+fn stale_rules(rules: &str) -> Vec<u32> {
+    rules
         .lines()
         .filter_map(|line| {
             let (pref, rule) = line.split_once(':')?;
-            Some((pref.trim().parse().ok()?, rule.split_whitespace().collect()))
-        })
-        .collect();
-    let ours = |rule: &[&str]| rule.windows(2).any(|w| w == ["lookup", table]);
-    let ours_at = |pref: u32| rules.iter().any(|(p, r)| *p == pref && ours(r));
-    rules
-        .iter()
-        .filter_map(|(pref, rule)| {
-            if ours(rule) {
-                Some((*pref, table))
-            } else if *rule == MAIN
-                && (pref.checked_add(1).is_some_and(ours_at)
-                    || pref.checked_sub(1).is_some_and(ours_at))
-            {
-                Some((*pref, "main"))
-            } else {
-                None
-            }
+            let rule: Vec<&str> = rule.split_whitespace().collect();
+            rule.windows(2)
+                .any(|w| w == ["proto", RULE_PROTOCOL])
+                .then(|| pref.trim().parse().ok())?
         })
         .collect()
 }
@@ -210,26 +220,15 @@ fn stale_rules<'a>(rules: &str, table: &'a str) -> Vec<(u32, &'a str)> {
 #[test]
 fn finds_stale_rules() {
     let rules = "0:\tfrom all lookup local
-32757:\tfrom all lookup main suppress_prefixlength 0
-32760:\tfrom all dport 53 lookup 2468
-32761:\tfrom all lookup main suppress_prefixlength 0
-32762:\tnot from all fwmark 0xd3d lookup 2468
-32763:\tfrom all lookup 24680
+32760:\tfrom all dport 53 lookup 2468 proto 236
+32761:\tfrom all lookup main suppress_prefixlength 0 proto 236
+32762:\tnot from all fwmark 0xd3d lookup 2468 proto 236
+32763:\tfrom all lookup main suppress_prefixlength 0
+32764:\tfrom all lookup 2468 proto 2360
 32766:\tfrom all lookup main
 32767:\tfrom all lookup default
 ";
-    assert_eq!(
-        stale_rules(rules, "2468"),
-        [(32760, "2468"), (32761, "main"), (32762, "2468")]
-    );
-    // Only a suppress_prefixlength rule: nothing tells it is ours.
-    assert!(
-        stale_rules(
-            "32765:\tfrom all lookup main suppress_prefixlength 0\n",
-            "2468"
-        )
-        .is_empty()
-    );
+    assert_eq!(stale_rules(rules), [32760, 32761, 32762]);
 }
 
 pub fn setup_policy_routing(
@@ -300,8 +299,25 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         String::from_utf8(output.stdout).unwrap()
     };
     let before = ip_rule(&["show"]);
-    ip_rule(&["add", "not", "fwmark", "1234", "table", "23457"]);
-    ip_rule(&["add", "dport", "53", "table", "23457"]);
+    ip_rule(&[
+        "add",
+        "not",
+        "fwmark",
+        "1234",
+        "table",
+        "23457",
+        "protocol",
+        RULE_PROTOCOL,
+    ]);
+    ip_rule(&[
+        "add",
+        "dport",
+        "53",
+        "table",
+        "23457",
+        "protocol",
+        RULE_PROTOCOL,
+    ]);
     // The suppress_prefixlength rule normally installed between them is
     // missing.
     let cfg = TunConfig {
@@ -333,6 +349,13 @@ fn setup_replaces_rules_left_by_a_crash() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
+    // The same rule from another program (wg-quick) must be left alone.
+    ip_rule(&["add", "table", "main", "suppress_prefixlength", "0"]);
+    crate::defer! {
+        let _ = std::process::Command::new("ip")
+            .args(["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
+            .output();
+    }
     let before = ip_rule(&["show"]);
     let cfg = TunConfig {
         enable: true,

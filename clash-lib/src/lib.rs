@@ -461,8 +461,14 @@ async fn start_with_overrides(
                 ConfigCommand::Reload(config, done) => (*config, done),
                 ConfigCommand::UpdateGeo(done) => {
                     let components = shared_components.read().unwrap().clone();
-                    let result = components.update_geo().await;
-                    let _ = done.send(result);
+                    // May download for a while: do not hold up shutting down.
+                    tokio::select! {
+                        biased;
+                        () = reload_token.cancelled() => break,
+                        result = components.update_geo() => {
+                            let _ = done.send(result);
+                        }
+                    }
                     continue;
                 }
             };
@@ -481,14 +487,19 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
-            let new_components = match create_components(
-                cwd_clone.clone(),
-                cache_name,
-                config,
-                Some(old_components.dispatcher.clone()),
-            )
-            .await
-            {
+            // May download providers for a while. Nothing is started yet, so
+            // shutting down can drop it.
+            let created = tokio::select! {
+                biased;
+                () = reload_token.cancelled() => break,
+                created = create_components(
+                    cwd_clone.clone(),
+                    cache_name,
+                    config,
+                    Some(old_components.dispatcher.clone()),
+                ) => created,
+            };
+            let new_components = match created {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     error!("failed to reload config: {}", e);
@@ -541,25 +552,10 @@ async fn start_with_overrides(
         Ok::<(), Error>(())
     });
 
-    let sigterm = async {
-        #[cfg(unix)]
-        if handle_sigterm {
-            use tokio::signal::unix::{SignalKind, signal};
-            match signal(SignalKind::terminate()) {
-                Ok(mut s) => {
-                    s.recv().await;
-                    return;
-                }
-                Err(e) => warn!("cannot handle SIGTERM: {e}"),
-            }
-        }
-        let _ = handle_sigterm;
-        std::future::pending::<()>().await
-    };
     let mut restarting = false;
     let result = tokio::select! {
         result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
-        () = sigterm => Ok(()),
+        () = terminate_signal(handle_sigterm) => Ok(()),
         () = shutdown_token.cancelled() => Ok(()),
         () = restart.notified() => {
             restarting = true;
@@ -567,16 +563,24 @@ async fn start_with_overrides(
         }
     };
 
-    info!("shutting down");
+    info!("shutting down, interrupt again to exit right away");
     // Stops the API server and the reload loop.
     shutdown_token.cancel();
     let stop = async {
+        // Bounded: a reload still downloading is dropped.
         let _ = reload_task.await;
         let components = final_components.read().unwrap().clone();
         components.stop_all().await;
     };
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, stop).await.is_err() {
-        warn!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}, exiting anyway");
+    tokio::select! {
+        () = stop => {}
+        _ = tokio::signal::ctrl_c() => warn!("interrupted, exiting without cleaning up"),
+        () = terminate_signal(handle_sigterm) => {
+            warn!("terminated, exiting without cleaning up")
+        }
+        () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
+            error!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}, exiting anyway")
+        }
     }
     if restarting {
         let e = app::api::exec_self();
@@ -586,8 +590,26 @@ async fn start_with_overrides(
     result
 }
 
-/// How long shutting down may take before the process exits regardless.
-const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long shutting down may take before the process exits regardless. Only
+/// a stuck route command or device could take this long.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Resolves on SIGTERM when `enabled` (Unix), never otherwise.
+async fn terminate_signal(enabled: bool) {
+    #[cfg(unix)]
+    if enabled {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+                return;
+            }
+            Err(e) => warn!("cannot handle SIGTERM: {e}"),
+        }
+    }
+    let _ = enabled;
+    std::future::pending().await
+}
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,

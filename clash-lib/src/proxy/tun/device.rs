@@ -171,9 +171,23 @@ mod desktop {
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
-            let device = builder(cfg, dev, false).build_async()?;
-            info!("skipping route setup for existing tun {}", name);
-            return Ok((device, false));
+            match builder(cfg, dev, false).build_async() {
+                Ok(device) => {
+                    info!("skipping route setup for existing tun {}", name);
+                    return Ok((device, false));
+                }
+                // It may be the adapter of a previous process, which Wintun
+                // is still removing: create a new one once it is gone.
+                #[cfg(windows)]
+                Err(e) => {
+                    tracing::warn!(
+                        "cannot open tun device {name} ({e}), recreating"
+                    );
+                    super::wait_until_removed(cfg);
+                }
+                #[cfg(not(windows))]
+                Err(e) => return Err(e.into()),
+            }
         }
 
         info!("tun device {} does not exist, creating.", name);
@@ -183,7 +197,14 @@ mod desktop {
         let device = build_new(cfg, dev)?;
         wait_until_visible(name).await?;
         info!("setting up routes for tun {}", name);
-        maybe_add_routes(cfg, name)?;
+        if let Err(e) = maybe_add_routes(cfg, name) {
+            // Linux and FreeBSD undo a partial setup themselves.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = crate::proxy::tun::routes::maybe_routes_clean_up(cfg) {
+                tracing::warn!("failed to remove routes: {e}");
+            }
+            return Err(e.into());
+        }
         created.keep();
         Ok((device, true))
     }

@@ -17,9 +17,22 @@ pub fn routes(global_state: Arc<Mutex<GlobalState>>) -> Router<Arc<AppState>> {
 /// Respond, then have the main loop shut down (which removes the TUN routes)
 /// and start the process again with [`exec_self`].
 async fn handle(State(global): State<Arc<Mutex<GlobalState>>>) -> impl IntoResponse {
-    if let Err(e) = std::env::current_exe() {
-        return (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            .into_response();
+    // Everything is stopped before starting it again, so refuse up front what
+    // would fail then, e.g. an executable replaced by an upgrade (Linux then
+    // reports it as "/path (deleted)").
+    match std::env::current_exe() {
+        Ok(exe) if exe.is_file() => {}
+        Ok(exe) => {
+            return (
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot restart: {} not found", exe.display()),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                .into_response();
+        }
     }
     let restart = global.lock().await.restart.clone();
     tokio::spawn(async move {
