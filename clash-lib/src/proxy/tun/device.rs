@@ -91,29 +91,32 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
-/// Open (or create and set up) the TUN device configured in `cfg`.
+/// Open (or create and set up) the TUN device configured in `cfg`. The flag
+/// is set when the device was created here, so closing it removes it.
 pub(super) async fn open_device(
     cfg: &TunConfig,
     #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
     #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
-) -> Result<Arc<tun_rs::AsyncDevice>, Error> {
+) -> Result<(Arc<tun_rs::AsyncDevice>, bool), Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
             if let Some(device) = retained_fd.get() {
-                return Ok(device.clone());
+                return Ok((device.clone(), false));
             }
             let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
             {
                 Some(device) => device.clone(),
                 None => Arc::new(open_fd(fd)?),
             };
-            Ok(retained_fd.get_or_init(|| device).clone())
+            Ok((retained_fd.get_or_init(|| device).clone(), false))
         }
         #[cfg(not(unix))]
-        DeviceSource::Fd(fd) => open_fd(fd).map(Arc::new),
-        DeviceSource::Named(dev) => open_named(cfg, &dev).await.map(Arc::new),
+        DeviceSource::Fd(fd) => open_fd(fd).map(|d| (Arc::new(d), false)),
+        DeviceSource::Named(dev) => open_named(cfg, &dev)
+            .await
+            .map(|(d, created)| (Arc::new(d), created)),
     }
 }
 
@@ -169,7 +172,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
 async fn open_named(
     _cfg: &TunConfig,
     _dev: &NamedDevice,
-) -> Result<tun_rs::AsyncDevice, Error> {
+) -> Result<(tun_rs::AsyncDevice, bool), Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -196,7 +199,7 @@ mod desktop {
     pub(super) async fn open_named(
         cfg: &TunConfig,
         dev: &NamedDevice,
-    ) -> Result<tun_rs::AsyncDevice, Error> {
+    ) -> Result<(tun_rs::AsyncDevice, bool), Error> {
         let name = dev.name.as_str();
 
         if interface_exists(name).unwrap_or_default() {
@@ -204,7 +207,7 @@ mod desktop {
             match builder(cfg, dev, false).build_async() {
                 Ok(device) => {
                     info!("skipping route setup for existing tun {}", name);
-                    return Ok(device);
+                    return Ok((device, false));
                 }
                 // It may be the adapter of a previous process, which Wintun
                 // is still removing: create a new one once it is gone.
@@ -240,7 +243,7 @@ mod desktop {
             return Err(e.into());
         }
         created.keep();
-        Ok(device)
+        Ok((device, true))
     }
 
     /// Linux: create the interface with TUN offload (IFF_VNET_HDR,

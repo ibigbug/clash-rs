@@ -502,20 +502,16 @@ async fn start_with_overrides(
                 config.tun.enable,
             )
             .await;
-            // May download providers for a while. Nothing new is started yet,
-            // so shutting down can drop it; the main loop stops the previous
-            // components, including a TUN suspended above.
-            let created = tokio::select! {
-                biased;
-                () = reload_token.cancelled() => break,
-                created = create_components(
-                    cwd_clone.clone(),
-                    cache_name,
-                    config,
-                    Some(old_components.dispatcher.clone()),
-                ) => created,
-            };
-            let new_components = match created {
+            // Finished even when shutting down: it may already have started
+            // provider listeners, which only stopping the components ends.
+            let new_components = match create_components(
+                cwd_clone.clone(),
+                cache_name,
+                config,
+                Some(old_components.dispatcher.clone()),
+            )
+            .await
+            {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     #[cfg(feature = "tun")]
@@ -525,6 +521,13 @@ async fn start_with_overrides(
                     continue;
                 }
             };
+            // Shutting down meanwhile: the main loop stops the previous
+            // components, including a TUN suspended above.
+            if reload_token.is_cancelled() {
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
+            }
 
             #[cfg(feature = "tun")]
             let previous_tun = tun_reload.suspend().await;
@@ -596,8 +599,10 @@ async fn start_with_overrides(
     info!("shutting down, interrupt again to exit right away");
     // Stops the API server and the reload loop.
     shutdown_token.cancel();
+    // Ends a reload still running when cleaning up is cut short, so it starts
+    // nothing after `start` returns.
+    let reload_abort = reload_task.abort_handle();
     let stop = async {
-        // Bounded: a reload still downloading is dropped.
         let _ = reload_task.await;
         let components = final_components.read().unwrap().clone();
         #[cfg(feature = "tun")]
@@ -621,9 +626,11 @@ async fn start_with_overrides(
             // top of it.
             let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
             error!("{msg}, exiting anyway");
+            reload_abort.abort();
             return Err(Error::Operation(msg));
         }
     }
+    reload_abort.abort();
     if restarting {
         let e = app::api::exec_self();
         error!("failed to restart: {e}");
