@@ -74,6 +74,15 @@ detection when ClashRS loads a TUN profile. If omitted or set to `true`,
 ClashRS detects the interface during setup. An explicit `interface` or
 `interface-name` takes precedence.
 
+## TUN DNS
+
+When TUN and DNS are enabled in a shared TUN profile, ClashRS uses
+`dns.default-nameserver` as the upstream list if `dns.nameserver` is omitted or
+empty. This applies to profiles that set `tun.stack`, `tun.auto-route`, or
+`tun.auto-detect-interface`, or supply a nonempty `tun.route-address` or
+`tun.route-exclude-address` list. Explicit `dns.nameserver` entries take
+precedence.
+
 ## Saved proxy selections
 
 With `profile.store-selected` enabled, ClashRS reads and writes selections in
