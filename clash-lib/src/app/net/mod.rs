@@ -2,6 +2,8 @@ mod socket_mark;
 #[cfg(windows)]
 mod windows_route;
 pub use socket_mark::SocketMark;
+#[cfg(all(windows, feature = "tun"))]
+pub(crate) use windows_route::ReceivingTun;
 
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
@@ -161,6 +163,10 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         .into_iter()
         .map(Into::into)
         .filter(|iface: &OutboundInterface| {
+            #[cfg(windows)]
+            if windows_route::is_receiving_tun(iface.index) {
+                return false;
+            }
             !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })

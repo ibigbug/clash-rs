@@ -1,4 +1,4 @@
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::Mutex};
 
 use windows::Win32::{
     NetworkManagement::IpHelper::{
@@ -9,6 +9,34 @@ use windows::Win32::{
 };
 
 use super::{OutboundInterface, find_interface};
+
+// Embedded runtimes can own multiple TUN adapters at once.
+static RECEIVING_TUNS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "tun")]
+pub(crate) struct ReceivingTun(u32);
+
+#[cfg(feature = "tun")]
+impl ReceivingTun {
+    pub(crate) fn register(index: u32) -> Self {
+        RECEIVING_TUNS.lock().unwrap().push(index);
+        Self(index)
+    }
+}
+
+#[cfg(feature = "tun")]
+impl Drop for ReceivingTun {
+    fn drop(&mut self) {
+        let mut indices = RECEIVING_TUNS.lock().unwrap();
+        if let Some(pos) = indices.iter().position(|&index| index == self.0) {
+            indices.swap_remove(pos);
+        }
+    }
+}
+
+pub(super) fn is_receiving_tun(index: u32) -> bool {
+    RECEIVING_TUNS.lock().unwrap().contains(&index)
+}
 
 pub(super) fn default_interface() -> Option<OutboundInterface> {
     [AF_INET, AF_INET6].into_iter().find_map(|family| {
@@ -54,6 +82,9 @@ fn best_default_route(
         .filter(|route| route.DestinationPrefix.PrefixLength == 0)
         .filter_map(|route| {
             let index = route.InterfaceIndex;
+            if is_receiving_tun(index) {
+                return None;
+            }
             let metric = interface_metric(index)?;
             Some((u64::from(route.Metric) + u64::from(metric), index))
         })
@@ -76,6 +107,18 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn receiving_tun_is_excluded_until_forwarding_stops() {
+        let index = 12001;
+        let routes = [route(index, 0, 0), route(12002, 0, 10)];
+        let best = || best_default_route(&routes, |_| Some(0));
+        let receiving = ReceivingTun::register(index);
+        assert_eq!(best(), Some(12002));
+        drop(receiving);
+        assert_eq!(best(), Some(index));
     }
 
     #[test]
