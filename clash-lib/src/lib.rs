@@ -378,7 +378,12 @@ async fn start_with_overrides(
         create_components(cwd.clone(), cache_name, config, None).await?;
 
     #[cfg(feature = "tun")]
-    components.tun_runner.start().await?;
+    {
+        let activation = components.tun_runner.start().await;
+        components
+            .stop_statistics_on_failed_activation(activation)
+            .await?;
+    }
     components.apply_runtime_settings().await;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
@@ -483,7 +488,10 @@ async fn start_with_overrides(
                 Ok::<(), Error>(())
             }
             .await;
-            if let Err(e) = activation {
+            if let Err(e) = new_components
+                .stop_statistics_on_failed_activation(activation)
+                .await
+            {
                 #[cfg(feature = "tun")]
                 previous_tun
                     .activation_failed(&new_components.tun_runner)
@@ -557,6 +565,16 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
+    async fn stop_statistics_on_failed_activation(
+        &self,
+        activation: Result<()>,
+    ) -> Result<()> {
+        if activation.is_err() {
+            self.statistics_manager.stop().await;
+        }
+        activation
+    }
+
     async fn update_geo(&self) -> anyhow::Result<()> {
         if self.geo_databases.is_configured() {
             self.geo_databases.update(&self.geo_client).await?;
@@ -883,8 +901,8 @@ mod tests {
     static INIT: Once = Once::new();
 
     #[cfg(feature = "tun")]
-    #[tokio::test]
-    async fn failed_tun_activation_preserves_process_settings() {
+    #[tokio::test(start_paused = true)]
+    async fn failed_tun_activation_preserves_settings_and_stops_statistics() {
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir().unwrap();
         let old = crate::proxy::anytls::duplex_buffer_size();
@@ -901,8 +919,24 @@ mod tests {
             super::create_components(cwd.path().into(), "cache.db", config, None)
                 .await
                 .unwrap();
-        assert!(components.tun_runner.start().await.is_err());
+        let statistics = std::sync::Arc::downgrade(&components.statistics_manager);
+        let activation = components.tun_runner.start().await;
+        assert!(
+            components
+                .stop_statistics_on_failed_activation(activation)
+                .await
+                .is_err()
+        );
         assert_eq!(crate::proxy::anytls::duplex_buffer_size(), old);
+
+        drop(components);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while statistics.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the discarded statistics manager still has an owner");
     }
 
     #[test]
