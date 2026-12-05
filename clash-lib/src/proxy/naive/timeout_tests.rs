@@ -183,7 +183,6 @@ async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<
                 answers.next().context("unexpected DNS lookup")?.parse()?,
             ])
         });
-        mock.expect_is_fake_ip().returning(|_| false);
         let resolver: ThreadSafeDNSResolver = Arc::new(mock);
         let session = Session {
             destination: SocksAddr::Ip("127.0.0.1:80".parse()?),
