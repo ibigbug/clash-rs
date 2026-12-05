@@ -599,38 +599,43 @@ async fn start_with_overrides(
     info!("shutting down, interrupt again to exit right away");
     // Stops the API server and the reload loop.
     shutdown_token.cancel();
-    // Ends a reload still running when cleaning up is cut short, so it starts
-    // nothing after `start` returns.
-    let reload_abort = reload_task.abort_handle();
-    let stop = async {
+    // Owns all that is left to stop: a reload under way stops what it built
+    // once it sees the shutdown, then the components in use are stopped.
+    let mut stop = Box::pin(async move {
         let _ = reload_task.await;
         let components = final_components.read().unwrap().clone();
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;
-    };
-    tokio::select! {
+    });
+    let finished = tokio::select! {
         // A signal that comes with the end of clean-up still means: exit.
         biased;
         () = interrupt_signal() => {
             warn!("interrupted, exiting without cleaning up");
-            restarting = false;
+            Err(None)
         }
         () = terminate_signal(handle_sigterm) => {
             warn!("terminated, exiting without cleaning up");
-            restarting = false;
+            Err(None)
         }
-        () = stop => {}
+        () = &mut stop => Ok(()),
         () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
-            // Clean-up is still running: do not start another instance on
-            // top of it.
             let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
             error!("{msg}, exiting anyway");
-            reload_abort.abort();
-            return Err(Error::Operation(msg));
+            Err(Some(msg))
         }
+    };
+    if let Err(timed_out) = finished {
+        // Clean-up goes on for as long as the runtime runs: a host process
+        // that keeps it gets everything stopped once the stuck call returns.
+        // Do not start another instance on top of it.
+        tokio::spawn(stop);
+        return match timed_out {
+            Some(msg) => Err(Error::Operation(msg)),
+            None => result,
+        };
     }
-    reload_abort.abort();
     if restarting {
         let e = app::api::exec_self();
         error!("failed to restart: {e}");

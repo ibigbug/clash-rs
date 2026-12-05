@@ -133,24 +133,26 @@ pub(super) async fn close_device(
     Ok(())
 }
 
-/// Wait (a bounded time) until the interface `cfg` names is gone.
+/// Wait (a bounded time) until the interface `cfg` names is gone. Returns
+/// whether it is.
 #[cfg(windows)]
-pub(super) fn wait_until_removed(cfg: &TunConfig) {
+pub(super) fn wait_until_removed(cfg: &TunConfig) -> bool {
     const ATTEMPTS: u32 = 50;
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
-        return;
+        return true;
     };
     for _ in 0..ATTEMPTS {
         // A failed listing proves nothing: it can fail while the adapter is
         // being removed.
         if desktop::interface_exists(&dev.name) == Ok(false) {
-            return;
+            return true;
         }
         std::thread::sleep(INTERVAL);
     }
     tracing::warn!("tun device {} still present after closing it", dev.name);
+    false
 }
 
 #[cfg(unix)]
@@ -217,10 +219,15 @@ mod desktop {
                         "cannot open tun device {name} ({e}), recreating"
                     );
                     let cfg = cfg.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let removed = tokio::task::spawn_blocking(move || {
                         super::wait_until_removed(&cfg)
                     })
                     .await;
+                    // Still there: it is not ours to set addresses and
+                    // routes on.
+                    if !matches!(removed, Ok(true)) {
+                        return Err(e.into());
+                    }
                 }
                 #[cfg(not(windows))]
                 Err(e) => return Err(e.into()),
