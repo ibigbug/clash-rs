@@ -115,7 +115,7 @@ The commit SHA is also emitted separately as `CLASH_GIT_SHA_SHORT` and exposed v
 ## Platform-Specific Notes
 
 - **iOS/macOS**: Use `scripts/build_apple.sh` to build XCFramework
-- **Windows**: Requires `wintun.dll` in same directory as executable
+- **Windows**: TUN embeds Wintun on x86, x64, and ARM64 MSVC targets. Other Windows targets load `wintun.dll` through `tun-rs`.
 - **Linux**: Enhanced with platform-specific UDP socket optimizations
 
 ## Feature Flags
@@ -129,7 +129,7 @@ Key features that can be enabled:
 - `wireguard` - WireGuard support via boringtun
 - `tailscale` - Tailscale integration
 - `tun` - TUN device / transparent proxy
-- `tproxy` - Linux TPROXY support
+- `tproxy` - Linux and Android TPROXY support
 - `redir` - TCP redirect support
 - `telemetry` - OpenTelemetry tracing
 - `dashboard` - Embedded web dashboard (default on)

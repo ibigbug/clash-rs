@@ -35,7 +35,6 @@ pub(crate) struct InboundShadowsocksDatagram {
     socket: ProxySocket<shadowsocks::net::UdpSocket>,
 
     // for Sink
-    flushed: bool,
     pkt: Option<UdpPacket>,
 
     // for Stream
@@ -58,8 +57,6 @@ impl InboundShadowsocksDatagram {
             socket,
             server_session_id: rand::random::<u64>(),
             client_controls: HashMap::new(),
-
-            flushed: true,
             pkt: None,
         }
     }
@@ -103,7 +100,8 @@ impl futures::Stream for InboundShadowsocksDatagram {
                     // Upsert the per-client control entry so responses to this
                     // client are encrypted with the correct uPSK and echo the
                     // correct client_session_id.  packet_id is kept per-client
-                    // for monotonic replay protection at each individual client.
+                    // for monotonic replay protection at each individual
+                    // client.
                     if let Some(ref c) = ctrl {
                         let entry =
                             client_controls.entry(src).or_insert_with(|| {
@@ -134,8 +132,9 @@ impl futures::Stream for InboundShadowsocksDatagram {
                 }
                 Err(e) => {
                     // Log the error but keep the stream alive. Without looping
-                    // here, returning Poll::Pending would leave the task without
-                    // a registered waker (the waker was consumed when data
+                    // here, returning Poll::Pending would leave the task
+                    // without a registered waker (the waker
+                    // was consumed when data
                     // arrived), permanently suspending the UDP dispatch loop.
                     error!("failed to receive udp packet: {}", e);
                     // Fall through to the next loop iteration: if the socket
@@ -154,7 +153,7 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if !self.flushed {
+        if self.pkt.is_some() {
             match self.poll_flush(cx)? {
                 Poll::Ready(()) => {}
                 Poll::Pending => return Poll::Pending,
@@ -167,7 +166,6 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let pin = self.get_mut();
         pin.pkt = Some(item);
-        pin.flushed = false;
         debug!("start sending udp packet: {:?}", pin.pkt);
         Ok(())
     }
@@ -176,14 +174,13 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.flushed {
+        if self.pkt.is_none() {
             return Poll::Ready(Ok(()));
         }
 
         let Self {
             ref mut socket,
             ref mut pkt,
-            ref mut flushed,
             ref mut client_controls,
             ..
         } = *self;
@@ -219,7 +216,6 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
                          response to avoid iPSK fallback"
                     );
                     *pkt_container = None;
-                    *flushed = true;
                     return Poll::Ready(Ok(()));
                 }
             };
@@ -246,7 +242,6 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
 
             let wrote_all = n == pkt.data.len();
             *pkt_container = None;
-            *flushed = true;
 
             let res = if wrote_all {
                 Ok(())

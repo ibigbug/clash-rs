@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -18,42 +18,65 @@ defaults:
 
 env:
   RUST_LOG: "clash_lib=TRACE"
-  RUST_TOOLCHAIN: "stable"
+  RUST_TOOLCHAIN: "1.99.1"
   RUSTC_BOOTSTRAP: "1"
   SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
 
 jobs:
   build:
     name: Build
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@v1.0.15
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@b662c8715350dc868ca2057c84b7f0155816cbe0
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
-      rust-toolchain: "stable"
+      rust-toolchain: "1.99.1"
       packages: "clash-rs"
-      target-config-file: ".github/target.toml"
+      target-config-file: >-
+        ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+            && '.github/target-pr.toml' || '.github/target.toml' }}
       rustflags: ""
-      enable-tmate: true
-      enable-sccache: false
+      enable-tmate: false
+      enable-sccache: true
+      sccache-max-size: "500M"
+      build-release: &publishes-release ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) }}
       only-clippy-tests-on-pr: true
+      cross-docker-tests: true
 
-  release:
-    name: Release
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+  release-watfaq:
+    name: Release (Watfaq)
+    if: *publishes-release
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@v1.0.15
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    secrets:
+      token: ${{ secrets.ADMIN_PAT }}
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
+      target-repository: 'watfaq-legacy/clash-rs'
+
+  release-local:
+    name: Release (local)
+    if: *publishes-release
+    needs: [build]
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    secrets:
+      token: ${{ secrets.ADMIN_PAT }}
+    with:
+      cliff-config: '.github/cliff.toml'
+      create-latest-on-push: true
+      target-repository: 'ibigbug/clash-rs'
 
   docker:
     name: Docker
+    # Multi-arch image builds are slow and only consume cache/minutes on PRs
+    # without publishing anything useful.
+    if: *publishes-release
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@v1.0.15
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@8f9f159e4bbdd0f33e6f1cb6868977e5c924a0b7
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'clash-rs'
       platforms: 'linux/amd64,linux/arm64'
       binary-dir: './packages'
-      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-musl'
-      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-musl'
+      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-gnu'
+      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-gnu'

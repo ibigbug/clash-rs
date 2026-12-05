@@ -38,120 +38,180 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_ip_cmd(args: &[&str], enable_v6: bool) -> std::io::Result<()> {
-    // IPv4
-    let cmd_str = format!("ip {}", args.join(" "));
-    let cmd = std::process::Command::new("ip").args(args).output()?;
-    warn!("executing: {}", cmd_str);
-    if !cmd.status.success() {
-        return Err(new_io_error(format!(
-            "{} failed: {}",
-            cmd_str,
-            String::from_utf8_lossy(&cmd.stderr)
-        )));
-    }
+struct PolicyEntry<'a> {
+    family: &'static str,
+    kind: &'static str,
+    args: &'a [&'a str],
+}
 
-    // IPv6
-    if enable_v6 {
-        let mut v6_args = vec!["-6"];
-        v6_args.extend_from_slice(args);
-        let v6_cmd_str = format!("ip -6 {}", args.join(" "));
-        let v6_cmd = std::process::Command::new("ip").args(&v6_args).output()?;
-        warn!("executing: {}", v6_cmd_str);
-        if !v6_cmd.status.success() {
+impl PolicyEntry<'_> {
+    fn change(&self, action: &str) -> std::io::Result<()> {
+        let args = [self.family, self.kind, action];
+        warn!("executing: ip {} {}", args.join(" "), self.args.join(" "));
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .args(self.args)
+            .output()?;
+        if !output.status.success() {
             return Err(new_io_error(format!(
-                "{} failed: {}",
-                v6_cmd_str,
-                String::from_utf8_lossy(&v6_cmd.stderr)
+                "ip {} {} failed: {}",
+                args.join(" "),
+                self.args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
             )));
         }
+        Ok(())
     }
-
-    Ok(())
 }
 
-/// three rules are added:
-/// # ip route add default dev wg0 table 2468
-/// # ip rule add not fwmark 1234 table 2468
-/// # ip rule add table main suppress_prefixlength 0
-/// for ipv6
-/// # ip -6 ...
+fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
+    let table = cfg.route_table.to_string();
+    let mark = cfg.so_mark.map(|m| m.to_string());
+    let default_route = [
+        "default",
+        "dev",
+        device.unwrap_or_default(),
+        "table",
+        &table,
+    ];
+    let bypass = [
+        "not",
+        "fwmark",
+        mark.as_deref().unwrap_or_default(),
+        "table",
+        &table,
+    ];
+    let main = ["table", "main", "suppress_prefixlength", "0"];
+    let dns = ["dport", "53", "table", &table];
+    let mut entries = Vec::new();
+    let mut add = |kind, args| {
+        entries.push(PolicyEntry {
+            family: "-4",
+            kind,
+            args,
+        });
+        if cfg.gateway_v6.is_some() {
+            entries.push(PolicyEntry {
+                family: "-6",
+                kind,
+                args,
+            });
+        }
+    };
+    if device.is_some() {
+        add("route", &default_route[..]);
+    }
+    if mark.is_some() {
+        add("rule", &bypass[..]);
+    }
+    add("rule", &main[..]);
+    if cfg.dns_hijack {
+        add("rule", &dns[..]);
+    }
+
+    if device.is_some() {
+        for (i, entry) in entries.iter().enumerate() {
+            if let Err(error) = entry.change("add") {
+                for applied in entries[..i].iter().rev() {
+                    if let Err(e) = applied.change("del") {
+                        warn!("failed to roll back TUN policy: {e}");
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    } else {
+        let mut first_error = None;
+        for entry in entries.iter().rev() {
+            if let Err(e) = entry.change("del") {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
 pub fn setup_policy_routing(
-    tun_cfg: &TunConfig,
+    cfg: &TunConfig,
     via: &OutboundInterface,
 ) -> std::io::Result<()> {
-    let table = tun_cfg.route_table.to_string();
-    let dev = via.name.as_str();
-    let enable_v6 = tun_cfg.gateway_v6.is_some();
+    change_policy(cfg, Some(&via.name))
+}
 
-    run_ip_cmd(
-        &["route", "add", "default", "dev", dev, "table", &table],
-        enable_v6,
-    )?;
-
-    if let Some(so_mark) = tun_cfg.so_mark {
-        run_ip_cmd(
-            &[
-                "rule",
-                "add",
-                "not",
-                "fwmark",
-                &so_mark.to_string(),
-                "table",
-                &table,
-            ],
-            enable_v6,
-        )?;
+pub fn maybe_routes_clean_up(cfg: &TunConfig) -> std::io::Result<()> {
+    if cfg.enable && cfg.route_all {
+        change_policy(cfg, None)?;
     }
-
-    run_ip_cmd(
-        &["rule", "add", "table", "main", "suppress_prefixlength", "0"],
-        enable_v6,
-    )?;
-
-    if tun_cfg.dns_hijack {
-        run_ip_cmd(&["rule", "add", "dport", "53", "table", &table], enable_v6)?;
-    }
-
     Ok(())
 }
 
-/// three rules to clean up:
-/// # ip rule del not fwmark $SO_MARK table $TABLE
-/// # ip rule del table main suppress_prefixlength 0
-/// # ip rule del dport 53 table $TABLE
-/// for v6
-/// # ip -6 ...
-pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
-    if !(tun_cfg.enable && tun_cfg.route_all) {
-        return Ok(());
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn partial_policy_setup_preserves_existing_route() {
+    let ip = |args: &[&str]| {
+        std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let route = [
+        "-6", "route", "add", "default", "dev", "lo", "table", "23456",
+    ];
+    assert!(ip(&route).status.success());
+    crate::defer! {
+        let mut remove = route;
+        remove[2] = "del";
+        let _ = ip(&remove);
     }
+    let routes = || {
+        [
+            ip(&["-4", "route", "show", "table", "all"]).stdout,
+            ip(&["-6", "route", "show", "table", "all"]).stdout,
+        ]
+    };
+    let before = routes();
+    let cfg = TunConfig {
+        route_table: 23456,
+        gateway_v6: Some("fd00::1/64".parse().unwrap()),
+        ..Default::default()
+    };
+    let iface = crate::app::net::get_interface_by_name("lo").unwrap();
+    assert!(setup_policy_routing(&cfg, &iface).is_err());
+    assert_eq!(routes(), before);
+}
 
-    let table = tun_cfg.route_table.to_string();
-    let enable_v6 = tun_cfg.gateway_v6.is_some();
-
-    if let Some(so_mark) = tun_cfg.so_mark {
-        run_ip_cmd(
-            &[
-                "rule",
-                "del",
-                "not",
-                "fwmark",
-                &so_mark.to_string(),
-                "table",
-                &table,
-            ],
-            enable_v6,
-        )?;
-    }
-    run_ip_cmd(
-        &["rule", "del", "table", "main", "suppress_prefixlength", "0"],
-        enable_v6,
-    )?;
-
-    if tun_cfg.dns_hijack {
-        run_ip_cmd(&["rule", "del", "dport", "53", "table", &table], enable_v6)?;
-    }
-
-    Ok(())
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace"]
+fn cleanup_removes_remaining_rules_after_a_missing_rule() {
+    let ip_rule = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(["-4", "rule"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = ip_rule(&["show"]);
+    ip_rule(&["add", "not", "fwmark", "1234", "table", "23457"]);
+    ip_rule(&["add", "dport", "53", "table", "23457"]);
+    // The suppress_prefixlength rule normally installed between them is
+    // missing.
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23457,
+        so_mark: Some(1234.into()),
+        dns_hijack: true,
+        ..Default::default()
+    };
+    assert!(maybe_routes_clean_up(&cfg).is_err());
+    assert_eq!(ip_rule(&["show"]), before);
 }

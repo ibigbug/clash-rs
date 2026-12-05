@@ -5,7 +5,6 @@ use crate::{
         http::{ClashHTTPClientExt, DEFAULT_USER_AGENT, HttpClient},
     },
 };
-use async_recursion::async_recursion;
 use futures::StreamExt;
 use http_body_util::{BodyDataStream, Empty};
 use rand::distr::uniform::{SampleRange, SampleUniform};
@@ -97,6 +96,21 @@ pub async fn download<P>(
 where
     P: AsRef<Path> + std::marker::Send,
 {
+    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
+    let tmp = download_to_temp(url, parent, http_client).await?;
+    if let Err(e) = tmp.persist(path.as_ref()) {
+        std::fs::copy(e.file.path(), path.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Keep the candidate in the destination directory until the caller validates
+/// it.
+pub async fn download_to_temp(
+    url: &str,
+    parent: &Path,
+    http_client: &HttpClient,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     let ext = {
         let fragments = url.rsplit_once('#').map(|x| x.1).unwrap_or_default();
         let pairs = fragments.split('&').filter_map(|x| {
@@ -114,58 +128,46 @@ where
         }
     };
 
-    download_with_ext(url, path, http_client, ext, 10).await
-}
+    let mut max_redirects = 10;
+    let mut url = url.to_string();
+    let res = loop {
+        debug!("downloading data from {url}");
+        // Strip URI fragment before parsing: HTTP clients must not include
+        // fragments in request-target URIs (RFC 7230 §5.3), and hyper::Uri
+        // rejects them.
+        let url_no_fragment = url.rsplit_once('#').map(|x| x.0).unwrap_or(&url);
+        let parsed_url = url_no_fragment.parse::<hyper::Uri>()?;
+        let mut req = http::Request::builder()
+            .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
+            .uri(&parsed_url)
+            .method(http::Method::GET)
+            .body(Empty::<bytes::Bytes>::new())?;
+        req.extensions_mut().insert(ext.clone());
 
-#[async_recursion]
-async fn download_with_ext<P>(
-    url: &str,
-    path: P,
-    http_client: &HttpClient,
-    req_ext: ClashHTTPClientExt,
-    max_redirects: usize,
-) -> anyhow::Result<()>
-where
-    P: AsRef<Path> + std::marker::Send,
-{
-    debug!("downloading data from {url}");
-    // Strip URI fragment before parsing: HTTP clients must not include fragments
-    // in request-target URIs (RFC 7230 §5.3), and hyper::Uri rejects them.
-    let url_no_fragment = url.rsplit_once('#').map(|x| x.0).unwrap_or(url);
-    let url = url_no_fragment.parse::<hyper::Uri>()?;
-    let mut req = http::Request::builder()
-        .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
-        .uri(&url)
-        .method(http::Method::GET)
-        .body(Empty::<bytes::Bytes>::new())?;
-    req.extensions_mut().insert(req_ext.clone());
+        let res = http_client.request(req).await?;
 
-    let res = http_client.request(req).await?;
-
-    if res.status().is_redirection() {
-        let redirected = res
-            .headers()
-            .get("Location")
-            .ok_or(new_io_error(
-                format!("failed to download from {url}").as_str(),
-            ))?
-            .to_str()?;
-        debug!("redirected to {redirected}");
-        if max_redirects == 0 {
-            return Err(Error::InvalidConfig(
-                "too many redirects, max redirects reached".to_string(),
-            )
-            .into());
+        if res.status().is_redirection() {
+            let location = res
+                .headers()
+                .get(http::header::LOCATION)
+                .ok_or_else(|| {
+                    new_io_error(format!("failed to download from {url}").as_str())
+                })?
+                .to_str()?;
+            debug!("redirected to {location}");
+            if max_redirects == 0 {
+                return Err(Error::InvalidConfig(
+                    "too many redirects, max redirects reached".to_string(),
+                )
+                .into());
+            }
+            max_redirects -= 1;
+            url = url::Url::parse(url_no_fragment)?.join(location)?.into();
+            continue;
         }
-        return download_with_ext(
-            redirected,
-            path,
-            http_client,
-            req_ext,
-            max_redirects - 1,
-        )
-        .await;
-    }
+
+        break res;
+    };
 
     if !res.status().is_success() {
         return Err(Error::InvalidConfig(format!(
@@ -175,20 +177,10 @@ where
         .into());
     }
 
-    debug!("downloading data to {}", path.as_ref().to_string_lossy());
-    // Write to a temp file in the same directory, then atomically rename so
-    // concurrent readers (e.g. parallel CI tests) never see a partial file.
-    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut stream = BodyDataStream::new(res.into_body());
     while let Some(chunk) = stream.next().await {
         std::io::Write::write_all(&mut tmp, &chunk?)?;
     }
-    // persist() is an atomic rename on POSIX; on Windows it may fail if the
-    // destination is held open by another handle, so fall back to copy+delete.
-    if let Err(e) = tmp.persist(path.as_ref()) {
-        std::fs::copy(e.file.path(), path.as_ref())?;
-    }
-
-    Ok(())
+    Ok(tmp)
 }

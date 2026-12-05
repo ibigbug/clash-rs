@@ -1,4 +1,4 @@
-use crate::app::net::OutboundInterface;
+use crate::app::net::{OutboundInterface, SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
@@ -107,8 +107,9 @@ impl SocksAddr {
             },
             Self::Domain(domain, port) => {
                 buf.put_u8(SocksAddrType::DOMAIN);
-                buf.put_u8(domain.len() as u8);
-                buf.put_slice(domain.as_bytes());
+                let dlen = domain.floor_char_boundary(255);
+                buf.put_u8(dlen as u8);
+                buf.put_slice(&domain.as_bytes()[..dlen]);
                 buf.put_u16(*port);
             }
         }
@@ -129,9 +130,12 @@ impl SocksAddr {
     }
 
     pub fn must_into_socket_addr(self) -> SocketAddr {
-        let self_clone = self.clone();
-        self.try_into_socket_addr()
-            .unwrap_or_else(|| panic!("not a socket address: {self_clone:?}"))
+        self.try_into_socket_addr().unwrap_or_else(|| {
+            tracing::warn!(
+                "must_into_socket_addr: domain address, falling back to 0.0.0.0:0"
+            );
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        })
     }
 
     pub fn try_into_socket_addr(self) -> Option<SocketAddr> {
@@ -204,7 +208,7 @@ impl SocksAddr {
             }
             SocksAddrType::DOMAIN => {
                 let domain_len = cur.get_u8() as usize;
-                if cur.remaining() < domain_len {
+                if cur.remaining() < domain_len + 2 {
                     return Err(io::Error::other("invalid buf"));
                 }
                 let mut buf = vec![0u8; domain_len];
@@ -335,11 +339,12 @@ impl TryFrom<&[u8]> for SocksAddr {
             }
 
             SocksAddrType::DOMAIN => {
-                if buf.is_empty() {
+                if buf.len() < 2 {
                     return Err(insuff_bytes());
                 }
                 let domain_len = buf[1] as usize;
-                if buf.len() < 1 + domain_len + 2 {
+                // ATYP + LEN + DST.ADDR + DST.PORT
+                if buf.len() < 1 + 1 + domain_len + 2 {
                     return Err(insuff_bytes());
                 }
                 let domain = String::from_utf8((buf[2..domain_len + 2]).to_vec())
@@ -377,16 +382,73 @@ pub enum Type {
     Http,
     HttpConnect,
     Socks5,
-    #[cfg(feature = "tun")]
     Tun,
-    #[cfg(all(target_os = "linux", feature = "tproxy"))]
     Tproxy,
-    #[cfg(all(target_os = "linux", feature = "redir"))]
     Redir,
     Tunnel,
     Shadowsocks,
     Anytls,
+    Hysteria2,
     Ignore,
+}
+
+impl Display for Type {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Http => "HTTP",
+            Self::HttpConnect => "HTTP-CONNECT",
+            Self::Socks5 => "SOCKS5",
+            Self::Tun => "TUN",
+            Self::Tproxy => "TPROXY",
+            Self::Redir => "REDIR",
+            Self::Tunnel => "TUNNEL",
+            Self::Shadowsocks => "SHADOWSOCKS",
+            Self::Anytls => "ANYTLS",
+            Self::Hysteria2 => "HYSTERIA2",
+            Self::Ignore => "IGNORE",
+        })
+    }
+}
+
+impl std::str::FromStr for Type {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("HTTP") {
+            Ok(Self::Http)
+        } else if s.eq_ignore_ascii_case("HTTPCONNECT")
+            || s.eq_ignore_ascii_case("HTTP-CONNECT")
+        {
+            Ok(Self::HttpConnect)
+        } else if s.eq_ignore_ascii_case("SOCKS") || s.eq_ignore_ascii_case("SOCKS5")
+        {
+            Ok(Self::Socks5)
+        } else if s.eq_ignore_ascii_case("TUN") {
+            Ok(Self::Tun)
+        } else if s.eq_ignore_ascii_case("TPROXY") {
+            Ok(Self::Tproxy)
+        } else if s.eq_ignore_ascii_case("REDIR") {
+            Ok(Self::Redir)
+        } else if s.eq_ignore_ascii_case("TUNNEL") {
+            Ok(Self::Tunnel)
+        } else if s.eq_ignore_ascii_case("SHADOWSOCKS")
+            || s.eq_ignore_ascii_case("SS")
+        {
+            Ok(Self::Shadowsocks)
+        } else if s.eq_ignore_ascii_case("ANYTLS") {
+            Ok(Self::Anytls)
+        } else if s.eq_ignore_ascii_case("HYSTERIA2")
+            || s.eq_ignore_ascii_case("HY2")
+        {
+            Ok(Self::Hysteria2)
+        } else if s.eq_ignore_ascii_case("IGNORE") || s.eq_ignore_ascii_case("INNER")
+        {
+            Ok(Self::Ignore)
+        } else {
+            Err(crate::Error::InvalidConfig(format!("unknown in-type: {s}")))
+        }
+    }
 }
 
 impl Display for Network {
@@ -411,7 +473,7 @@ pub struct Session {
     /// The locally resolved IP address of the destination domain.
     pub resolved_ip: Option<IpAddr>,
     /// The packet mark SO_MARK
-    pub so_mark: Option<u32>,
+    pub so_mark: Option<SocketMark>,
     /// The bind interface
     pub iface: Option<OutboundInterface>,
     /// ISO 3166-1 alpha-2 country code from country mmdb. Only for display.
@@ -539,4 +601,44 @@ fn invalid_atyp() -> io::Error {
 
 fn insuff_bytes() -> io::Error {
     io::Error::other("insufficient bytes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_read_domain_missing_port_is_err() {
+        // ATYP=DOMAIN, LEN=3, "abc", no port
+        assert!(SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c']).is_err());
+        // only one byte of port
+        assert!(SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0]).is_err());
+    }
+
+    #[test]
+    fn peek_read_domain_ok() {
+        let addr =
+            SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0, 80, 0xff]).unwrap();
+        assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+    }
+
+    #[test]
+    fn try_from_slice_domain_truncated_is_err() {
+        assert!(SocksAddr::try_from(&[0x03u8][..]).is_err());
+        assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c'][..]).is_err());
+        assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0][..]).is_err());
+        let addr =
+            SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0, 80][..]).unwrap();
+        assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+    }
+
+    #[test]
+    fn socks5_udp_codec_truncated_domain_is_err() {
+        use crate::proxy::socks::inbound::Socks5UDPCodec;
+        use bytes::BytesMut;
+        use tokio_util::codec::Decoder;
+
+        let mut src = BytesMut::from(&[0u8, 0, 0, 0x03, 3, b'a', b'b', b'c'][..]);
+        assert!(Socks5UDPCodec.decode(&mut src).is_err());
+    }
 }

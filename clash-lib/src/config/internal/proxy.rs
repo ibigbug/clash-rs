@@ -1,11 +1,11 @@
 use crate::{Error, common::utils::default_bool_true, config::utils};
-use serde::{Deserialize, Deserializer, de::value::MapDeserializer};
+use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
 #[cfg(feature = "shadowquic")]
 use shadowquic::config::CongestionControl as SQCongestionControl;
 use std::{
     collections::HashMap,
-    fmt::{self, Display, Formatter},
+    fmt::{Display, Formatter},
 };
 use uuid::Uuid;
 
@@ -34,14 +34,12 @@ pub fn map_serde_error(
     move |x| {
         if let Some(loc) = x.location() {
             Error::InvalidConfig(format!(
-                "invalid config for {} at line {}, column {} while parsing {}",
-                name,
+                "invalid config for '{name}' at line {}, column {}: {x}",
                 loc.line(),
-                loc.column(),
-                name
+                loc.column()
             ))
         } else {
-            Error::InvalidConfig(format!("error while parsing {name}: {x}"))
+            Error::InvalidConfig(format!("error while parsing '{name}': {x}"))
         }
     }
 }
@@ -75,6 +73,9 @@ pub enum OutboundProxyProtocol {
     #[cfg(feature = "tuic")]
     #[serde(rename = "tuic")]
     Tuic(OutboundTuic),
+    #[cfg(feature = "naive")]
+    #[serde(rename = "naive")]
+    Naive(OutboundNaive),
     #[serde(rename = "hysteria2")]
     Hysteria2(OutboundHysteria2),
     #[serde(rename = "ssh")]
@@ -108,6 +109,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Tor(tor) => &tor.name,
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(tuic) => &tuic.common_opts.name,
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(naive) => &naive.common_opts.name,
             OutboundProxyProtocol::Hysteria2(hysteria2) => &hysteria2.name,
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(ssh) => &ssh.common_opts.name,
@@ -153,6 +156,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::Tor(_) => write!(f, "Tor"),
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(_) => write!(f, "Tuic"),
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(_) => write!(f, "Naive"),
             OutboundProxyProtocol::Hysteria2(_) => write!(f, "Hysteria2"),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(_) => write!(f, "Ssh"),
@@ -176,6 +181,33 @@ pub struct CommonConfigOptions {
     /// nothing
     #[serde(alias = "dialer-proxy")]
     pub connect_via: Option<String>,
+}
+
+/// Chromium-backed NaiveProxy. TLS verification is always enabled.
+#[cfg(feature = "naive")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNaive {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    pub username: String,
+    pub password: String,
+    /// HTTP/2 by default; QUIC when true.
+    #[serde(default)]
+    pub quic: bool,
+    pub concurrency: Option<u32>,
+    pub congestion_controller: Option<String>,
+    /// File path or inline PEM containing trusted server CA certificates.
+    pub ca_cert: Option<String>,
+    pub cronet_lib_path: Option<String>,
+    /// CONNECT deadline in milliseconds, including engine initialization.
+    pub request_timeout: Option<u64>,
+    /// UoT v2 requires a compatible server and is opt-in.
+    #[serde(default)]
+    pub udp: bool,
+    /// Recognized so unsupported TLS bypasses/overrides cannot be ignored.
+    pub skip_cert_verify: Option<bool>,
+    pub sni: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -240,75 +272,20 @@ pub struct GrpcOpt {
     pub grpc_service_name: Option<String>,
 }
 
-fn deserialize_short_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct ShortIdVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for ShortIdVisitor {
-        type Value = String;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            write!(
-                f,
-                "a hex string, null, or an empty sequence for reality short-id"
-            )
-        }
-
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v.to_owned())
-        }
-
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v)
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(String::new())
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(String::new())
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            if let Some(first) = seq.next_element::<String>()? {
-                if seq.next_element::<String>()?.is_some() {
-                    return Err(serde::de::Error::custom(
-                        "reality short-id expects a single value, got a sequence",
-                    ));
-                }
-                Ok(first)
-            } else {
-                Ok(String::new())
-            }
-        }
-    }
-
-    deserializer.deserialize_any(ShortIdVisitor)
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct XhttpOpt {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub mode: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub x_padding_bytes: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
     pub public_key: String,
-    #[serde(deserialize_with = "deserialize_short_id", default)]
     pub short_id: String,
 }
 
@@ -379,6 +356,8 @@ pub struct OutboundVmess {
     pub ws_opts: Option<WsOpt>,
     pub h2_opts: Option<H2Opt>,
     pub grpc_opts: Option<GrpcOpt>,
+    #[serde(alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XhttpOpt>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
     pub tls_cert: Option<String>,
@@ -402,6 +381,8 @@ pub struct OutboundVless {
     pub ws_opts: Option<WsOpt>,
     pub h2_opts: Option<H2Opt>,
     pub grpc_opts: Option<GrpcOpt>,
+    #[serde(alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XhttpOpt>,
     pub reality_opts: Option<RealityOpt>,
     pub flow: Option<String>,
     pub client_fingerprint: Option<String>,
@@ -438,6 +419,8 @@ pub struct OutboundWireguard {
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTor {
     pub name: String,
+    pub interface: Option<String>,
+    pub routing_mark: Option<crate::app::net::SocketMark>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -547,6 +530,31 @@ pub struct OutboundTailscale {
     pub ephemeral: bool,
 }
 
+#[cfg(feature = "tailscale")]
+impl OutboundTailscale {
+    /// Resolve a relative `state_dir` against `cwd` so that configs can use
+    /// portable relative paths (e.g. `state-dir: "tailscale"`) instead of
+    /// platform-specific absolute paths.
+    ///
+    /// `cwd` is normally the absolute directory containing the config file.
+    /// Relative `cwd` values (such as the default `.`) are made absolute
+    /// against the process working directory when possible, so the resolved
+    /// path does not depend on the working directory at open time.
+    ///
+    /// Because `state_dir` is a `String`, non-UTF-8 paths are converted
+    /// lossily; prefer a UTF-8 working directory to avoid silent corruption.
+    pub fn resolve_state_dir(&mut self, cwd: &std::path::Path) {
+        if let Some(ref state_dir) = self.state_dir {
+            let path = std::path::Path::new(state_dir);
+            if path.is_relative() {
+                let cwd =
+                    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+                self.state_dir = Some(cwd.join(path).to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ssh")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "kebab-case")]
@@ -574,6 +582,9 @@ pub struct OutboundHysteria2 {
     pub port: u16,
     /// port hopping
     pub ports: Option<String>,
+    /// port hopping interval in seconds (defaults to 30s)
+    #[serde(alias = "hop_interval")]
+    pub hop_interval: Option<u64>,
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
     pub obfs_password: Option<String>,
@@ -789,32 +800,41 @@ impl OutboundProxyProviderDef {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundHttpProvider {
     #[serde(skip)]
     pub name: String,
     pub url: String,
-    pub interval: u64,
-    pub path: String,
-    pub health_check: HealthCheck,
+    pub interval: Option<u64>,
+    pub path: Option<String>,
+    pub health_check: Option<HealthCheck>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+impl OutboundHttpProvider {
+    pub(crate) fn cache_path(&mut self) -> &mut String {
+        self.path.get_or_insert_with(|| {
+            let hash = crate::common::utils::md5_str(self.url.as_bytes());
+            format!("proxy_providers/{hash}.yaml")
+        })
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundFileProvider {
     #[serde(skip)]
     pub name: String,
     pub path: String,
     pub interval: Option<u64>,
-    pub health_check: HealthCheck,
+    pub health_check: Option<HealthCheck>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct HealthCheck {
-    pub enable: bool,
-    pub url: String,
-    pub interval: u64,
+    pub enable: Option<bool>,
+    pub url: Option<String>,
+    pub interval: Option<u64>,
     pub lazy: Option<bool>,
 }
 
@@ -840,7 +860,7 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProviderDef {
 mod tailscale_tests {
     use super::{OutboundProxyProtocol, OutboundTailscale};
     use serde_yaml::Value;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, path::Path};
 
     #[test]
     fn parse_tailscale_outbound_proxy_protocol() {
@@ -884,6 +904,137 @@ mod tailscale_tests {
             Some("https://controlplane.tailscale.com")
         );
         assert!(ephemeral);
+    }
+
+    fn parse_tailscale(yaml: &str) -> OutboundTailscale {
+        let OutboundProxyProtocol::Tailscale(config) =
+            serde_yaml::from_str(yaml).expect("should parse tailscale")
+        else {
+            panic!("expected tailscale config");
+        };
+        config
+    }
+
+    fn resolved_state_dir(config: &OutboundTailscale) -> &Path {
+        Path::new(
+            config
+                .state_dir
+                .as_deref()
+                .expect("state_dir should be resolved"),
+        )
+    }
+
+    #[test]
+    fn test_tailscale_resolve_relative_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: tailscale
+                ephemeral: false
+            "#,
+        );
+
+        // Use the platform temp dir so the assertion also holds on Windows,
+        // where joining a Unix-style path would use Windows semantics.
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_dot_prefixed_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: ./tailscale
+            "#,
+        );
+
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        // Path equality normalizes the `./` component.
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_trailing_separator_state_dir() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: tailscale/
+            "#,
+        );
+
+        let cwd = std::env::temp_dir();
+        config.resolve_state_dir(&cwd);
+
+        // Path equality ignores the trailing separator.
+        let expected = cwd.join("tailscale");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_absolute_state_dir_unchanged() {
+        // Build the absolute path with the platform's own separator instead
+        // of hard-coding a Unix-style path.
+        let absolute = std::env::temp_dir().join("tailscale-state");
+        let mapping = HashMap::from([
+            ("name".to_owned(), Value::String("ts".to_owned())),
+            ("type".to_owned(), Value::String("tailscale".to_owned())),
+            (
+                "state-dir".to_owned(),
+                Value::String(absolute.to_string_lossy().into_owned()),
+            ),
+        ]);
+
+        let OutboundProxyProtocol::Tailscale(mut config) =
+            OutboundProxyProtocol::try_from(mapping)
+                .expect("should parse tailscale")
+        else {
+            panic!("expected tailscale config");
+        };
+
+        config.resolve_state_dir(&std::env::temp_dir().join("clash-cwd"));
+        assert_eq!(resolved_state_dir(&config), absolute.as_path());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_none_state_dir_unchanged() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+            "#,
+        );
+
+        config.resolve_state_dir(&std::env::temp_dir());
+        assert!(config.state_dir.is_none());
+    }
+
+    #[test]
+    fn test_tailscale_resolve_relative_cwd_becomes_absolute() {
+        let mut config = parse_tailscale(
+            r#"
+                name: ts
+                type: tailscale
+                state-dir: state
+            "#,
+        );
+
+        config.resolve_state_dir(Path::new("."));
+
+        let expected = std::env::current_dir()
+            .expect("process working directory")
+            .join("state");
+        assert_eq!(resolved_state_dir(&config), expected.as_path());
+        assert!(resolved_state_dir(&config).is_absolute());
     }
 }
 
@@ -994,204 +1145,19 @@ mod anytls_tests {
         assert_eq!(config.idle_session_timeout, Some(300));
         assert_eq!(config.min_idle_session, Some(2));
     }
-}
-
-#[cfg(test)]
-mod short_id_tests {
-    #[derive(serde::Deserialize, Debug)]
-    struct ShortIdWrapper {
-        #[serde(deserialize_with = "super::deserialize_short_id", default)]
-        short_id: String,
-    }
 
     #[test]
-    fn deserialize_short_id_plain_string() {
-        let yaml = "short_id: abc123";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "abc123");
-    }
-
-    #[test]
-    fn deserialize_short_id_null() {
-        let yaml = "short_id: null";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    #[test]
-    fn deserialize_short_id_tilde_unit() {
-        let yaml = "short_id: ~";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    #[test]
-    fn deserialize_short_id_empty_string() {
-        let yaml = "short_id: \"\"";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    #[test]
-    fn deserialize_short_id_hex_string() {
-        let yaml = "short_id: 0123456789abcdef";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "0123456789abcdef");
-    }
-
-    #[test]
-    fn deserialize_short_id_empty_seq() {
-        let yaml = "short_id: []";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    #[test]
-    fn deserialize_short_id_single_value_seq() {
-        let yaml = "short_id: [\"abc\"]";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "abc");
-    }
-
-    #[test]
-    fn deserialize_short_id_single_empty_string_seq() {
-        let yaml = "short_id: [\"\"]";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    #[test]
-    fn deserialize_short_id_multi_value_seq_rejected() {
-        let yaml = "short_id: [\"a\", \"b\"]";
-        let err = serde_yaml::from_str::<ShortIdWrapper>(yaml)
-            .expect_err("should reject multi-value sequence");
-        let msg = err.to_string();
+    fn test_map_serde_error_preserves_reason() {
+        let err: Result<serde_yaml::Value, _> =
+            serde_yaml::from_str("invalid: [unclosed");
+        let serde_err = err.unwrap_err();
+        let mapped = super::map_serde_error("test-proxy".to_string())(serde_err);
+        let msg = mapped.to_string();
         assert!(
-            msg.contains("reality short-id expects a single value"),
-            "unexpected error: {msg}"
+            msg.contains("test-proxy"),
+            "expected name in message: {msg}"
         );
-    }
-
-    #[test]
-    fn deserialize_short_id_triple_seq_rejected() {
-        let yaml = "short_id: [\"a\", \"b\", \"c\"]";
-        let err = serde_yaml::from_str::<ShortIdWrapper>(yaml)
-            .expect_err("should reject triple-value sequence");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("reality short-id expects a single value"),
-            "unexpected error: {msg}"
-        );
-    }
-
-    #[test]
-    fn deserialize_short_id_missing_field() {
-        let yaml = "other: value";
-        let w: ShortIdWrapper = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(w.short_id, "");
-    }
-
-    // --- Integration tests: RealityOpt within OutboundVless ---
-
-    #[test]
-    fn vless_reality_opts_with_short_id_string() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-  reality-opts:
-    public-key: abc123
-    short-id: deadbeef
-"#;
-        let v: super::OutboundVless = serde_yaml::from_str(yaml).unwrap();
-        let reality = v.reality_opts.expect("reality_opts should be Some");
-        assert_eq!(reality.public_key, "abc123");
-        assert_eq!(reality.short_id, "deadbeef");
-    }
-
-    #[test]
-    fn vless_reality_opts_with_null_short_id() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-  reality-opts:
-    public-key: abc123
-    short-id: null
-"#;
-        let v: super::OutboundVless = serde_yaml::from_str(yaml).unwrap();
-        let reality = v.reality_opts.expect("reality_opts should be Some");
-        assert_eq!(reality.short_id, "");
-    }
-
-    #[test]
-    fn vless_reality_opts_with_seq_short_id() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-  reality-opts:
-    public-key: abc123
-    short-id: ["ff"]
-"#;
-        let v: super::OutboundVless = serde_yaml::from_str(yaml).unwrap();
-        let reality = v.reality_opts.expect("reality_opts should be Some");
-        assert_eq!(reality.short_id, "ff");
-    }
-
-    #[test]
-    fn vless_reality_opts_without_short_id() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-  reality-opts:
-    public-key: abc123
-"#;
-        let v: super::OutboundVless = serde_yaml::from_str(yaml).unwrap();
-        let reality = v.reality_opts.expect("reality_opts should be Some");
-        assert_eq!(reality.short_id, "");
-    }
-
-    #[test]
-    fn vless_without_reality_opts() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-"#;
-        let v: super::OutboundVless = serde_yaml::from_str(yaml).unwrap();
-        assert!(v.reality_opts.is_none());
-    }
-
-    #[test]
-    fn vless_reality_opts_multi_seq_rejected() {
-        let yaml = r#"
-  type: vless
-  name: test
-  server: example.com
-  port: 443
-  uuid: test-uuid
-  reality-opts:
-    public-key: abc123
-    short-id: ["a", "b"]
-"#;
-        let err = serde_yaml::from_str::<super::OutboundVless>(yaml)
-            .expect_err("should reject multi-value short-id sequence");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("reality short-id expects a single value"),
-            "unexpected error: {msg}"
-        );
+        assert!(msg.contains("line"), "expected line in message: {msg}");
+        assert!(msg.contains("column"), "expected column in message: {msg}");
     }
 }

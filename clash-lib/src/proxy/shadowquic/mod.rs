@@ -1,23 +1,29 @@
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, str::FromStr};
+use std::{
+    collections::HashMap, fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc,
+};
 
 use async_trait::async_trait;
 
 use compat::UdpSessionWrapper;
+#[cfg(socket_mark)]
+use shadowquic::utils::socket_opt::SocketFactory;
 use shadowquic::{
     config,
+    dns::ResolverManager,
     msgs::socks5::SocksAddr as SQAddr,
     quic::QuicClient,
     shadowquic::{EndClient, outbound::ShadowQuicClient},
 };
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::PollSender;
 mod compat;
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-            ChainedDatagramWrapper, ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
+            InstrumentedDatagram, InstrumentedDatagramWrapper,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -27,19 +33,48 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse, utils::new_udp_socket,
+    PlainProxyAPIResponse,
 };
-use crate::app::dispatcher::ChainedStream;
+use crate::app::dispatcher::InstrumentedStream;
 // This is ugly, it may be exposed better by shadowquic in the future
 type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
 pub type HandlerOptions = config::ShadowQuicClientCfg;
 
+#[cfg(socket_mark)]
+struct MarkedSocketFactory {
+    inner: Arc<dyn SocketFactory>,
+    mark: crate::app::net::SocketMark,
+}
+
+#[cfg(socket_mark)]
+#[async_trait]
+impl SocketFactory for MarkedSocketFactory {
+    async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        let socket = self.inner.create_socket().await?;
+        self.mark.apply_to(&socket)?;
+        Ok(socket)
+    }
+}
+
+struct CachedConnection {
+    _endpoint: ShadowQuicClient,
+    peer: SocketAddr,
+    connection: SQConn,
+}
+
+impl CachedConnection {
+    fn live(&self) -> Option<SQConn> {
+        self.connection
+            .close_reason()
+            .is_none()
+            .then(|| self.connection.clone())
+    }
+}
+
 pub struct Handler {
     name: String,
     opts: HandlerOptions,
-    ep: OnceCell<ShadowQuicClient>, /* Must be created after session since server
-                                     * addr needs to be resolved */
-    conn: RwLock<Option<SQConn>>,
+    conn: RwLock<Option<CachedConnection>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,66 +86,64 @@ impl Handler {
         Self {
             name,
             opts,
-            ep: Default::default(),
             conn: Default::default(),
         }
     }
 
-    /// Resolve quic server DNS with clash DNS resolver
-    pub async fn prepare_endpoint(
+    async fn resolve_peer(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        last_peer: Option<SocketAddr>,
+    ) -> io::Result<SocketAddr> {
+        let addr = &self.opts.addr;
+        let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
+            .or_else(|_| SocksAddr::from_str(addr))
+            .map_err(new_io_error)?;
+        tracing::info!("resolving host:{:?}", sock_addr);
+        match sock_addr {
+            SocksAddr::Domain(host, port) => {
+                match resolver.resolve(&host, false).await {
+                    Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
+                    result => last_peer.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            result.err().unwrap_or_else(|| {
+                                anyhow::anyhow!("no address for {host}")
+                            }),
+                        )
+                    }),
+                }
+            }
+            SocksAddr::Ip(addr) => Ok(addr),
+        }
+    }
+
+    fn prepare_endpoint(
         &self,
         sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<&ShadowQuicClient> {
-        self.ep
-            .get_or_try_init(|| async {
-                let addr = self.opts.addr.clone();
-                let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
-                    .or(SocksAddr::from_str(&addr))
-                    .map_err(new_io_error)?;
-                tracing::info!("resolving host:{:?}", sock_addr);
-                let addr = match sock_addr {
-                    SocksAddr::Domain(host, port) => {
-                        let addr = resolver
-                            .resolve(&host, false)
-                            .await
-                            .map_err(|x| {
-                                io::Error::new(
-                                    io::ErrorKind::AddrNotAvailable,
-                                    format!(
-                                        "failed to resolve shadowquic domain \
-                                         name:{x:?}"
-                                    ),
-                                )
-                            })?
-                            .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                        SocketAddr::new(addr, port)
-                    }
-                    SocksAddr::Ip(socket_addr) => socket_addr,
-                };
-                let bind_addr = if addr.is_ipv4() {
-                    "0.0.0.0:0".parse().unwrap()
-                } else {
-                    "[::]:0".parse().unwrap()
-                };
-                let socket = new_udp_socket(
-                    Some(bind_addr),
-                    sess.iface.as_ref(),
-                    #[cfg(target_os = "linux")]
-                    sess.so_mark,
-                    Some(bind_addr),
-                )
-                .await?;
-
-                let mut ep = ShadowQuicClient::new_with_socket(
-                    self.opts.clone(),
-                    socket.into_std()?,
-                )
-                .map_err(new_io_error)?;
-                ep.config.addr = addr.to_string();
-                Ok(ep) as io::Result<ShadowQuicClient>
-            })
-            .await
+        addr: SocketAddr,
+    ) -> ShadowQuicClient {
+        let mut cfg = self.opts.clone();
+        // ShadowQUIC writes fw_mark verbatim. Keep marking under
+        // Clash's platform policy, after the socket has
+        // been bound and protected.
+        cfg.socket_opt.fw_mark = None;
+        cfg.socket_opt.bind_interface = sess
+            .iface
+            .as_ref()
+            .map(|iface| config::Interface::Device(iface.name.clone()));
+        cfg.addr = addr.to_string();
+        let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
+        #[cfg(socket_mark)]
+        let mut ep = ep;
+        #[cfg(socket_mark)]
+        if let Some(mark) = sess.so_mark {
+            ep.socket_factory = Arc::new(MarkedSocketFactory {
+                inner: ep.socket_factory,
+                mark,
+            });
+        }
+        ep
     }
 
     async fn prepare_conn(
@@ -118,17 +151,31 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<SQConn> {
-        let ep = self.prepare_endpoint(sess, resolver).await?;
-        if let Some(x) = &*self.conn.read().await
-            && x.close_reason().is_none()
+        if let Some(conn) = self
+            .conn
+            .read()
+            .await
+            .as_ref()
+            .and_then(CachedConnection::live)
         {
-            return Ok(x.clone());
+            return Ok(conn);
         }
-        let mut conn = self.conn.write().await;
+        let mut cached = self.conn.write().await;
+        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
+            return Ok(conn);
+        }
+        let addr = self
+            .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
+            .await?;
+        let ep = self.prepare_endpoint(sess, addr);
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
-        conn.replace(newconn.clone());
+        *cached = Some(CachedConnection {
+            _endpoint: ep,
+            peer: addr,
+            connection: newconn.clone(),
+        });
         Ok(newconn)
     }
 }
@@ -162,7 +209,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedStream> {
+    ) -> io::Result<BoxedInstrumentedStream> {
         let conn = self.prepare_conn(sess, resolver).await?;
         let conn = shadowquic::squic::outbound::connect_tcp(
             &conn,
@@ -172,7 +219,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        let s = ChainedStreamWrapper::new(conn);
+        let s = InstrumentedStreamWrapper::new(conn);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
     }
@@ -182,7 +229,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedDatagram> {
+    ) -> io::Result<BoxedInstrumentedDatagram> {
         let conn = self.prepare_conn(sess, resolver).await?;
         // clash-rs didn't expose udp associate address, so set to unspecified
         // address
@@ -200,7 +247,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        let chain = ChainedDatagramWrapper::new(UdpSessionWrapper {
+        let chain = InstrumentedDatagramWrapper::new(UdpSessionWrapper {
             s: PollSender::new(socket.0),
             r: socket.1,
             src_addr: sess.source.into(),
@@ -261,6 +308,31 @@ fn to_clash_socks_addr(x: SQAddr) -> SocksAddr {
             SocksAddr::Domain(String::from_utf8(domain.contents).unwrap(), x.port)
         }
     }
+}
+
+#[cfg(all(test, target_os = "android"))]
+#[tokio::test]
+async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
+    let handler = Handler::new(
+        "test".into(),
+        HandlerOptions {
+            addr: "127.0.0.1:443".into(),
+            ..Default::default()
+        },
+    );
+    // A netId bit is ignored in VpnService builds and rejected with TPROXY.
+    let sess = Session {
+        so_mark: Some(1.into()),
+        ..Default::default()
+    };
+    let ep = handler.prepare_endpoint(&sess, "127.0.0.1:443".parse()?);
+    assert_eq!(ep.config.socket_opt.fw_mark, None);
+    let socket = ep.socket_factory.create_socket().await;
+    #[cfg(socket_mark)]
+    assert_eq!(socket.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    #[cfg(not(socket_mark))]
+    drop(socket?);
+    Ok(())
 }
 
 #[cfg(all(test, docker_test))]
@@ -376,270 +448,117 @@ log-level: "trace"
     }
 }
 
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use std::io::Write as _;
+impl<S: tokio::io::AsyncWrite + Unpin + Send, R: tokio::io::AsyncRead + Unpin + Send>
+    crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
+{
+}
 
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+    use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
+
+    async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
+        crate::setup_default_crypto_provider();
+        #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+        let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
+        let user = config::AuthUser {
+            username: "test".into(),
+            password: uuid::Uuid::new_v4().to_string(),
+        };
+        let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            users: vec![user.clone()],
+            jls_upstream: config::JlsUpstream {
+                addr: "localhost:443".into(),
+                ..Default::default()
             },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const CONTAINER_PORT: u16 = 10002;
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    // Inlined from shadowquic.yaml
-    const SHADOWQUIC_SERVER_CONFIG: &str = r#"inbound:
-    type: shadowquic
-    bind-addr: 0.0.0.0:10002
-    users:
-      - password: "12345678"
-        username: "87654321"
-    jls-upstream:
-        addr: "echo.free.beeceptor.com:443"
-    alpn: ["h3"]
-    congestion-control: bbr
-    zero-rtt: true
-outbound:
-    type: direct
-log-level: "info"
-"#;
-
-    // Note: over-stream is a client-side setting; the server auto-detects the
-    // mode, so we use the same server config as for plain shadowquic.
-    const SHADOWQUIC_OVER_STREAM_SERVER_CONFIG: &str = r#"inbound:
-    type: shadowquic
-    bind-addr: 0.0.0.0:10002
-    users:
-      - password: "12345678"
-        username: "87654321"
-    jls-upstream:
-        addr: "echo.free.beeceptor.com:443"
-    alpn: ["h3"]
-    congestion-control: bbr
-    zero-rtt: true
-outbound:
-    type: direct
-log-level: "info"
-"#;
-
-    async fn get_shadowquic_runner() -> anyhow::Result<DockerTestRunner> {
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(SHADOWQUIC_SERVER_CONFIG.as_bytes())?;
-
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_SHADOWQUIC)
-            .no_port()
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/shadowquic/config.yaml")])
-            .build()
-            .await?;
-        drop(tmp);
-        Ok(runner)
+            alpn: vec!["h3".into()],
+            initial_mtu: 1200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        server.init().await.unwrap();
+        let opts = HandlerOptions {
+            addr: server.endpoint.local_addr().unwrap().to_string(),
+            username: user.username,
+            password: user.password,
+            server_name: "localhost".into(),
+            alpn: vec!["h3".into()],
+            initial_mtu: 1200,
+            ..Default::default()
+        };
+        (server, opts)
     }
 
     #[tokio::test]
-    async fn e2e_throughput_shadowquic_plain() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
+    async fn concurrent_dials_share_one_connection() {
+        let (_server, opts) = loopback_server().await;
+        let handler = Handler::new("test".into(), opts);
+        let sess = Session::default();
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let mut first =
+            std::pin::pin!(handler.prepare_conn(&sess, resolver.clone()));
+        let mut second = std::pin::pin!(handler.prepare_conn(&sess, resolver));
 
-        let container = get_shadowquic_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: shadowquic
-    server: {server}
-    port: {port}
-    password: "12345678"
-    username: "87654321"
-    server-name: echo.free.beeceptor.com
-    alpn:
-      - h3
-    zero-rtt: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "shadowquic-plain",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
+        // Queue both readers so both observe the cold cache before either can
+        // write.
+        let guard = handler.conn.write().await;
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(guard);
+        let (a, b) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::try_join!(first, second)
             })
             .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.stable_id(), b.stable_id());
     }
 
     #[tokio::test]
-    async fn e2e_throughput_shadowquic_plain_netem() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
+    async fn reconnect_resolves_again_and_keeps_the_last_working_peer() {
+        use std::net::{IpAddr, Ipv6Addr};
+        fn answer(ip: Option<IpAddr>) -> ThreadSafeDNSResolver {
+            let mut resolver = MockClashResolver::new();
+            resolver
+                .expect_resolve()
+                .once()
+                .return_once(move |_, _| Ok(ip));
+            Arc::new(resolver)
+        }
 
-        let container = get_shadowquic_runner().await?;
-        container.apply_netem(50, 1.0).await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: shadowquic
-    server: {server}
-    port: {port}
-    password: "12345678"
-    username: "87654321"
-    server-name: echo.free.beeceptor.com
-    alpn:
-      - h3
-    zero-rtt: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "shadowquic-plain-netem",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
+        let (server, mut opts) = loopback_server().await;
+        let addr = server.endpoint.local_addr().unwrap();
+        opts.addr = format!("endpoint.test:{}", addr.port());
+        let handler = Handler::new("test".into(), opts);
+        let sess = Session::default();
+        assert_eq!(
+            handler
+                .prepare_conn(&sess, answer(None))
                 .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    async fn get_shadowquic_over_stream_runner() -> anyhow::Result<DockerTestRunner>
-    {
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(SHADOWQUIC_OVER_STREAM_SERVER_CONFIG.as_bytes())?;
-
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_SHADOWQUIC)
-            .no_port()
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/shadowquic/config.yaml")])
-            .build()
-            .await?;
-        drop(tmp);
-        Ok(runner)
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_shadowquic_over_stream() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_shadowquic_over_stream_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: shadowquic
-    server: {server}
-    port: {port}
-    password: "12345678"
-    username: "87654321"
-    server-name: echo.free.beeceptor.com
-    alpn:
-      - h3
-    zero-rtt: true
-    over-stream: true
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
+                .err()
+                .expect("missing initial DNS answer")
+                .kind(),
+            io::ErrorKind::AddrNotAvailable
         );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "shadowquic-over-stream",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
+        let conn = handler
+            .prepare_conn(&sess, answer(Some(addr.ip())))
             .await
+            .unwrap();
+        conn.close(0u32.into(), b"reconnect");
+        // An unspecified remote address fails immediately, without sending
+        // traffic.
+        assert!(
+            handler
+                .prepare_conn(&sess, answer(Some(Ipv6Addr::UNSPECIFIED.into())))
+                .await
+                .is_err()
+        );
+        let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
+        assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
     }
 }

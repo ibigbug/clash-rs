@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedStream,
-            ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -31,7 +31,8 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyStream, utils::RemoteConnector,
+    OutboundType, PlainProxyAPIResponse,
+    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
 /// Wrapper for `ChannelStream` for `Debug` trait
@@ -167,14 +168,45 @@ impl OutboundHandler for Handler {
     async fn connect_stream(
         &self,
         sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedStream> {
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<BoxedInstrumentedStream> {
+        let dialer = self.connector.read().await;
+
+        self.connect_stream_with_connector(
+            sess,
+            resolver,
+            dialer
+                .as_ref()
+                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
+                .as_ref(),
+        )
+        .await
+    }
+
+    async fn connect_stream_with_connector(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<BoxedInstrumentedStream> {
+        let stream = connector
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
+
         // key exchange algorithms
         let kex = Cow::Borrowed(KEX_ALGORITHMS);
         // host key algorithms
         let key = match self.opts.host_key_algorithms.clone() {
             Some(host_key_algorithms) => Cow::Owned(host_key_algorithms),
-            None => Default::default(),
+            // An empty list would offer no host key algorithms at all and fail
+            // every handshake, so fall back to russh's defaults.
+            None => Preferred::DEFAULT.key,
         };
         // TODO: make inactivity_timeout configurable
         let config = client::Config {
@@ -198,11 +230,9 @@ impl OutboundHandler for Handler {
         });
         let sh = connector::Client { server_public_key };
 
-        // TODO: adding fw_mark
-        let mut session =
-            client::connect(config, (self.opts.server.as_str(), self.opts.port), sh)
-                .await
-                .map_err(io::Error::other)?;
+        let mut session = client::connect_stream(config, stream, sh)
+            .await
+            .map_err(io::Error::other)?;
 
         auth0(&mut session, &self.opts).await?;
 
@@ -216,11 +246,10 @@ impl OutboundHandler for Handler {
             )
             .await
             .map_err(io::Error::other)?;
-        let s = Box::new(ChannelStreamWrapper {
+        let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
             inner: channel.into_stream(),
         });
-        let chained: ChainedStreamWrapper<Box<dyn ProxyStream>> =
-            ChainedStreamWrapper::new(s);
+        let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -230,7 +259,7 @@ impl OutboundHandler for Handler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedChainedDatagram> {
+    ) -> std::io::Result<BoxedInstrumentedDatagram> {
         Err(new_io_error("ssh udp is not implemented yet"))
     }
 
@@ -382,8 +411,8 @@ mod tests {
 
         // IMPORTANT: Container expects sshd_config at /config/sshd/sshd_config
         // Our source has it at ssh_host_keys/sshd_config, but the container
-        // startup script will ignore/delete it from there and generate a default
-        // config if /config/sshd/sshd_config doesn't exist.
+        // startup script will ignore/delete it from there and generate a
+        // default config if /config/sshd/sshd_config doesn't exist.
         // So we need to copy it to the correct location.
         let source_sshd_config = ssh_config_tmp_path
             .join("ssh_host_keys")
@@ -409,8 +438,8 @@ mod tests {
             .await?;
 
         // Generate host key pairs (ecdsa, ed25519, and rsa for test_ssh2)
-        // Note: RSA key generation doesn't need hash parameter (hash is only for
-        // signing)
+        // Note: RSA key generation doesn't need hash parameter (hash is only
+        // for signing)
         let name_and_key_pairs = [
             (
                 "ecdsa",
@@ -606,267 +635,4 @@ mod tests {
     }
 }
 
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use std::{future::Future, path::PathBuf, pin::Pin};
-
-    use rand_chacha::rand_core::SeedableRng;
-    use russh::keys::Algorithm;
-
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const SSH_PORT: u16 = 2222;
-    const PASSWORD: &str = "123456789";
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    fn gen_ssh_key_pair(
-        algo: russh::keys::Algorithm,
-    ) -> anyhow::Result<(String, String)> {
-        let mut rng = rand_chacha::ChaCha12Rng::from_seed(Default::default());
-        let ssh_private_key = russh::keys::PrivateKey::random(&mut rng, algo)?;
-        let ssh_public_key = ssh_private_key.public_key();
-        let ssh_private_key_str = ssh_private_key
-            .to_openssh(ssh_key::LineEnding::LF)?
-            .to_string();
-        let ssh_public_key_str = ssh_public_key.to_openssh()?;
-        Ok((ssh_private_key_str, ssh_public_key_str))
-    }
-
-    fn copy_dir_recursive<'a>(
-        src: &'a std::path::Path,
-        dst: &'a std::path::Path,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>> {
-        Box::pin(async move {
-            tokio::fs::create_dir_all(dst).await?;
-            let mut entries = tokio::fs::read_dir(src).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                let src_path = entry.path();
-                let dst_path = dst.join(entry.file_name());
-                if entry.file_type().await?.is_dir() {
-                    copy_dir_recursive(&src_path, &dst_path).await?;
-                } else {
-                    tokio::fs::copy(&src_path, &dst_path).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    async fn prepare_ssh_config_dir(
-        base_dir: &std::path::Path,
-    ) -> anyhow::Result<tempfile::TempDir> {
-        let temp_dir = tempfile::tempdir()?;
-        let ssh_config_path = base_dir.join("ssh");
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-
-        copy_dir_recursive(&ssh_config_path, &ssh_config_tmp_path).await?;
-
-        // Container expects sshd_config at /config/sshd/sshd_config
-        let source_sshd_config = ssh_config_tmp_path
-            .join("ssh_host_keys")
-            .join("sshd_config");
-        let target_sshd_dir = ssh_config_tmp_path.join("sshd");
-        tokio::fs::create_dir_all(&target_sshd_dir).await?;
-        tokio::fs::copy(&source_sshd_config, target_sshd_dir.join("sshd_config"))
-            .await?;
-
-        tokio::fs::create_dir_all(&ssh_config_tmp_path.join("logs").join("openssh"))
-            .await?;
-
-        // Generate server host key pairs
-        let host_key_path = ssh_config_tmp_path.join("ssh_host_keys");
-        for (name, algo) in [
-            (
-                "ecdsa",
-                Algorithm::Ecdsa {
-                    curve: russh::keys::EcdsaCurve::NistP256,
-                },
-            ),
-            ("ed25519", Algorithm::Ed25519),
-        ] {
-            let (private_key, public_key) = gen_ssh_key_pair(algo)?;
-            tokio::fs::write(
-                host_key_path.join(format!("ssh_host_{name}_key")),
-                private_key,
-            )
-            .await?;
-            tokio::fs::write(
-                host_key_path.join(format!("ssh_host_{name}_key.pub")),
-                public_key,
-            )
-            .await?;
-        }
-
-        Ok(temp_dir)
-    }
-
-    async fn get_ssh_runner(
-        ssh_config_tmp_path: PathBuf,
-    ) -> anyhow::Result<DockerTestRunner> {
-        let password_env = format!("USER_PASSWORD={}", PASSWORD);
-        DockerTestRunnerBuilder::new()
-            .image(IMAGE_OPENSSH)
-            .env(&[
-                "PUID=1000",
-                "PGID=1000",
-                "TZ=Etc/UTC",
-                "SUDO_ACCESS=true",
-                "PASSWORD_ACCESS=true",
-                &password_env,
-            ])
-            .no_port()
-            .mounts(&[(ssh_config_tmp_path.to_str().unwrap(), "/config")])
-            .build()
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_ssh_password() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let test_config_dir = config_helper::test_config_base_dir();
-        let temp_dir = prepare_ssh_config_dir(&test_config_dir).await?;
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-
-        let container = get_ssh_runner(ssh_config_tmp_path).await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("ssh container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = test_config_dir
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: ssh
-    server: {server}
-    port: {port}
-    username: linuxserver.io
-    password: "{password}"
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = SSH_PORT,
-            password = PASSWORD,
-        );
-        let binary = find_clash_rs_binary();
-
-        // Keep temp_dir alive until after the test
-        let result = container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "ssh-password",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await;
-        drop(temp_dir);
-        result
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_ssh_ed25519() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let test_config_dir = config_helper::test_config_base_dir();
-        let temp_dir = prepare_ssh_config_dir(&test_config_dir).await?;
-        let ssh_config_tmp_path = temp_dir.path().join("ssh");
-        let private_key_path = ssh_config_tmp_path
-            .join(".ssh")
-            .join("test_ed25519")
-            .to_str()
-            .unwrap()
-            .to_owned();
-
-        let container = get_ssh_runner(ssh_config_tmp_path).await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("ssh container has no IP"))?;
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = test_config_dir
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: ssh
-    server: {server}
-    port: {port}
-    username: linuxserver.io
-    private-key: "{private_key_path}"
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = SSH_PORT,
-            private_key_path = private_key_path,
-        );
-        let binary = find_clash_rs_binary();
-
-        // Keep temp_dir alive until after the test
-        let result = container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "ssh-ed25519",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await;
-        drop(temp_dir);
-        result
-    }
-}
+impl crate::proxy::ProxyStream for ChannelStreamWrapper {}

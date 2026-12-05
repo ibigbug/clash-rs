@@ -1,7 +1,10 @@
 use crate::{
     Error,
-    app::remote_content_manager::providers::rule_provider::{
-        RuleSetBehavior, RuleSetFormat,
+    app::{
+        net::SocketMark,
+        remote_content_manager::providers::rule_provider::{
+            RuleSetBehavior, RuleSetFormat,
+        },
     },
 };
 use educe::Educe;
@@ -46,10 +49,30 @@ impl Default for DnsHijack {
     }
 }
 
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunStack {
+    Mips,
+    System,
+    Gvisor,
+    Mixed,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunConfig {
+    /// Enable the TUN device. Defaults to false.
+    #[serde(default)]
     pub enable: bool,
+    #[serde(default)]
+    pub auto_redirect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<TunStack>,
+    /// Accepted for compatibility with shared profiles. Windows routing ignores
+    /// this list.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_interface: Vec<String>,
     #[serde(alias = "device-url", alias = "device")]
     #[serde(default = "default_tun_device_id")]
     /// tun interface device id
@@ -73,12 +96,20 @@ pub struct TunConfig {
     pub routes: Option<Vec<String>>,
     #[serde(default)]
     pub route_all: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_route: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_address: Vec<ipnet::IpNet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_exclude_address: Vec<ipnet::IpNet>,
     pub mtu: Option<u16>,
     /// fwmark on Linux only
-    pub so_mark: Option<u32>,
+    pub so_mark: Option<SocketMark>,
     /// policy routing table on Linux only
     #[serde(default = "default_route_table")]
     pub route_table: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_detect_interface: Option<bool>,
     /// Will hijack UDP:53 DNS queries to the Clash DNS server if set to true
     /// setting to a list has the same effect as setting to true
     #[serde(default)]
@@ -153,7 +184,7 @@ impl Display for LogLevel {
 ///   #   dot: 127.0.0.1:53554
 ///   #   doh: 127.0.0.1:53555
 ///
-///   # ipv6: false # when the false, response to AAAA questions will be empty
+///   # ipv6: false # Enable IPv6 in the DNS resolver
 ///
 ///   # These nameservers are used to resolve the DNS nameserver hostnames
 /// below.   # Specify IP addresses only
@@ -162,6 +193,7 @@ impl Display for LogLevel {
 ///     - 8.8.8.8
 ///   enhanced-mode: fake-ip
 ///   fake-ip-range: 198.18.0.2/16 # Fake IP addresses pool CIDR
+///   # fake-ip-range6: fdfe:dcba:9876::1/64 # Optional IPv6 pool
 ///   # use-hosts: true # lookup hosts and return IP record
 ///
 ///   # Hostnames in this list will not be resolved with fake IPs
@@ -400,6 +432,8 @@ pub struct Config {
     /// Log level
     /// Either `debug`, `info`, `warning`, `error` or `off`
     pub log_level: LogLevel,
+    /// Measure latency again on the established HTTP connection.
+    pub unified_delay: bool,
     /// DNS client/server settings
     pub dns: DNS,
     /// Profile settings
@@ -425,8 +459,10 @@ pub struct Config {
     pub asn_mmdb_download_url: Option<String>,
     /// Geosite database path relative to the $CWD
     pub geosite: Option<String>,
-    /// Geosite database download url
-    pub geosite_download_url: Option<String>,
+    /// GeoSite download mirrors, in preference order. Also accepts a single
+    /// URL.
+    #[serde(default, deserialize_with = "super::utils::deserialize_download_urls")]
+    pub geosite_download_url: Option<Vec<String>>,
 
     // these options has default vals,
     // and needs extra processing
@@ -451,23 +487,20 @@ pub struct Config {
     pub external_ui_url: Option<String>,
     /// external controller secret
     pub secret: Option<String>,
-    /// CORS allowed origins
-    /// # examples
-    /// ```yaml
-    /// cors-allow-origins:
-    ///   - "https://example.com"
-    #[serde(rename = "cors-allow-origins")]
+    /// CORS policy for the external controller.
+    pub external_controller_cors: Option<ExternalControllerCors>,
+    /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,
-    /// outbound interface name
-    /// # Note
-    /// - not implemented yet
+    /// Outbound interface name or local IP address to use when TUN is enabled.
+    /// On FreeBSD, leave this unset to use the default route.
+    #[serde(alias = "interface-name")]
     pub interface: Option<String>,
     /// fwmark on Linux only
     /// # Note
     /// - traffics originated from clash will be marked with this value
     /// - so you can use this value to match the traffic in iptables to avoid
     ///   traffic loops
-    pub routing_mark: Option<u32>,
+    pub routing_mark: Option<SocketMark>,
     #[serde(rename = "proxy-providers")]
     /// proxy provider settings
     pub proxy_provider: Option<HashMap<String, OutboundProxyProviderDef>>,
@@ -492,6 +525,9 @@ pub struct Config {
     /// top-level port shortcuts when both are present.
     pub listeners: Option<Vec<InboundOpts>>,
 
+    /// Fixed-target TCP and UDP port forwards.
+    pub tunnels: Option<Vec<super::tunnel::Tunnel>>,
+
     #[serde(rename = "inbound-providers")]
     /// Remote or file-based inbound listener providers. Keyed by provider name.
     pub inbound_provider: Option<HashMap<String, InboundProviderDef>>,
@@ -505,6 +541,14 @@ impl TryFrom<PathBuf> for Config {
         let config = content.parse::<Config>()?;
         Ok(config)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ExternalControllerCors {
+    pub allow_origins: Option<Vec<String>>,
+    #[serde(default = "crate::common::utils::default_bool_true")]
+    pub allow_private_network: bool,
 }
 
 impl FromStr for Config {
@@ -526,6 +570,39 @@ impl FromStr for Config {
         serde_yaml::from_value(val).map_err(|e| {
             Error::InvalidConfig(format!("could not parse config content: {e}"))
         })
+    }
+}
+
+/// Strict-mode parse: deserialize the config and reject any unknown key at any
+/// depth (via `serde_ignored`). Ordinary parsing ignores unknown keys since the
+/// config structs no longer use `deny_unknown_fields`; `--strict-config` routes
+/// through here to opt into rejection.
+pub(crate) fn check_unknown_fields(s: &str) -> crate::Result<Config> {
+    let mut val: Value = serde_yaml::from_str(s).map_err(|e| {
+        Error::InvalidConfig(format!("couldn't parse config content: {e}"))
+    })?;
+    val.apply_merge().map_err(|e| {
+        Error::InvalidConfig(format!(
+            "failed to process anchors in config content: {e}"
+        ))
+    })?;
+
+    let mut unknown: Vec<String> = Vec::new();
+    let cfg = serde_ignored::deserialize::<_, _, Config>(val, |path| {
+        unknown.push(path.to_string());
+    })
+    .map_err(|e| {
+        Error::InvalidConfig(format!("could not parse config content: {e}"))
+    })?;
+
+    if unknown.is_empty() {
+        Ok(cfg)
+    } else {
+        Err(Error::InvalidConfig(format!(
+            "unknown field(s) in config: {}; omit --strict-config to suppress this \
+             error",
+            unknown.join(", ")
+        )))
     }
 }
 
@@ -607,7 +684,7 @@ pub enum DNSListen {
 /// ```yaml
 /// dns:
 ///   enable: true
-///   ipv6: false # when the false, response to AAAA questions will be empty
+///   ipv6: false # Enable IPv6 in the DNS resolver
 ///   listen:
 ///     udp: 127.0.0.1:53553
 ///     tcp: 127.0.0.1:53553
@@ -632,7 +709,8 @@ pub struct DNS {
     /// When disabled, system DNS config will be used
     /// All other DNS related options will only be used when this is enabled
     pub enable: bool,
-    /// When false, response to AAAA questions will be empty
+    /// When false, AAAA answers are empty except for names forwarded upstream
+    /// by fake-IP exclusions.
     pub ipv6: bool,
     /// Whether to use `Config::hosts` when resolving hostnames
     #[educe(Default = true)]
@@ -651,6 +729,11 @@ pub struct DNS {
     /// Fake IP addresses pool CIDR
     #[educe(Default = "198.18.0.1/16")]
     pub fake_ip_range: String,
+    /// Optional IPv6 fake-IP pool CIDR, empty by default.
+    /// Requires both `ipv6` and `dns.ipv6`.
+    /// TUN takes its IPv6 address from this range unless `gateway-v6` is set,
+    /// except on macOS, where `gateway-v6` has to be set.
+    pub fake_ip_range6: String,
     /// Fake IP addresses filter
     pub fake_ip_filter: Vec<String>,
     /// Default nameservers, used to resolve DoH hostnames
@@ -712,6 +795,15 @@ pub struct EdnsClientSubnet {
 pub struct Experimental {
     /// buffer size for tcp stream bidirectional copy
     pub tcp_buffer_size: Option<usize>,
+    /// buffer size for AnyTLS duplex pipe (default 16384 = 16KB)
+    pub anytls_duplex_buffer_size: Option<usize>,
+    /// buffer size for AnyTLS relay read buffer (default 4096 = 4KB)
+    pub anytls_relay_buffer_size: Option<usize>,
+    /// max entries in the closed-flows ring buffer (default 50, lower saves
+    /// RAM)
+    pub closed_flows_cap: Option<usize>,
+    #[serde(default)]
+    pub ignore_resolve_fail: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -825,8 +917,9 @@ pub struct HttpRuleProviderDef {
 pub struct FileRuleProviderDef {
     /// Path to the rule set file, relative to the working directory.
     pub path: String,
-    /// Polling interval in seconds to detect file changes. `None` disables
-    /// polling.
+    /// Optional polling interval in seconds. Local files are already
+    /// live-reloaded via OS file-system events, so this is only an occasional
+    /// fallback; `None` disables polling.
     pub interval: Option<u64>,
     /// How to interpret the rule entries: `domain`, `ipcidr`, or `classical`.
     pub behavior: RuleSetBehavior,
@@ -856,10 +949,17 @@ pub struct InlineRuleProviderDef {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{
-        def::Port,
-        internal::proxy::{OutboundGroupProtocol, OutboundProxyProtocol},
-    };
+    use crate::config::{def::Port, internal::proxy::OutboundProxyProviderDef};
+    // Only the feature-gated tests below match on these.
+    #[cfg(feature = "shadowsocks")]
+    use crate::config::internal::proxy::OutboundGroupProtocol;
+    #[cfg(any(
+        feature = "shadowsocks",
+        feature = "tuic",
+        feature = "wireguard",
+        feature = "ssh"
+    ))]
+    use crate::config::internal::proxy::OutboundProxyProtocol;
 
     use super::Config;
 
@@ -870,6 +970,63 @@ mod tests {
         "#;
         let c = cfg.parse::<Config>().expect("should parse");
         assert_eq!(c.port, Some(Port(9090)));
+    }
+
+    #[test]
+    fn tun_enable_defaults_to_false() {
+        for (yaml, expected) in [
+            ("tun: {}", false),
+            ("tun: {mtu: 1400}", false),
+            ("tun: {enable: false}", false),
+            ("tun: {enable: true}", true),
+        ] {
+            for parsed in [yaml.parse::<Config>(), super::check_unknown_fields(yaml)]
+            {
+                assert_eq!(parsed.unwrap().tun.unwrap().enable, expected, "{yaml}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_routing_marks() {
+        for value in [1 << 21, 1 << 23, 1 << 26, 1 << 28, 0x7ce0_0000] {
+            let yaml = format!("routing-mark: {value}");
+            for parsed in
+                [yaml.parse::<Config>(), super::check_unknown_fields(&yaml)]
+            {
+                assert_eq!(parsed.unwrap().routing_mark, Some(value.into()));
+            }
+        }
+        for value in [
+            100,
+            6666,
+            1 << 20,
+            1 << 24,
+            1 << 25,
+            (1 << 28) | (1 << 24),
+            (1 << 29) | (1 << 25),
+            1u32 << 31,
+        ] {
+            let yaml = format!("routing-mark: {value}");
+            for parsed in
+                [yaml.parse::<Config>(), super::check_unknown_fields(&yaml)]
+            {
+                let mark = parsed.map(|cfg| cfg.routing_mark);
+                #[cfg(all(target_os = "android", socket_mark))]
+                {
+                    let message = mark.unwrap_err().to_string();
+                    assert!(
+                        message.contains(&format!(
+                            "routing-mark {value} ({value:#010x})"
+                        )),
+                        "{message}"
+                    );
+                    assert!(message.contains("mask 0x7ce00000"), "{message}");
+                }
+                #[cfg(not(all(target_os = "android", socket_mark)))]
+                assert_eq!(mark.unwrap(), Some(value.into()));
+            }
+        }
     }
 
     #[test]
@@ -893,6 +1050,123 @@ mod tests {
                    1\n    cipher: chacha20-ietf\n    password: p\n    obfs: \
                    plain\n    protocol: origin\n";
         assert!(ssr.parse::<Config>().is_err(), "ssr should be rejected");
+    }
+
+    #[test]
+    fn parse_ignores_unknown_top_level_field() {
+        let cfg = r#"
+port: 9090
+ports: 8080
+"#;
+        let parsed = cfg
+            .parse::<Config>()
+            .expect("unknown top-level fields should be ignored");
+        assert_eq!(parsed.port.expect("port should be set"), Port(9090));
+    }
+
+    #[test]
+    fn parse_ignores_unknown_nested_dns_field() {
+        let cfg = r#"
+dns:
+  enable: true
+  nameserver:
+    - 8.8.8.8
+  nonexistent-field: 198.18.0.1/16
+"#;
+        let parsed = cfg
+            .parse::<Config>()
+            .expect("unknown dns fields should be ignored");
+        assert!(parsed.dns.enable);
+    }
+
+    #[test]
+    fn parse_ignores_unknown_field_in_inner_struct() {
+        // Unknown key in an inner struct is ignored; known fields still apply.
+        let cfg = r#"
+dns:
+  fallback-filter:
+    geoip: false
+    some-future-option: 1
+"#;
+        let parsed = cfg
+            .parse::<Config>()
+            .expect("unknown inner-struct field should be ignored");
+        assert!(!parsed.dns.fallback_filter.geo_ip);
+    }
+
+    #[test]
+    fn check_unknown_fields_rejects_unknown_inner_struct_field() {
+        // ...but strict mode still rejects it, at any depth.
+        let cfg = r#"
+dns:
+  fallback-filter:
+    some-future-option: 1
+"#;
+        assert!(
+            super::check_unknown_fields(cfg).is_err(),
+            "strict check should reject unknown inner-struct field"
+        );
+    }
+
+    #[test]
+    fn check_unknown_fields_rejects_unknown_top_level() {
+        let cfg = r#"
+port: 9090
+ports: 8080
+"#;
+        assert!(
+            super::check_unknown_fields(cfg).is_err(),
+            "strict check should reject unknown top-level field"
+        );
+    }
+
+    #[test]
+    fn check_unknown_fields_rejects_unknown_dns_field() {
+        let cfg = r#"
+dns:
+  enable: true
+  nameserver:
+    - 8.8.8.8
+  nonexistent-field: 198.18.0.1/16
+"#;
+        assert!(
+            super::check_unknown_fields(cfg).is_err(),
+            "strict check should reject unknown dns field"
+        );
+    }
+
+    #[test]
+    fn check_unknown_fields_tun_exclude_interface() {
+        let yaml = "tun:\n  exclude-interface: [eth0, eth1]\n";
+        let config = super::check_unknown_fields(yaml);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                config.unwrap().tun.unwrap().exclude_interface,
+                ["eth0", "eth1"]
+            );
+            assert!(
+                super::check_unknown_fields("tun:\n  exclude-interface: eth0\n")
+                    .is_err()
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(config.is_err());
+    }
+
+    #[test]
+    fn check_unknown_fields_accepts_valid_config() {
+        let cfg = r#"
+port: 9090
+dns:
+  enable: true
+  nameserver:
+    - 8.8.8.8
+"#;
+        assert!(
+            super::check_unknown_fields(cfg).is_ok(),
+            "strict check should accept a fully valid config"
+        );
     }
 
     /// Verify multi-protocol DNS listen config parses correctly.
@@ -977,6 +1251,8 @@ rule-providers:
         }
     }
 
+    /// The example uses `type: ss` proxies.
+    #[cfg(feature = "shadowsocks")]
     #[test]
     fn parse_example() {
         let example_cfg = r###"
@@ -999,8 +1275,8 @@ log-level: info
 ipv6: false
 external-controller: 127.0.0.1:9090
 external-ui: folder
-interface-name: en0
-routing-mark: 6666
+interface: en0
+routing-mark: 0x20000000
 
 hosts: {}
 
@@ -1275,11 +1551,7 @@ rules:
         assert_eq!(des.dns.fallback_filter.geo_ip_code, String::from("CN"));
 
         let proxies = des.proxy.as_ref().expect("proxies should be set");
-        // 3 ss entries only counted when the shadowsocks feature is enabled
-        #[cfg(feature = "shadowsocks")]
         assert_eq!(proxies.len(), 14);
-        #[cfg(not(feature = "shadowsocks"))]
-        assert_eq!(proxies.len(), 11);
 
         // vless parses with correct name
         let vless = proxies
@@ -1311,23 +1583,20 @@ rules:
             assert_eq!(h.password, "hy2-password");
         }
 
-        #[cfg(feature = "shadowsocks")]
-        {
-            let proxy2 = &proxies[2];
-            if let OutboundProxyProtocol::Ss(ss) = proxy2 {
-                assert_eq!(ss.common_opts.name, "ss3");
-                assert_eq!(
-                    ss.plugin_opts
-                        .as_ref()
-                        .unwrap()
-                        .get("mode")
-                        .unwrap()
-                        .as_str(),
-                    Some("websocket")
-                );
-            } else {
-                panic!("expected Ss proxy at index 2");
-            }
+        let proxy2 = &proxies[2];
+        if let OutboundProxyProtocol::Ss(ss) = proxy2 {
+            assert_eq!(ss.common_opts.name, "ss3");
+            assert_eq!(
+                ss.plugin_opts
+                    .as_ref()
+                    .unwrap()
+                    .get("mode")
+                    .unwrap()
+                    .as_str(),
+                Some("websocket")
+            );
+        } else {
+            panic!("expected Ss proxy at index 2");
         }
 
         // Verify all proxy group types parse
@@ -1397,6 +1666,35 @@ rules:
         assert_eq!(providers.len(), 2);
         assert!(providers.contains_key("provider1"));
         assert!(providers.contains_key("test"));
+    }
+
+    #[test]
+    fn parse_proxy_providers_without_path() {
+        let cfg = r#"
+proxy-providers:
+  kycloud:
+    type: http
+    url: "https://sub.kycloud.org/api/v1/client/subscribe?token=xxx"
+"#;
+        let des = cfg
+            .parse::<Config>()
+            .expect("should parse config with optional proxy-provider path");
+        let providers = des.proxy_provider.expect("proxy-providers should be set");
+        assert_eq!(providers.len(), 1);
+        let p = providers
+            .get("kycloud")
+            .expect("kycloud provider should exist");
+        if let OutboundProxyProviderDef::Http(h) = p {
+            assert_eq!(
+                h.url,
+                "https://sub.kycloud.org/api/v1/client/subscribe?token=xxx"
+            );
+            assert_eq!(h.path, None);
+            assert_eq!(h.interval, None);
+            assert_eq!(h.health_check, None);
+        } else {
+            panic!("expected Http proxy provider");
+        }
     }
 
     /// Feature-gated tests for TUIC proxy type parsing.

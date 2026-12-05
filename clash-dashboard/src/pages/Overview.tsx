@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { ConnectionsData, PatchableConfig, ClashConfig } from '../lib/api';
+import { useI18n, type MessageKey } from '../i18n';
 
 function formatSpeed(bytes: number): string {
   if (bytes < 1024) return `${bytes} B/s`;
@@ -30,6 +31,12 @@ function formatMB(bytes: number): string {
 }
 
 const MODES = ['direct', 'rule', 'global'] as const;
+
+const MODE_LABELS: Record<(typeof MODES)[number], MessageKey> = {
+  direct: 'overview.modeDirect',
+  rule: 'overview.modeRule',
+  global: 'overview.modeGlobal',
+};
 
 interface VividStatCardProps {
   label: string;
@@ -83,6 +90,14 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 
 
 const LOG_LEVELS = ['trace', 'debug', 'info', 'warning', 'error', 'silent'] as const;
+const LOG_LEVEL_LABELS: Record<(typeof LOG_LEVELS)[number], MessageKey> = {
+  trace: 'overview.logLevelTrace',
+  debug: 'overview.logLevelDebug',
+  info: 'overview.logLevelInfo',
+  warning: 'overview.logLevelWarning',
+  error: 'overview.logLevelError',
+  silent: 'overview.logLevelSilent',
+};
 
 function ToggleSwitch({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
   return (
@@ -100,6 +115,7 @@ function ToggleSwitch({ value, onChange }: { value: boolean; onChange: (v: boole
 }
 
 function PortInput({ value, onCommit }: { value: number | undefined; onCommit: (v: number | null) => void }) {
+  const { t } = useI18n();
   const [local, setLocal] = useState<string>(value != null && value !== 0 ? String(value) : '');
   useEffect(() => { setLocal(value != null && value !== 0 ? String(value) : ''); }, [value]);
   return (
@@ -109,7 +125,7 @@ function PortInput({ value, onCommit }: { value: number | undefined; onCommit: (
       onBlur={() => { const n = parseInt(local, 10); onCommit(!local || isNaN(n) ? null : n); }}
       onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
       className="form-input config-input w-24 text-right text-[13px] font-mono rounded-lg border-0 focus:ring-2 focus:ring-[#0071e3]/30 py-1 px-2 transition-all"
-      placeholder="disabled"
+      placeholder={t('overview.portDisabled')}
     />
   );
 }
@@ -128,14 +144,14 @@ function TextInput({ value, onCommit }: { value: string | undefined; onCommit: (
   );
 }
 
-function SelectInput({ value, options, onChange }: { value: string | undefined; options: readonly string[]; onChange: (v: string) => void }) {
+function SelectInput({ value, options, labels, onChange }: { value: string | undefined; options: readonly string[]; labels?: Record<string, string>; onChange: (v: string) => void }) {
   return (
     <select
       value={value ?? ''}
       onChange={(e) => onChange(e.target.value)}
       className="form-select config-input text-[13px] font-mono rounded-lg border-0 focus:ring-2 focus:ring-[#0071e3]/30 py-1 px-2 capitalize transition-all"
     >
-      {options.map((o) => <option key={o} value={o} className="capitalize">{o}</option>)}
+      {options.map((o) => <option key={o} value={o} className="capitalize">{labels?.[o] ?? o}</option>)}
     </select>
   );
 }
@@ -162,6 +178,7 @@ function EditSection({ title, children }: { title: string; children: React.React
 }
 
 export function Overview() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const { history, current } = useTraffic();
   const { data: memory } = useQuery({ queryKey: ['memory'], queryFn: getMemory, refetchInterval: 5000 });
@@ -193,8 +210,8 @@ export function Overview() {
   const memValue = memory ? formatMB(memory.inuse) : '—';
   const memSubtext = memory
     ? memory.oslimit > 0
-      ? `Limit: ${formatMB(memory.oslimit)}`
-      : 'OS limit: N/A'
+      ? t('overview.memoryLimit', { value: formatMB(memory.oslimit) })
+      : t('overview.osLimitNA')
     : undefined;
 
   const cfg = configs as ClashConfig | undefined;
@@ -206,10 +223,10 @@ export function Overview() {
   return (
     <div className="p-6 space-y-6">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Overview</h1>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('overview.title')}</h1>
         <div className="flex items-center gap-2">
           {patchMutation.isPending && (
-            <span className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>Saving…</span>
+            <span className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>{t('overview.saving')}</span>
           )}
           <button
             onClick={() => reloadMutation.mutate()}
@@ -218,7 +235,7 @@ export function Overview() {
             style={{ background: '#0071e3', color: 'white' }}
           >
             <RefreshCw size={13} className={reloadMutation.isPending ? 'animate-spin' : ''} />
-            Reload Config
+            {t('overview.reloadConfig')}
           </button>
         </div>
       </div>
@@ -226,21 +243,21 @@ export function Overview() {
       {/* Vivid stat cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <VividStatCard
-          label="Upload Speed"
+          label={t('overview.uploadSpeed')}
           value={formatSpeed(current.up)}
           icon={<ArrowUp size={18} className="text-white" />}
           gradient="linear-gradient(135deg, #0071e3 0%, #0051a8 100%)"
           shadow="0 8px 24px rgba(0,113,227,0.35)"
         />
         <VividStatCard
-          label="Download Speed"
+          label={t('overview.downloadSpeed')}
           value={formatSpeed(current.down)}
           icon={<ArrowDown size={18} className="text-white" />}
           gradient="linear-gradient(135deg, #34c759 0%, #00a550 100%)"
           shadow="0 8px 24px rgba(52,199,89,0.35)"
         />
         <VividStatCard
-          label="Connections"
+          label={t('overview.connections')}
           value={String(connCount)}
           subtext={`↑ ${formatBytesTotal(uploadTotal)}  ↓ ${formatBytesTotal(downloadTotal)}`}
           icon={<Activity size={18} className="text-white" />}
@@ -248,7 +265,7 @@ export function Overview() {
           shadow="0 8px 24px rgba(255,149,0,0.35)"
         />
         <VividStatCard
-          label="Memory"
+          label={t('overview.memory')}
           value={memValue}
           subtext={memSubtext}
           icon={<HardDrive size={18} className="text-white" />}
@@ -260,16 +277,16 @@ export function Overview() {
       {/* Traffic chart — always dark */}
       <div className="rounded-2xl p-5" style={{ background: 'linear-gradient(135deg, #1e2a3a 0%, #0f1923 100%)' }}>
         <div className="flex items-center justify-between mb-4">
-          <span className="text-[15px] font-semibold text-white">Network Traffic</span>
+          <span className="text-[15px] font-semibold text-white">{t('overview.networkTraffic')}</span>
           <div className="flex items-center gap-5 text-xs">
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-[#60a5fa]" />
-              <span className="text-white/70">Upload</span>
+              <span className="text-white/70">{t('common.upload')}</span>
               <span className="font-mono font-medium text-[#60a5fa]">{formatSpeed(current.up)}</span>
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-[#34d399]" />
-              <span className="text-white/70">Download</span>
+              <span className="text-white/70">{t('common.download')}</span>
               <span className="font-mono font-medium text-[#34d399]">{formatSpeed(current.down)}</span>
             </span>
           </div>
@@ -284,9 +301,9 @@ export function Overview() {
           <div className="p-5 flex items-center justify-between">
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-1" style={{ color: 'var(--color-text-secondary)' }}>
-                Proxy Mode
+                {t('overview.proxyMode')}
               </div>
-              <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>Controls how traffic is routed</div>
+              <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>{t('overview.proxyModeHint')}</div>
             </div>
             <div className="flex items-center gap-3">
               <div className="flex items-center p-1 rounded-full" style={{ background: 'var(--color-fill-medium)' }}>
@@ -304,7 +321,7 @@ export function Overview() {
                       }`}
                       style={{ color: active ? undefined : 'var(--color-text-secondary)' }}
                     >
-                      {m.charAt(0).toUpperCase() + m.slice(1)}
+                      {t(MODE_LABELS[m])}
                     </button>
                   );
                 })}
@@ -330,19 +347,19 @@ export function Overview() {
       )}
 
       {/* Config form — editable */}
-      {configsLoading && <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>Loading config…</div>}
+      {configsLoading && <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('overview.loadingConfig')}</div>}
       {cfg && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* Ports */}
-            <EditSection title="Ports">
+            <EditSection title={t('overview.ports')}>
               <EditRow label="HTTP" icon={<Globe size={14} color="white" />} iconBg="#0071e3">
                 <PortInput value={cfg.port} onCommit={(v) => patch({ port: v ?? 0 })} />
               </EditRow>
               <EditRow label="SOCKS" icon={<Router size={14} color="white" />} iconBg="#af52de">
                 <PortInput value={cfg['socks-port']} onCommit={(v) => patch({ 'socks-port': v ?? 0 })} />
               </EditRow>
-              <EditRow label="Mixed" icon={<Sliders size={14} color="white" />} iconBg="#5ac8fa">
+              <EditRow label={t('overview.portMixed')} icon={<Sliders size={14} color="white" />} iconBg="#5ac8fa">
                 <PortInput value={cfg['mixed-port']} onCommit={(v) => patch({ 'mixed-port': v ?? 0 })} />
               </EditRow>
               <EditRow label="Redir" icon={<Server size={14} color="white" />} iconBg="#8e8e93">
@@ -354,11 +371,11 @@ export function Overview() {
             </EditSection>
 
             {/* Access */}
-            <EditSection title="Access">
-              <EditRow label="Allow LAN" icon={<Wifi size={14} color="white" />} iconBg="#34c759">
+            <EditSection title={t('overview.access')}>
+              <EditRow label={t('overview.allowLan')} icon={<Wifi size={14} color="white" />} iconBg="#34c759">
                 <ToggleSwitch value={cfg['allow-lan'] ?? false} onChange={(v) => patch({ 'allow-lan': v })} />
               </EditRow>
-              <EditRow label="Bind Address" icon={<Shield size={14} color="white" />} iconBg="#5ac8fa">
+              <EditRow label={t('overview.bindAddress')} icon={<Shield size={14} color="white" />} iconBg="#5ac8fa">
                 <TextInput value={cfg['bind-address']} onCommit={(v) => patch({ 'bind-address': v })} />
               </EditRow>
               <EditRow label="IPv6" icon={<Globe size={14} color="white" />} iconBg="#0071e3">
@@ -367,16 +384,21 @@ export function Overview() {
             </EditSection>
 
             {/* Logging */}
-            <EditSection title="Logging">
-              <EditRow label="Log Level" icon={<FileText size={14} color="white" />} iconBg="#8e8e93">
-                <SelectInput value={cfg['log-level']} options={LOG_LEVELS} onChange={(v) => patch({ 'log-level': v })} />
+            <EditSection title={t('overview.logging')}>
+              <EditRow label={t('overview.logLevel')} icon={<FileText size={14} color="white" />} iconBg="#8e8e93">
+                <SelectInput
+                  value={cfg['log-level']}
+                  options={LOG_LEVELS}
+                  labels={Object.fromEntries(LOG_LEVELS.map((l) => [l, t(LOG_LEVEL_LABELS[l])]))}
+                  onChange={(v) => patch({ 'log-level': v })}
+                />
               </EditRow>
             </EditSection>
           </div>
 
           {/* Active Listeners */}
           {cfg.listeners && cfg.listeners.length > 0 && (
-            <EditSection title="Active Listeners">
+            <EditSection title={t('overview.activeListeners')}>
               {[...cfg.listeners]
                 .sort((a, b) => {
                   if (a.active !== b.active) return a.active ? -1 : 1;
@@ -405,7 +427,7 @@ export function Overview() {
             style={{ color: 'var(--color-text-secondary)' }}
           >
             {showRaw ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            {showRaw ? 'Hide' : 'Show'} Raw JSON
+            {showRaw ? t('overview.hideRawJson') : t('overview.showRawJson')}
           </button>
           {showRaw && (
             <pre className="liquid-glass-card rounded-xl p-5 text-[11px] overflow-auto max-h-96 font-mono" style={{ color: 'var(--color-text-secondary)' }}>

@@ -1,3 +1,4 @@
+use crate::app::net::SocketMark;
 use async_trait::async_trait;
 use std::{
     fmt::Debug,
@@ -6,12 +7,12 @@ use std::{
 };
 use tracing::trace;
 
-use super::{new_tcp_stream, new_udp_socket};
+use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
 use crate::{
     app::{
         dispatcher::{
-            ChainedDatagram, ChainedDatagramWrapper, ChainedStream,
-            ChainedStreamWrapper,
+            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
         net::OutboundInterface,
@@ -33,7 +34,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         address: &str,
         port: u16,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] packet_mark: Option<u32>,
+        packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream>;
 
     async fn connect_datagram(
@@ -42,7 +43,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] packet_mark: Option<u32>,
+        packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram>;
 }
 
@@ -70,22 +71,34 @@ impl RemoteConnector for DirectConnector {
         address: &str,
         port: u16,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+        so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
-        let dial_addr = resolver
-            .resolve(address, false)
-            .await
-            .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
-            .ok_or(new_io_error("no dns result"))?;
+        let addrs: Vec<SocketAddr> = if let Some(ip) =
+            crate::app::dns::parse_ip_literal(address)
+        {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            let ips = resolver
+                .resolve_all(address, false)
+                .await
+                .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
+            if ips.is_empty() {
+                let ip = resolver
+                    .resolve(address, false)
+                    .await
+                    .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
+                    .ok_or(new_io_error("no dns result"))?;
+                vec![SocketAddr::new(ip, port)]
+            } else {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            }
+        };
 
-        new_tcp_stream(
-            (dial_addr, port).into(),
-            iface,
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await
-        .map(|x| Box::new(x) as _)
+        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
+            .await
+            .map(|x| Box::new(x) as _)
     }
 
     async fn connect_datagram(
@@ -94,12 +107,11 @@ impl RemoteConnector for DirectConnector {
         src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+        so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let dgram = new_udp_socket(
             src,
             iface,
-            #[cfg(target_os = "linux")]
             so_mark,
             destination
                 .ip()
@@ -108,7 +120,7 @@ impl RemoteConnector for DirectConnector {
         .await
         .map(|x| OutboundDatagramImpl::new(x, resolver))?;
 
-        let dgram = ChainedDatagramWrapper::new(dgram);
+        let dgram = InstrumentedDatagramWrapper::new(dgram);
         Ok(Box::new(dgram))
     }
 }
@@ -144,14 +156,13 @@ impl RemoteConnector for ProxyConnector {
         address: &str,
         port: u16,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+        so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
         let sess = Session {
             network: Network::Tcp,
             typ: Type::Ignore,
             destination: SocksAddr::Domain(address.to_owned(), port),
             iface: iface.cloned(),
-            #[cfg(target_os = "linux")]
             so_mark,
             ..Default::default()
         };
@@ -168,7 +179,7 @@ impl RemoteConnector for ProxyConnector {
             .connect_stream_with_connector(&sess, resolver, self.connector.as_ref())
             .await?;
 
-        let stream = ChainedStreamWrapper::new(s);
+        let stream = InstrumentedStreamWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;
         Ok(Box::new(stream))
     }
@@ -179,14 +190,13 @@ impl RemoteConnector for ProxyConnector {
         _src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
-        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+        so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let sess = Session {
             network: Network::Udp,
             typ: Type::Ignore,
             iface: iface.cloned(),
             destination: destination.clone(),
-            #[cfg(target_os = "linux")]
             so_mark,
             ..Default::default()
         };
@@ -199,7 +209,7 @@ impl RemoteConnector for ProxyConnector {
             )
             .await?;
 
-        let stream = ChainedDatagramWrapper::new(s);
+        let stream = InstrumentedDatagramWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;
         Ok(Box::new(stream))
     }

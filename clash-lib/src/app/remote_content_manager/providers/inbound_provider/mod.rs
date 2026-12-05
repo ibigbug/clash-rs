@@ -50,7 +50,12 @@ impl InboundSetProvider {
                 serde_yaml::from_slice(input).map_err(|e| {
                     anyhow::anyhow!("inbound provider {n} parse error: {e}")
                 })?;
-            let opts = scheme.listeners.unwrap_or_default();
+            let mut opts = scheme.listeners.unwrap_or_default();
+            if let Some(root) = crate::config::safe_paths::SafePaths::current() {
+                for listener in &mut opts {
+                    root.inbound(listener)?;
+                }
+            }
             Ok(opts)
         });
 
@@ -160,8 +165,8 @@ listeners:
         )
         .unwrap();
 
-        // Any unknown type in the provider file now fails the whole load at parse
-        // time.
+        // Any unknown type in the provider file now fails the whole load at
+        // parse time.
         assert!(provider.initialize().await.is_err());
     }
 

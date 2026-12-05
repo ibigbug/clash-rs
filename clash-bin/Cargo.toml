@@ -13,12 +13,16 @@ standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale"
 plus = ["standard", "onion"]
 perf = ["plus", "jemallocator"]
 
-android = ["shadowsocks", "tuic", "aws-lc-rs", "wireguard", "clash-lib/zero_copy", "tproxy"] # Android build failed with libc
-bsd = ["shadowsocks", "tuic", "ring", "clash-lib/zero_copy"] # BSD build failed with aws-lc-rs, and cross compile also fail with missing headers for tun->route_manager
+android = ["shadowsocks", "tuic", "aws-lc-rs", "wireguard", "clash-lib/zero_copy", "tproxy"]
+bsd = ["shadowsocks", "tuic", "ring", "clash-lib/zero_copy", "tun"]  # enable tun via FIB multi-table routing
 
 shadowsocks = ["clash-lib/shadowsocks"]
 ssh = ["clash-lib/ssh"]
 tuic = ["clash-lib/tuic"]
+naive = ["clash-lib/naive"]
+naive-dynamic = ["naive", "clash-lib/naive-dynamic"]
+naive-static = ["naive", "clash-lib/naive-static"]
+naive-download = ["naive", "clash-lib/naive-download"]
 onion = ["clash-lib/onion"]
 shadowquic = ["clash-lib/shadowquic"]
 wireguard = ["clash-lib/wireguard"]
@@ -31,22 +35,26 @@ bench = ["clash-lib/bench"]
 dashboard = ["clash-lib/dashboard"]
 dhat-heap = ["dep:dhat"]
 telemetry = ["clash-lib/telemetry"]
-jemallocator = ["dep:tikv-jemallocator"]
+jemallocator = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 
 aws-lc-rs = ["dep:aws-lc-rs", "clash-lib/aws-lc-rs"]
 ring = ["clash-lib/ring"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 
 clash-lib = { path = "../clash-lib", default-features = false }
 
 dhat = { version = "0.3", optional = true }
-tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.7", optional = true }
 
-sentry = { version = "0.46", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 human-panic = "2.0"
 
 
 aws-lc-rs = { version = "1.16", optional = true, default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

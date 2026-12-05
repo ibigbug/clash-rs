@@ -1,13 +1,10 @@
 use crate::{Error, app::router::RuleMatcher, session::Session};
 use std::fmt::{Display, Formatter};
 
-use crate::{
-    app::router::rules::geodata::{
-        attribute::{AndAttrMatcher, AttrMatcher},
-        matcher_group::{DomainGroupMatcher, SuccinctMatcherGroup},
-    },
-    common::geodata::GeoDataLookup,
-};
+use crate::common::geodata::{GeoData, GeoDataLookup};
+use attribute::{AndAttrMatcher, AttrMatcher};
+
+pub(crate) use matcher_group::{DomainGroupMatcher, SuccinctMatcherGroup};
 
 mod attribute;
 mod matcher_group;
@@ -53,32 +50,45 @@ impl GeoSiteMatcher {
         target: String,
         loader: Option<&GeoDataLookup>,
     ) -> anyhow::Result<Self> {
-        let (not, code, attr_matcher) =
-            parse(&country_code).ok_or(Error::InvalidConfig(
-                "invalid geosite matcher, country code is empty".to_owned(),
-            ))?;
-        let list = loader
-            .ok_or(Error::InvalidConfig(
-                "GeoDataLookup is not available. Maybe config.geosite is not set?"
-                    .to_owned(),
-            ))?
-            .get(&code)
-            .ok_or(Error::InvalidConfig(format!(
-                "geosite matcher, country code {code} not found"
-            )))?;
-        let domains = list
-            .domain
-            .into_iter()
-            .filter(|domain| attr_matcher.matches(domain))
-            .collect::<Vec<_>>();
-
-        let matcher_group: Box<dyn DomainGroupMatcher> =
-            Box::new(SuccinctMatcherGroup::try_new(domains, not)?);
+        let matcher_group = loader
+            .ok_or_else(|| {
+                Error::InvalidConfig(
+                    "GeoDataLookup is not available. Maybe config.geosite is not \
+                     set?"
+                        .into(),
+                )
+            })?
+            .matcher(&country_code)?;
         Ok(Self {
             country_code,
             target,
             matcher: matcher_group,
         })
+    }
+}
+
+impl GeoData {
+    pub(crate) fn compile(
+        &self,
+        country_code: &str,
+    ) -> crate::Result<SuccinctMatcherGroup> {
+        let (not, code, attrs) = parse(country_code).ok_or_else(|| {
+            Error::InvalidConfig(
+                "invalid geosite matcher, country code is empty".into(),
+            )
+        })?;
+        let list = self.get(&code).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "geosite matcher, country code {code} not found"
+            ))
+        })?;
+        let domains = list
+            .domain
+            .iter()
+            .filter(|d| attrs.matches(d))
+            .cloned()
+            .collect();
+        SuccinctMatcherGroup::try_new(domains, not)
     }
 }
 
@@ -118,19 +128,18 @@ mod tests {
     use super::*;
     use crate::{
         Error,
-        app::{
-            dns::SystemResolver,
-            router::rules::geodata::matcher_group::{
-                DomainGroupMatcher, SuccinctMatcherGroup,
-            },
-        },
+        app::dns::SystemResolver,
         common::{
-            geodata::{DEFAULT_GEOSITE_DOWNLOAD_URL, GeoData, GeoDataLookupTrait},
+            geodata::geodata_proto::{
+                Domain, GeoSite, GeoSiteList,
+                domain::{Attribute, Type},
+            },
             http::new_http_client,
-            utils::download,
         },
         tests::initialize,
     };
+    use httpmock::MockServer;
+    use prost::Message;
 
     struct TestSuite<'a> {
         country_code: &'a str,
@@ -150,9 +159,43 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir()?;
         let out_path = dir.path().join("geosite.dat");
-        download(DEFAULT_GEOSITE_DOWNLOAD_URL, &out_path, &client).await?;
-
-        let loader = GeoData::from_file(&out_path).await?;
+        // Domain membership changes in the daily release. Exercise the matcher
+        // against a known database served through the normal download path.
+        let group = |country_code: &str, entries: &[(&str, &[&str])]| GeoSite {
+            country_code: country_code.into(),
+            domain: entries
+                .iter()
+                .map(|(name, attrs)| Domain {
+                    r#type: Type::Domain.into(),
+                    value: (*name).into(),
+                    attribute: attrs
+                        .iter()
+                        .map(|&key| Attribute {
+                            key: key.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        let bytes = GeoSiteList {
+            entry: vec![
+                group("CN", &[("bilibili.com", &[]), ("baidu.com", &[])]),
+                group(
+                    "MICROSOFT",
+                    &[("microsoft.com", &["cn"]), ("bing.com", &[])],
+                ),
+                group("YOUTUBE", &[("youtube.com", &[])]),
+            ],
+        }
+        .encode_to_vec();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/geosite.dat");
+            then.status(200).body(bytes);
+        });
+        let loader =
+            GeoData::new(&out_path, &[server.url("/geosite.dat")], &client).await?;
 
         let suites = [
             TestSuite {
@@ -169,6 +212,7 @@ mod tests {
                 expected_results: vec![
                     ("www.microsoft.com", true),
                     ("dcg.microsoft.com", true),
+                    ("www.bing.com", false),
                     ("www.bilibili.com", false),
                 ],
             },
@@ -189,20 +233,15 @@ mod tests {
         ];
 
         for suite in suites.iter() {
-            // the same code of GeoMatcher
-            let (not, code, attr_matcher) = parse(suite.country_code).unwrap();
-            let list = loader.get(&code).unwrap();
-            let domains = list
-                .domain
-                .into_iter()
-                .filter(|domain| attr_matcher.matches(domain))
-                .collect::<Vec<_>>();
-
-            let matcher_group: Box<dyn DomainGroupMatcher> =
-                Box::new(SuccinctMatcherGroup::try_new(domains, not).unwrap());
+            let matcher_group = loader.compile(suite.country_code).unwrap();
 
             for (domain, expected) in suite.expected_results.iter() {
-                assert_eq!(matcher_group.apply(domain), *expected);
+                assert_eq!(
+                    matcher_group.apply(domain),
+                    *expected,
+                    "{}: {domain}",
+                    suite.country_code
+                );
             }
         }
 

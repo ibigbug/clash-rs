@@ -15,8 +15,7 @@ use crate::{
     config::internal::{
         config::BindAddress,
         listener::{
-            InboundFileProvider, InboundHttpProvider, InboundOpts,
-            InboundProviderDef, InboundUser,
+            InboundFileProvider, InboundOpts, InboundProviderDef, InboundUser,
         },
     },
     runner::Runner,
@@ -78,6 +77,7 @@ pub struct InboundEndpoint {
 pub struct InboundManager {
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
+    dns_resolver: Option<ThreadSafeDNSResolver>,
 
     /// Inbound options for each inbound type -> listening Task
     inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
@@ -98,6 +98,7 @@ impl Runner for InboundManager {
         let dispatcher = self.dispatcher.clone();
         let authenticator = self.authenticator.clone();
         let cancellation_token = self.cancellation_token.clone();
+        let dns_resolver = self.dns_resolver.clone();
 
         tokio::spawn(async move {
             Self::start_all_listeners(
@@ -105,6 +106,7 @@ impl Runner for InboundManager {
                 authenticator,
                 inbound_handlers,
                 cancellation_token,
+                dns_resolver,
             )
             .await;
         });
@@ -124,6 +126,7 @@ impl InboundManager {
         authenticator: ThreadSafeAuthenticator,
         inbounds_opt: HashSet<InboundOpts>,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
+        dns_resolver: Option<ThreadSafeDNSResolver>,
     ) -> Self {
         Self {
             inbound_handlers: Arc::new(RwLock::new(
@@ -144,6 +147,7 @@ impl InboundManager {
             inbound_providers: Arc::new(RwLock::new(HashMap::new())),
             dispatcher,
             authenticator,
+            dns_resolver,
             cancellation_token: cancellation_token.unwrap_or_default(),
         }
     }
@@ -162,13 +166,8 @@ impl InboundManager {
                 Arc<dyn crate::app::remote_content_manager::providers::ProviderVehicle + Send + Sync>,
                 Duration,
             ) = match def {
-                InboundProviderDef::Http(InboundHttpProvider {
-                    url,
-                    path,
-                    interval,
-                    ..
-                }) => {
-                    let uri = match url.parse::<hyper::Uri>() {
+                InboundProviderDef::Http(mut http) => {
+                    let uri = match http.url.parse::<hyper::Uri>() {
                         Ok(u) => u,
                         Err(e) => {
                             error!(provider = %name, "invalid inbound provider URL: {e}");
@@ -177,11 +176,11 @@ impl InboundManager {
                     };
                     let v = http_vehicle::Vehicle::new(
                         uri,
-                        path,
-                        Some(cwd.clone()),
+                        http.cache_path().as_str(),
+                        Some(cwd.as_str()),
                         dns_resolver.clone(),
                     );
-                    (Arc::new(v), Duration::from_secs(interval))
+                    (Arc::new(v), Duration::from_secs(http.interval.unwrap_or(86400)))
                 }
                 InboundProviderDef::File(InboundFileProvider { path, interval, .. }) => {
                     let v = file_vehicle::Vehicle::new(&path);
@@ -194,6 +193,7 @@ impl InboundManager {
             let authenticator = self.authenticator.clone();
             let cancellation_token = self.cancellation_token.clone();
             let provider_name = name.clone();
+            let dns_resolver = dns_resolver.clone();
 
             let on_update = move |new_opts: Vec<InboundOpts>| {
                 let provider_handles = provider_handles.clone();
@@ -201,6 +201,7 @@ impl InboundManager {
                 let authenticator = authenticator.clone();
                 let cancellation_token = cancellation_token.clone();
                 let provider_name = provider_name.clone();
+                let dns_resolver = dns_resolver.clone();
 
                 Box::pin(async move {
                     let mut provider_handles_guard = provider_handles.write().await;
@@ -208,17 +209,20 @@ impl InboundManager {
                         .remove(&provider_name)
                         .unwrap_or_default();
 
-                    // Partition new_opts: reuse or user-update existing listeners,
-                    // collect truly new opts that need a fresh listener.
+                    // Partition new_opts: reuse or user-update existing
+                    // listeners, collect truly new opts
+                    // that need a fresh listener.
                     let mut new_handles: HashMap<InboundOpts, ProviderHandleEntry> =
                         HashMap::new();
                     let mut opts_to_start: Vec<InboundOpts> = Vec::new();
 
                     for opts in new_opts {
                         if let Some(entry) = old_handles.remove(&opts) {
-                            // Structural key matched (same port/cipher/password).
-                            // Push updated user list via watch channel if present —
-                            // this avoids restarting the listener entirely.
+                            // Structural key matched (same
+                            // port/cipher/password).
+                            // Push updated user list via watch channel if
+                            // present — this avoids
+                            // restarting the listener entirely.
                             #[cfg(feature = "shadowsocks")]
                             if let (InboundOpts::Shadowsocks { users, .. }, Some(tx)) =
                                 (&opts, &entry.users_tx)
@@ -237,6 +241,16 @@ impl InboundManager {
                                 info!(
                                     "inbound provider {provider_name}: anytls user \
                                      list updated in place ({} users)",
+                                    users.len()
+                                );
+                            }
+                            if let (InboundOpts::Hysteria2 { users, .. }, Some(tx)) =
+                                (&opts, &entry.users_tx)
+                                && tx.send(users.clone()).is_ok()
+                            {
+                                info!(
+                                    "inbound provider {provider_name}: hysteria2 \
+                                     user list updated in place ({} users)",
                                     users.len()
                                 );
                             }
@@ -275,35 +289,33 @@ impl InboundManager {
                              '{listener_name}'"
                         );
 
-                        // For Shadowsocks and AnyTLS, create a watch channel so
-                        // future user-list updates can be pushed without a restart.
+                        // For Shadowsocks, AnyTLS, and Hysteria2, create a
+                        // watch channel so future
+                        // user-list updates can be pushed
+                        // without a restart.
                         #[cfg(feature = "shadowsocks")]
-                        let (users_rx, users_tx) =
-                            if let InboundOpts::Shadowsocks { users, .. } = &opts {
+                        let (users_rx, users_tx) = match &opts {
+                            InboundOpts::Shadowsocks { users, .. }
+                            | InboundOpts::Anytls { users, .. }
+                            | InboundOpts::Hysteria2 { users, .. } => {
                                 let (tx, rx) =
                                     tokio::sync::watch::channel(users.clone());
                                 (Some(rx), Some(tx))
-                            } else if let InboundOpts::Anytls { users, .. } = &opts {
-                                let (tx, rx) =
-                                    tokio::sync::watch::channel(users.clone());
-                                (Some(rx), Some(tx))
-                            } else {
-                                (None, None)
-                            };
+                            }
+                            _ => (None, None),
+                        };
                         #[cfg(not(feature = "shadowsocks"))]
-                        let (users_rx, users_tx) = if let InboundOpts::Anytls {
-                            users,
-                            ..
-                        } = &opts
-                        {
-                            let (tx, rx) =
-                                tokio::sync::watch::channel(users.clone());
-                            (Some(rx), Some(tx))
-                        } else {
-                            (
+                        let (users_rx, users_tx) = match &opts {
+                            InboundOpts::Anytls { users, .. }
+                            | InboundOpts::Hysteria2 { users, .. } => {
+                                let (tx, rx) =
+                                    tokio::sync::watch::channel(users.clone());
+                                (Some(rx), Some(tx))
+                            }
+                            _ => (
                                 None::<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
                                 None,
-                            )
+                            ),
                         };
 
                         let handle = build_network_listeners(
@@ -311,6 +323,7 @@ impl InboundManager {
                             dispatcher.clone(),
                             authenticator.clone(),
                             users_rx,
+                            Some(dns_resolver.clone()),
                         )
                         .map(|runners| {
                             tokio::spawn(async move {
@@ -365,32 +378,34 @@ impl InboundManager {
         authenticator: ThreadSafeAuthenticator,
         inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
         cancellation_token: tokio_util::sync::CancellationToken,
+        dns_resolver: Option<ThreadSafeDNSResolver>,
     ) {
         for (opts, entry) in inbound_handlers.write().await.iter_mut() {
             let cancellation_token = cancellation_token.clone();
             let name = opts.common_opts().name.clone();
 
-            // For AnyTLS (and Shadowsocks), create a watch channel so user-list
-            // updates can be pushed without a full restart.
+            // For AnyTLS, Hysteria2 (and Shadowsocks), create a watch channel
+            // so user-list updates can be pushed without a full
+            // restart.
             #[cfg(feature = "shadowsocks")]
-            let (users_rx, users_tx) =
-                if let InboundOpts::Shadowsocks { users, .. } = opts {
+            let (users_rx, users_tx) = match opts {
+                InboundOpts::Shadowsocks { users, .. }
+                | InboundOpts::Anytls { users, .. }
+                | InboundOpts::Hysteria2 { users, .. } => {
                     let (tx, rx) = tokio::sync::watch::channel(users.clone());
                     (Some(rx), Some(tx))
-                } else if let InboundOpts::Anytls { users, .. } = opts {
-                    let (tx, rx) = tokio::sync::watch::channel(users.clone());
-                    (Some(rx), Some(tx))
-                } else {
-                    (None, None)
-                };
+                }
+                _ => (None, None),
+            };
             #[cfg(not(feature = "shadowsocks"))]
-            let (users_rx, users_tx) =
-                if let InboundOpts::Anytls { users, .. } = opts {
+            let (users_rx, users_tx) = match opts {
+                InboundOpts::Anytls { users, .. }
+                | InboundOpts::Hysteria2 { users, .. } => {
                     let (tx, rx) = tokio::sync::watch::channel(users.clone());
                     (Some(rx), Some(tx))
-                } else {
-                    (None::<tokio::sync::watch::Receiver<Vec<InboundUser>>>, None)
-                };
+                }
+                _ => (None::<tokio::sync::watch::Receiver<Vec<InboundUser>>>, None),
+            };
 
             entry.users_tx = users_tx;
             entry.handle = build_network_listeners(
@@ -398,6 +413,7 @@ impl InboundManager {
                 dispatcher.clone(),
                 authenticator.clone(),
                 users_rx,
+                dns_resolver.clone(),
             )
             .map(|r| {
                 tokio::spawn(async move {
@@ -481,11 +497,13 @@ impl InboundManager {
         let dispatcher = self.dispatcher.clone();
         let authenticator = self.authenticator.clone();
         let cancellation_token = self.cancellation_token.clone();
+        let dns_resolver = self.dns_resolver.clone();
         Self::start_all_listeners(
             dispatcher,
             authenticator,
             inbound_handlers,
             cancellation_token,
+            dns_resolver,
         )
         .await;
         Ok(())
@@ -595,7 +613,8 @@ impl InboundManager {
         *guard = new_map;
     }
 
-    // returns true if any listener ports were changed (i.e. a restart is needed)
+    // returns true if any listener ports were changed (i.e. a restart is
+    // needed)
     pub async fn change_ports(&self, ports: Ports) -> bool {
         let mut guard = self.inbound_handlers.write().await;
 

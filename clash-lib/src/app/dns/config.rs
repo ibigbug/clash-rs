@@ -1,7 +1,9 @@
 pub use super::dns_client::DNSNetMode;
 use crate::{
     Error,
-    app::net::{OutboundInterface, get_interface_by_name, get_outbound_interface},
+    app::net::{
+        OutboundInterface, SocketMark, get_interface_by_name, get_outbound_interface,
+    },
     common::trie,
     config::def::{DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet},
 };
@@ -48,6 +50,59 @@ pub struct EdnsClientSubnet {
     pub ipv6: Option<Ipv6Net>,
 }
 
+/// An empty CIDR disables that address family. Keeping the parser on this
+/// type also validates range overrides supplied by native clients.
+#[derive(Clone, Copy, Debug)]
+pub struct FakeIpRange<N>(pub(crate) Option<N>);
+
+pub(crate) fn fake_ipv6_lease_range(net: Ipv6Net) -> std::ops::RangeInclusive<u128> {
+    net.network().to_bits() + 4..=net.broadcast().to_bits() - 1
+}
+
+impl Default for FakeIpRange<Ipv4Net> {
+    fn default() -> Self {
+        // Retain the native Config default when fake-ip is enabled by a caller.
+        Self(Some(Ipv4Net::default()))
+    }
+}
+
+impl Default for FakeIpRange<Ipv6Net> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<N> std::str::FromStr for FakeIpRange<N>
+where
+    N: std::str::FromStr + Copy + Into<ipnet::IpNet>,
+{
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        if value.is_empty() {
+            return Ok(Self(None));
+        }
+        let prefix: N = value.parse().map_err(|_| {
+            Error::InvalidConfig(format!("invalid fake IP prefix: {value}"))
+        })?;
+        let net = prefix.into();
+        if net.network().is_multicast() {
+            return Err(Error::InvalidConfig(format!(
+                "fake IP prefix is multicast: {value}"
+            )));
+        }
+        // IPv4 keeps its existing .2 start; IPv6 reserves ::0 through ::3
+        // and the last address, matching mihomo.
+        let min_host_bits = if net.network().is_ipv4() { 2 } else { 3 };
+        if net.max_prefix_len() - net.prefix_len() < min_host_bits {
+            return Err(Error::InvalidConfig(format!(
+                "fake IP prefix too small: {value}"
+            )));
+        }
+        Ok(Self(Some(prefix)))
+    }
+}
+
 #[derive(Default)]
 pub struct Config {
     pub enable: bool,
@@ -59,18 +114,37 @@ pub struct Config {
     pub enhance_mode: DNSMode,
     pub default_nameserver: Vec<NameServer>,
     pub proxy_server_nameserver: Option<Vec<NameServer>>,
-    pub fake_ip_range: ipnet::IpNet,
+    pub fake_ip_range: FakeIpRange<Ipv4Net>,
+    pub fake_ip_range6: FakeIpRange<Ipv6Net>,
     pub fake_ip_filter: Vec<String>,
     pub store_fake_ip: bool,
     pub store_smart_stats: bool,
     pub hosts: Option<trie::StringTrie<IpAddr>>,
     pub nameserver_policy: HashMap<String, NameServer>,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
 }
 
 impl Config {
+    pub(crate) fn inherit_interface(
+        &mut self,
+        interface: Option<&OutboundInterface>,
+    ) {
+        if let Some(interface) = interface {
+            for server in self
+                .default_nameserver
+                .iter_mut()
+                .chain(&mut self.nameserver)
+                .chain(&mut self.fallback)
+                .chain(self.proxy_server_nameserver.iter_mut().flatten())
+                .chain(self.nameserver_policy.values_mut())
+            {
+                server.interface.get_or_insert_with(|| interface.clone());
+            }
+        }
+    }
+
     pub fn parse_nameserver(servers: &[String]) -> Result<Vec<NameServer>, Error> {
         let mut nameservers = vec![];
 
@@ -82,7 +156,8 @@ impl Config {
                 continue;
             }
 
-            // If the server doesn't contain a scheme, assume it's a UDP address.
+            // If the server doesn't contain a scheme, assume it's a UDP
+            // address.
             if !server.contains("://") {
                 if server.contains(':') && !server.starts_with('[') {
                     server = format!("udp://[{}]", server);
@@ -107,7 +182,8 @@ impl Config {
 
             let host = match host {
                 url::Host::Domain(v) => {
-                    // Try to parse domain as IPv4 address because of WHATWG standard
+                    // Try to parse domain as IPv4 address because of WHATWG
+                    // standard
                     match v.parse::<std::net::Ipv4Addr>() {
                         Ok(ipv4) => url::Host::Ipv4(ipv4),
                         Err(_) => url::Host::Domain(v),
@@ -185,13 +261,13 @@ impl Config {
         let mut policy = HashMap::new();
 
         for (domain, server) in policy_map {
-            let nameservers = Config::parse_nameserver(&[server.to_owned()])?;
+            let nameservers =
+                Config::parse_nameserver(std::slice::from_ref(server))?;
 
             let (_, valid) = trie::valid_and_split_domain(domain);
             if !valid {
                 return Err(Error::InvalidConfig(format!(
-                    "DNS ResolverRule invalid domain: {}",
-                    &domain
+                    "DNS ResolverRule invalid domain: {domain}"
                 )));
             }
             policy.insert(domain.into(), nameservers[0].clone());
@@ -293,6 +369,26 @@ impl TryFrom<&crate::config::def::Config> for Config {
             )));
         }
 
+        let fake_ip_range: FakeIpRange<Ipv4Net> = dc
+            .fake_ip_range
+            .parse()
+            .map_err(|e| Error::InvalidConfig(format!("dns.fake-ip-range: {e}")))?;
+        let fake_ip_range6: FakeIpRange<Ipv6Net> = dc
+            .fake_ip_range6
+            .parse()
+            .map_err(|e| Error::InvalidConfig(format!("dns.fake-ip-range6: {e}")))?;
+        let ipv6 = c.ipv6 && dc.ipv6;
+        if matches!(dc.enhanced_mode, crate::config::def::DNSMode::FakeIp)
+            && fake_ip_range.0.is_none()
+            && (!ipv6 || fake_ip_range6.0.is_none())
+        {
+            return Err(Error::InvalidConfig(
+                "fake-ip mode requires dns.fake-ip-range or dns.fake-ip-range6 \
+                 with both ipv6 and dns.ipv6 enabled"
+                    .into(),
+            ));
+        }
+
         let nameservers = Config::parse_nameserver(&dc.nameserver)?;
         let fallback = Config::parse_nameserver(&dc.fallback)?;
         let nameserver_policy =
@@ -337,7 +433,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
 
         Ok(Self {
             enable: dc.enable,
-            ipv6: c.ipv6 && dc.ipv6,
+            ipv6,
             fw_mark: c.routing_mark,
             nameserver: nameservers,
             fallback,
@@ -365,7 +461,8 @@ impl TryFrom<&crate::config::def::Config> for Config {
                                 .as_deref()
                                 .map(parse_listen_addr)
                                 .transpose()?;
-                            // DoHConfig and DoH3Config have identical fields; helper
+                            // DoHConfig and DoH3Config have identical fields;
+                            // helper
                             // avoids duplication.
                             let map_doh_fields =
                                 |c: crate::config::def::DohListenDef| {
@@ -428,9 +525,8 @@ impl TryFrom<&crate::config::def::Config> for Config {
             enhance_mode: dc.enhanced_mode.clone(),
             default_nameserver,
             proxy_server_nameserver,
-            fake_ip_range: dc.fake_ip_range.parse::<ipnet::IpNet>().map_err(
-                |_| Error::InvalidConfig(String::from("invalid fake ip range")),
-            )?,
+            fake_ip_range,
+            fake_ip_range6,
             fake_ip_filter: dc.fake_ip_filter.clone(),
             store_fake_ip: c.profile.store_fake_ip,
             store_smart_stats: c.profile.store_smart_stats,
@@ -502,6 +598,96 @@ impl From<crate::config::def::FallbackFilter> for FallbackFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_servers_inherit_only_missing_interfaces() {
+        let interface = |name: &str| {
+            OutboundInterface::from(network_interface::NetworkInterface {
+                name: name.to_owned(),
+                addr: vec![],
+                mac_addr: None,
+                index: 1,
+                internal: false,
+            })
+        };
+        let server = Config::parse_nameserver(&["192.0.2.1".to_owned()])
+            .unwrap()
+            .remove(0);
+        let mut cfg = Config {
+            nameserver: vec![NameServer {
+                interface: Some(interface("explicit")),
+                ..server.clone()
+            }],
+            default_nameserver: vec![server.clone()],
+            fallback: vec![server.clone()],
+            proxy_server_nameserver: Some(vec![server.clone()]),
+            nameserver_policy: HashMap::from([("example.org".into(), server)]),
+            ..Config::default()
+        };
+        cfg.inherit_interface(None);
+        assert!(cfg.default_nameserver[0].interface.is_none());
+        cfg.inherit_interface(Some(&interface("detected")));
+        for ns in [
+            &cfg.default_nameserver[0],
+            &cfg.fallback[0],
+            &cfg.proxy_server_nameserver.as_ref().unwrap()[0],
+            &cfg.nameserver_policy["example.org"],
+        ] {
+            assert_eq!(ns.interface.as_ref().unwrap().name, "detected");
+        }
+        assert_eq!(
+            cfg.nameserver[0].interface.as_ref().unwrap().name,
+            "explicit"
+        );
+    }
+
+    #[test]
+    fn fake_ip_ranges_validate_family_and_capacity() {
+        let parse = |fields: &str| {
+            let yaml = format!("dns:\n  enhanced-mode: fake-ip\n{fields}");
+            let raw: crate::config::def::Config =
+                serde_yaml::from_str(&yaml).unwrap();
+            Config::try_from(raw)
+        };
+        let defaults = parse("").unwrap();
+        assert_eq!(
+            defaults.fake_ip_range.0.unwrap().to_string(),
+            "198.18.0.1/16"
+        );
+        assert!(defaults.fake_ip_range6.0.is_none());
+        assert!(
+            parse("  fake-ip-range6: ''")
+                .unwrap()
+                .fake_ip_range6
+                .0
+                .is_none()
+        );
+        for fields in [
+            "  fake-ip-range: 'fd00::/64'",
+            "  fake-ip-range6: '198.18.0.1/16'",
+            "  fake-ip-range6: 'fd00::/126'",
+            "  fake-ip-range6: 'ff00::/64'",
+            "  fake-ip-range6: 'bad-prefix'",
+            "  fake-ip-range: ''\n  fake-ip-range6: ''",
+        ] {
+            assert!(parse(fields).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn ipv6_only_fake_ip_requires_both_ipv6_settings() {
+        for global in [false, true] {
+            for dns in [false, true] {
+                let yaml = format!(
+                    "ipv6: {global}\ndns: {{ipv6: {dns}, enhanced-mode: fake-ip, \
+                     fake-ip-range: '', fake-ip-range6: 'fd00::/64'}}"
+                );
+                let raw: crate::config::def::Config =
+                    serde_yaml::from_str(&yaml).unwrap();
+                assert_eq!(Config::try_from(raw).is_ok(), global && dns);
+            }
+        }
+    }
 
     #[test]
     fn parse_nameserver_ipv6_without_scheme() {

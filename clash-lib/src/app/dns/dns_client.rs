@@ -1,4 +1,5 @@
 use super::{ClashResolver, Client, EdnsClientSubnet, runtime::DnsRuntimeProvider};
+use crate::app::net::SocketMark;
 use std::{
     fmt::{Debug, Display, Formatter},
     net::{self, IpAddr},
@@ -193,7 +194,7 @@ pub struct Opts {
     pub iface: Option<OutboundInterface>,
     pub proxy: Arc<dyn OutboundHandler>,
     pub ecs: Option<EdnsClientSubnet>,
-    pub fw_mark: Option<u32>,
+    pub fw_mark: Option<SocketMark>,
     /// When set, upstream dials consult the rule engine (see
     /// `DnsRuntimeProvider::pick_outbound`). Only populated for `nameserver`,
     /// `fallback`, and `nameserver-policy` clients when `dns.respect-rules`
@@ -202,34 +203,32 @@ pub struct Opts {
     pub rule_dispatch: Option<Arc<RuleDispatch>>,
 }
 
-type FwMark = Option<u32>;
-
 enum DnsConfig {
     Udp(
         net::SocketAddr,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        Option<SocketMark>,
     ),
     Tcp(
         net::SocketAddr,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        Option<SocketMark>,
     ),
     Tls(
         net::SocketAddr,
         url::Host<String>,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        Option<SocketMark>,
     ),
     Https(
         net::SocketAddr,
         url::Host<String>,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        Option<SocketMark>,
     ),
 }
 
@@ -347,7 +346,9 @@ impl DnsClient {
 
         if matches!(opts.net, DNSNetMode::Dhcp) {
             let host = opts.host.to_string();
-            return Ok(Arc::new(DhcpClient::new(&host, opts.fw_mark).await));
+            return Ok(Arc::new(
+                DhcpClient::new(&host, opts.iface, opts.fw_mark).await,
+            ));
         }
 
         let mut ip: Option<IpAddr> = None;
@@ -559,7 +560,7 @@ impl Debug for DnsClient {
 #[async_trait]
 impl Client for DnsClient {
     fn id(&self) -> String {
-        format!("{}#{}:{}", &self.net, &self.host, &self.port)
+        format!("{}#{}:{}", self.net, self.host, self.port)
     }
 
     #[instrument(skip(msg), level = "trace")]

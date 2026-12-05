@@ -1,16 +1,10 @@
-use std::{
-    collections::HashMap,
-    fmt::Display,
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, fmt::Display, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use super::cidr_trie::CidrTrie;
 use crate::{
@@ -26,7 +20,7 @@ use crate::{
         errors::map_io_error, geodata::GeoDataLookup, mmdb::MmdbLookup,
         succinct_set, trie,
     },
-    config::internal::rule::RuleType,
+    config::internal::rule::{RuleKind, RuleType},
     session::Session,
 };
 
@@ -79,11 +73,75 @@ pub enum RuleContent {
     // the left will converted into a right
     Domain(succinct_set::DomainSet),
     Ipcidr(Box<CidrTrie>),
-    Classical(Vec<Box<dyn RuleMatcher>>),
+    Classical(Box<FastClassicalRules>),
 }
 
-struct Inner {
-    content: RuleContent,
+pub struct FastClassicalRules {
+    raw_rules: Vec<String>,
+    exact_domains: std::collections::HashSet<String>,
+    domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<()>,
+    domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
+    ip_cidr: CidrTrie,
+    other_rules: Vec<Box<dyn RuleMatcher>>,
+}
+
+impl Default for FastClassicalRules {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl FastClassicalRules {
+    pub fn empty() -> Self {
+        Self {
+            raw_rules: Vec::new(),
+            exact_domains: std::collections::HashSet::new(),
+            domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie::new(),
+            domain_keywords_ac: None,
+            ip_cidr: CidrTrie::new(),
+            other_rules: Vec::new(),
+        }
+    }
+
+    pub fn search(&self, sess: &Session) -> bool {
+        if let Some(domain) = sess.destination.domain() {
+            let domain_lower = domain.to_ascii_lowercase();
+            if self.exact_domains.contains(&domain_lower) {
+                return true;
+            }
+            if self.domain_suffix_trie.search(domain).is_some() {
+                return true;
+            }
+            if let Some(ref ac) = self.domain_keywords_ac
+                && ac.is_match(domain)
+            {
+                return true;
+            }
+        }
+
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
+            && self.ip_cidr.contains(ip)
+        {
+            return true;
+        }
+
+        for rule in &self.other_rules {
+            if rule.apply(sess) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    pub fn list_rules(&self, limit: usize) -> Vec<String> {
+        self.raw_rules.iter().take(limit).cloned().collect()
+    }
+}
+
+pub(super) struct RuleSet {
+    pub(super) content: RuleContent,
+    pub(super) rule_count: u64,
 }
 
 #[async_trait]
@@ -103,14 +161,14 @@ pub trait RuleProvider: Provider {
 pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
 
 type RuleUpdater =
-    Box<dyn Fn(RuleContent) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
+    Box<dyn Fn(RuleSet) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
 type RuleParser =
-    Box<dyn Fn(&[u8]) -> anyhow::Result<RuleContent> + Send + Sync + 'static>;
+    Box<dyn Fn(&[u8]) -> anyhow::Result<RuleSet> + Send + Sync + 'static>;
 
 pub struct RuleProviderImpl {
     name: String,
     fetcher: Option<Fetcher<RuleUpdater, RuleParser>>,
-    inner: Arc<tokio::sync::RwLock<Inner>>,
+    inner: Arc<tokio::sync::RwLock<RuleSet>>,
     behavior: RuleSetBehavior,
     format: RuleSetFormat,
     inline_rules: Option<Vec<String>>,
@@ -132,7 +190,8 @@ impl RuleProviderImpl {
         geodata: Option<GeoDataLookup>,
         inline_rules: Option<Vec<String>>,
     ) -> Self {
-        let inner = Arc::new(tokio::sync::RwLock::new(Inner {
+        let inner = Arc::new(tokio::sync::RwLock::new(RuleSet {
+            rule_count: 0,
             content: match behavior {
                 RuleSetBehavior::Domain => {
                     RuleContent::Domain(succinct_set::DomainSet::default())
@@ -140,7 +199,7 @@ impl RuleProviderImpl {
                 RuleSetBehavior::Ipcidr => {
                     RuleContent::Ipcidr(Box::new(CidrTrie::new()))
                 }
-                RuleSetBehavior::Classical => RuleContent::Classical(vec![]),
+                RuleSetBehavior::Classical => RuleContent::Classical(Box::default()),
             },
         }));
 
@@ -148,13 +207,13 @@ impl RuleProviderImpl {
 
         let n = name.clone();
         let updater: RuleUpdater =
-            Box::new(move |input: RuleContent| -> BoxFuture<'static, ()> {
+            Box::new(move |input: RuleSet| -> BoxFuture<'static, ()> {
                 let n = n.clone(); // Clone name for the async block
-                let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
+                let inner: Arc<tokio::sync::RwLock<RuleSet>> = inner_clone.clone();
                 Box::pin(async move {
                     let mut inner = inner.write().await;
                     trace!("updated rules for provider: {}", n);
-                    inner.content = input;
+                    *inner = input;
                 })
             });
 
@@ -165,7 +224,7 @@ impl RuleProviderImpl {
         let mmdb_clone = mmdb.clone();
         let geodata_clone = geodata.clone();
         let parser: RuleParser =
-            Box::new(move |input: &[u8]| -> anyhow::Result<RuleContent> {
+            Box::new(move |input: &[u8]| -> anyhow::Result<RuleSet> {
                 match current_format {
                     RuleSetFormat::Yaml => {
                         let scheme: ProviderScheme = serde_yaml::from_slice(input)
@@ -175,8 +234,9 @@ impl RuleProviderImpl {
                             ))
                         })?;
 
-                        // Fn: we need to clone the values anyway to avoid moving
-                        // `inline_rules` from the "Environment"
+                        // Fn: we need to clone the values anyway to avoid
+                        // moving `inline_rules` from
+                        // the "Environment"
                         let mut payload =
                             inline_rules_clone.clone().unwrap_or_default();
                         payload.extend(scheme.payload);
@@ -232,26 +292,26 @@ impl RuleProviderImpl {
                                 ),
                             )));
                         }
-                        // Parse MRS format using the updated function signature.
-                        // It directly returns the required RuleContent.
+                        // Parse MRS format using the updated function
+                        // signature. It directly
+                        // returns the required RuleContent.
                         super::mrs::rules_mrs_parse(input, current_behavior)
                     }
                 }
             });
 
-        let fetcher = if let Some(interval) = interval
-            && let Some(vehicle) = vehicle
-        {
-            Some(Fetcher::new(
+        // A file/http vehicle always gets a fetcher so its content loads at
+        // startup, regardless of `interval` (file providers also live-reload
+        // via the watcher). Only inline providers (no vehicle) have none.
+        let fetcher = vehicle.map(|vehicle| {
+            Fetcher::new(
                 name.clone(),
-                interval,
+                interval.unwrap_or_default(),
                 vehicle,
                 parser,
                 Some(updater),
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
         Self {
             name,
@@ -275,19 +335,11 @@ impl RuleProvider for RuleProviderImpl {
         match inner {
             Ok(inner) => match &inner.content {
                 RuleContent::Domain(set) => set.has(&sess.destination.host()),
-                RuleContent::Ipcidr(trie) => trie.contains(
-                    sess.destination
-                        .ip()
-                        .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))),
-                ),
-                RuleContent::Classical(rules) => {
-                    for rule in rules.iter() {
-                        if rule.apply(sess) {
-                            return true;
-                        }
-                    }
-                    false
-                }
+                RuleContent::Ipcidr(trie) => sess
+                    .resolved_ip
+                    .or(sess.destination.ip())
+                    .is_some_and(|ip| trie.contains(ip)),
+                RuleContent::Classical(fast) => fast.search(sess),
             },
             Err(_) => {
                 debug!("rule provider {} is busy", self.name());
@@ -307,11 +359,7 @@ impl RuleProvider for RuleProviderImpl {
     async fn list_rules(&self, limit: usize) -> Vec<String> {
         let inner = self.inner.read().await;
         match &inner.content {
-            RuleContent::Classical(rules) => rules
-                .iter()
-                .take(limit)
-                .map(|r| format!("{},{}", r.type_name(), r.payload()))
-                .collect(),
+            RuleContent::Classical(fast) => fast.list_rules(limit),
             _ => vec![],
         }
     }
@@ -344,6 +392,17 @@ impl Provider for RuleProviderImpl {
             if let Some(updater) = fetcher.on_update.as_ref() {
                 updater(ele).await; // Directly pass RuleContent
             }
+            // Auto-watch local file providers. Best-effort: watcher setup can
+            // fail (inotify limits, unsupported filesystems), so log and keep
+            // serving the loaded rules instead of failing init.
+            if let Err(e) = fetcher.start_watch().await {
+                warn!(
+                    "rule provider '{}': live file watching unavailable, falling \
+                     back to interval polling: {}",
+                    self.name(),
+                    e
+                );
+            }
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -356,7 +415,7 @@ impl Provider for RuleProviderImpl {
             match rules {
                 Ok(content) => {
                     let mut inner = self.inner.write().await;
-                    inner.content = content;
+                    *inner = content;
                 }
                 Err(e) => {
                     return Err(std::io::Error::new(
@@ -403,6 +462,10 @@ impl Provider for RuleProviderImpl {
 
         m.insert("behavior".to_owned(), Box::new(self.behavior().to_string()));
         m.insert("format".to_owned(), Box::new(self.format().to_string()));
+        m.insert(
+            "ruleCount".to_owned(),
+            Box::new(self.inner.read().await.rule_count),
+        );
 
         m
     }
@@ -414,19 +477,22 @@ fn make_rules(
     rules: Vec<String>, // Input is Vec<String> for Yaml/Text
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
-) -> Result<RuleContent, Error> {
-    match behavior {
+) -> Result<RuleSet, Error> {
+    let rule_count = rules.len() as u64;
+    let content = match behavior {
         RuleSetBehavior::Domain => {
             let s = make_domain_rules(rules)?;
-            Ok(RuleContent::Domain(s.into()))
+            RuleContent::Domain(s.into())
         }
-        RuleSetBehavior::Ipcidr => {
-            Ok(RuleContent::Ipcidr(Box::new(make_ip_cidr_rules(rules)?)))
-        }
-        RuleSetBehavior::Classical => Ok(RuleContent::Classical(
+        RuleSetBehavior::Ipcidr => return Ok(make_ip_cidr_rules(rules)),
+        RuleSetBehavior::Classical => RuleContent::Classical(Box::new(
             make_classical_rules(rules, mmdb, geodata)?,
         )),
-    }
+    };
+    Ok(RuleSet {
+        content,
+        rule_count,
+    })
 }
 
 fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
@@ -437,20 +503,32 @@ fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error
     Ok(trie)
 }
 
-fn make_ip_cidr_rules(rules: Vec<String>) -> Result<CidrTrie, Error> {
+fn make_ip_cidr_rules(rules: Vec<String>) -> RuleSet {
     let mut trie = CidrTrie::new();
+    let mut rule_count = 0;
     for rule in rules {
-        trie.insert(&rule);
+        if trie.insert(&rule) {
+            rule_count += 1;
+        }
     }
-    Ok(trie)
+    RuleSet {
+        content: RuleContent::Ipcidr(Box::new(trie)),
+        rule_count,
+    }
 }
 
 fn make_classical_rules(
     rules: Vec<String>,
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
-) -> Result<Vec<Box<dyn RuleMatcher>>, Error> {
-    let mut rv = vec![];
+) -> Result<FastClassicalRules, Error> {
+    let mut raw_rules = Vec::new();
+    let mut exact_domains = std::collections::HashSet::new();
+    let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
+    let mut keywords = Vec::new();
+    let mut ip_cidr = CidrTrie::new();
+    let mut other_rules = Vec::new();
+
     for rule in rules {
         let parts = rule.split(',').map(str::trim).collect::<Vec<&str>>();
 
@@ -465,11 +543,59 @@ fn make_classical_rules(
             _ => Err(Error::InvalidConfig(format!("invalid rule line: {rule}"))),
         }?;
 
+        let options = rule_type.options();
+        match rule_type.kind() {
+            RuleKind::Domain { domain, .. } => {
+                exact_domains.insert(domain.to_ascii_lowercase());
+            }
+            RuleKind::DomainSuffix { domain_suffix, .. } => {
+                domain_suffix_trie.insert(domain_suffix, ());
+            }
+            RuleKind::DomainKeyword { domain_keyword, .. } => {
+                keywords.push(domain_keyword.clone());
+            }
+            RuleKind::IpCidr { ipnet, .. } if !options.no_resolve => {
+                ip_cidr.insert(&ipnet.to_string());
+            }
+            _ => {
+                let rule_matcher =
+                    map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None);
+                raw_rules.push(format!(
+                    "{},{}",
+                    rule_matcher.type_name(),
+                    rule_matcher.payload()
+                ));
+                other_rules.push(rule_matcher);
+                continue;
+            }
+        }
+
         let rule_matcher =
             map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None);
-        rv.push(rule_matcher);
+        raw_rules.push(format!(
+            "{},{}",
+            rule_matcher.type_name(),
+            rule_matcher.payload()
+        ));
     }
-    Ok(rv)
+
+    let domain_keywords_ac = if !keywords.is_empty() {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(&keywords)
+            .ok()
+    } else {
+        None
+    };
+
+    Ok(FastClassicalRules {
+        raw_rules,
+        exact_domains,
+        domain_suffix_trie,
+        domain_keywords_ac,
+        ip_cidr,
+        other_rules,
+    })
 }
 
 #[cfg(test)]
@@ -551,10 +677,213 @@ mod tests {
         );
 
         assert_ok!(provider.initialize().await);
+        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        assert_eq!(metadata["ruleCount"], 2);
 
         assert!(provider.search(&Session {
             destination: SocksAddr::Domain("test.google.com".to_owned(), 443),
             ..Default::default()
         }));
+    }
+
+    /// A local `type: file` provider is watched automatically (no config flag)
+    /// and live-reloads on disk change.
+    ///
+    /// Linux-only: inotify delivers events promptly, whereas macOS (FSEvents)
+    /// and Windows (ReadDirectoryChangesW) coalesce them with multi-second
+    /// latency — fine for the real feature, but too flaky for a bounded test.
+    /// The watcher code is platform-agnostic; only this timing check is gated.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_file_provider_watch() {
+        let mock_mmdb = MockMmdbLookupTrait::new();
+        let mock_geodata = MockGeoDataLookupTrait::new();
+
+        // Write initial content to a temporary file.  Using `NamedTempFile`
+        // ensures the file is removed even if the test panics.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        use std::io::{Seek as _, Write as _};
+        write!(tmp, "payload:\n  - twitter.com\n").unwrap();
+        tmp.flush().unwrap();
+
+        // Use the real file vehicle so that notify can watch the actual path.
+        let vehicle = Arc::new(
+            crate::app::remote_content_manager::providers::file_vehicle::Vehicle::new(
+                tmp.path().to_str().unwrap(),
+            ),
+        );
+
+        let provider = Arc::new(RuleProviderImpl::new(
+            "watch-test".to_string(),
+            RuleSetBehavior::Domain,
+            RuleSetFormat::Yaml,
+            None, // no polling interval — rely purely on file watching
+            Some(vehicle),
+            Some(Arc::new(mock_mmdb)),
+            Some(Arc::new(mock_geodata)),
+            None,
+        ));
+
+        assert_ok!(provider.initialize().await);
+
+        // Initial content: twitter.com should match.
+        let sess_twitter = Session {
+            destination: SocksAddr::Domain("twitter.com".to_owned(), 443),
+            ..Default::default()
+        };
+        assert!(
+            provider.search(&sess_twitter),
+            "twitter.com should match after initial load"
+        );
+        // google.com should NOT match yet.
+        let sess_google = Session {
+            destination: SocksAddr::Domain("google.com".to_owned(), 443),
+            ..Default::default()
+        };
+        assert!(
+            !provider.search(&sess_google),
+            "google.com should NOT match before file update"
+        );
+
+        // Re-write on each iteration: this defeats the watcher-registration
+        // race (the watch is set up asynchronously by `initialize()`) and keeps
+        // nudging slow/coalescing backends until the reload is observed.
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            tmp.as_file_mut().set_len(0).expect("truncate tmp file");
+            tmp.as_file_mut().seek(std::io::SeekFrom::Start(0)).unwrap();
+            write!(tmp.as_file_mut(), "payload:\n  - google.com\n").unwrap();
+            tmp.as_file_mut().sync_all().unwrap();
+
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if provider.search(&sess_google) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("provider did not reload within 15 s after file change");
+            }
+        }
+
+        // And the old rule is gone after the reload.
+        assert!(
+            !provider.search(&sess_twitter),
+            "twitter.com should NOT match after file update"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ipcidr_provider_matches_and_counts_valid_rules() {
+        let provider = RuleProviderImpl::new(
+            "ipcidr-test".to_string(),
+            RuleSetBehavior::Ipcidr,
+            RuleSetFormat::Text,
+            None,
+            None,
+            Some(Arc::new(MockMmdbLookupTrait::new())),
+            Some(Arc::new(MockGeoDataLookupTrait::new())),
+            Some(vec![
+                "10.0.0.0/8".to_owned(),
+                "not-a-cidr".to_owned(),
+                "0.0.0.0/8".to_owned(),
+                "10.0.0.0/8".to_owned(),
+                "2001:db8::/32".to_owned(),
+            ]),
+        );
+        assert_ok!(provider.initialize().await);
+        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        assert_eq!(metadata["ruleCount"], 4);
+
+        // IP destination
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Ip("10.1.2.3:443".parse().unwrap()),
+            ..Default::default()
+        }));
+        // domain destination matched via the router-resolved IP
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("internal.example".to_owned(), 443),
+            resolved_ip: Some("10.1.2.3".parse().unwrap()),
+            ..Default::default()
+        }));
+        // unresolved domain must not fall back to 0.0.0.0 and hit 0.0.0.0/8
+        assert!(!provider.search(&Session {
+            destination: SocksAddr::Domain("internal.example".to_owned(), 443),
+            ..Default::default()
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_classical_rule_provider() {
+        let mock_mmdb = MockMmdbLookupTrait::new();
+        let mock_geodata = MockGeoDataLookupTrait::new();
+
+        let rules = vec![
+            "DOMAIN,google.com".to_string(),
+            "DOMAIN-SUFFIX,apple.com".to_string(),
+            "DOMAIN-KEYWORD,twitter".to_string(),
+            "IP-CIDR,192.168.1.0/24".to_string(),
+        ];
+
+        let provider = RuleProviderImpl::new(
+            "classical-test".to_string(),
+            RuleSetBehavior::Classical,
+            RuleSetFormat::Yaml,
+            None,
+            None,
+            Some(Arc::new(mock_mmdb)),
+            Some(Arc::new(mock_geodata)),
+            Some(rules),
+        );
+
+        assert_ok!(provider.initialize().await);
+
+        // DOMAIN match
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("google.com".to_owned(), 443),
+            ..Default::default()
+        }));
+        // DOMAIN should not match subdomain or prefix
+        assert!(!provider.search(&Session {
+            destination: SocksAddr::Domain("sub.google.com".to_owned(), 443),
+            ..Default::default()
+        }));
+
+        // DOMAIN-SUFFIX match
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("apple.com".to_owned(), 443),
+            ..Default::default()
+        }));
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("store.apple.com".to_owned(), 443),
+            ..Default::default()
+        }));
+        assert!(!provider.search(&Session {
+            destination: SocksAddr::Domain("fakeapple.com".to_owned(), 443),
+            ..Default::default()
+        }));
+
+        // DOMAIN-KEYWORD match
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("api.twitter.com".to_owned(), 443),
+            ..Default::default()
+        }));
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("mytwitter.org".to_owned(), 443),
+            ..Default::default()
+        }));
+
+        // IP-CIDR match
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Ip("192.168.1.50:80".parse().unwrap()),
+            ..Default::default()
+        }));
+        assert!(!provider.search(&Session {
+            destination: SocksAddr::Ip("192.168.2.1:80".parse().unwrap()),
+            ..Default::default()
+        }));
+
+        // list_rules
+        let listed = provider.list_rules(10).await;
+        assert_eq!(listed.len(), 4);
     }
 }

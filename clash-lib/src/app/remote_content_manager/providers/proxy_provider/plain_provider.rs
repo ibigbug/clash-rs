@@ -97,6 +97,10 @@ impl ProxyProvider for PlainProvider {
     }
 
     async fn healthcheck(&self) {
-        self.hc.check().await;
+        self.hc.check(true).await;
+    }
+
+    fn healthcheck_url(&self) -> Option<&str> {
+        Some(self.hc.url())
     }
 }

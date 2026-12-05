@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use crate::{
     Error,
     common::{http::HttpClient, utils::download},
+    config::safe_paths::SafePaths,
 };
 
 /// Downloads and extracts a dashboard archive (zip or tgz) to `dir`.
@@ -24,7 +25,10 @@ pub async fn download_dashboard<P: AsRef<Path>>(
     download_url: &str,
     http_client: &HttpClient,
 ) -> Result<(), Error> {
-    let dir = dir.as_ref();
+    let checked_dir = SafePaths::current()
+        .map(|root| root.asset_path(dir.as_ref()))
+        .transpose()?;
+    let dir = checked_dir.as_deref().unwrap_or(dir.as_ref());
 
     // Parse the URL fragment to extract parameters (same convention as
     // `common::utils::download` uses for `_clash_outbound`).
@@ -148,6 +152,22 @@ fn ensure_parent(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn entry_destination(directory: &Path, relative: &Path) -> Result<PathBuf, Error> {
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::InvalidConfig(
+            "dashboard entry outside extraction directory".into(),
+        ));
+    }
+    let entry = directory.join(relative);
+    if let Some(root) = SafePaths::current() {
+        root.asset_path(&entry)?;
+    }
+    Ok(entry)
+}
+
 fn extract_zip(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
@@ -157,17 +177,21 @@ fn extract_zip(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
     // Use a full path-segment match (require trailing "/") to avoid treating
     // "dist2/..." as sharing the "dist" prefix.
     let strip_prefix: Option<String> = {
-        let first = archive
-            .by_index(0)
-            .map(|f| f.name().split('/').next().unwrap_or("").to_string())
-            .ok();
+        let first = archive.by_index(0).ok().and_then(|f| {
+            f.name()
+                .ok()
+                .map(|n| n.split('/').next().unwrap_or("").to_string())
+        });
         match first {
             Some(ref prefix) if !prefix.is_empty() => {
                 let candidate = format!("{prefix}/");
                 let all_share = (0..archive.len()).all(|i| {
                     archive
                         .by_index(i)
-                        .map(|f| f.name().starts_with(candidate.as_str()))
+                        .ok()
+                        .and_then(|f| {
+                            f.name().ok().map(|n| n.starts_with(candidate.as_str()))
+                        })
                         .unwrap_or(false)
                 });
                 if all_share { Some(candidate) } else { None }
@@ -180,37 +204,44 @@ fn extract_zip(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
         let mut file = archive
             .by_index(i)
             .map_err(|e| Error::InvalidConfig(format!("zip entry failed: {e}")))?;
+        let name = file
+            .name()
+            .map_err(|e| {
+                Error::InvalidConfig(format!("zip entry name failed: {e}"))
+            })?
+            .into_owned();
 
         // `enclosed_name` returns None for paths with ".." or absolute paths,
         // which is our primary path-traversal guard for zip entries.
         let enclosed = match file.enclosed_name() {
             Some(p) => p,
             None => {
-                warn!("skipping potentially dangerous zip entry: {}", file.name());
+                warn!("skipping potentially dangerous zip entry: {}", name);
                 continue;
             }
         };
 
         // Strip the common prefix if present.
-        // Use the raw zip entry name (always '/' separated, platform-independent)
-        // rather than the PathBuf representation (which uses OS separators on
-        // Windows) so that prefix matching works correctly cross-platform.
+        // Use the raw zip entry name (always '/' separated,
+        // platform-independent) rather than the PathBuf representation
+        // (which uses OS separators on Windows) so that prefix matching
+        // works correctly cross-platform.
         let rel: PathBuf = match strip_prefix {
             Some(ref prefix) => {
-                let raw = file.name();
-                let stripped = raw.strip_prefix(prefix.as_str()).unwrap_or(raw);
+                let stripped =
+                    name.strip_prefix(prefix.as_str()).unwrap_or(name.as_str());
                 // Re-build a PathBuf from the '/' separated components so the
                 // result uses native separators on all platforms.
                 stripped.split('/').filter(|c| !c.is_empty()).collect()
             }
-            None => enclosed.clone(),
+            None => enclosed,
         };
         if rel.as_os_str().is_empty() {
             continue;
         }
 
-        let dest = target_dir.join(&rel);
-        let is_dir = file.name().ends_with('/');
+        let dest = entry_destination(target_dir, &rel)?;
+        let is_dir = name.ends_with('/');
         if is_dir {
             fs::create_dir_all(&dest)?;
         } else {
@@ -300,8 +331,9 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
             .map_err(|e| Error::InvalidConfig(format!("tgz entry path: {e}")))?
             .to_path_buf();
 
-        // Validate the *original* path before any stripping to prevent traversal
-        // attacks (e.g. an archive with `../evil` as first component).
+        // Validate the *original* path before any stripping to prevent
+        // traversal attacks (e.g. an archive with `../evil` as first
+        // component).
         if path.components().any(|c| {
             matches!(
                 c,
@@ -318,21 +350,22 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
         let rel: PathBuf = match &strip_prefix {
             Some(prefix) => {
                 // Use Path::strip_prefix to remove the common top-level dir by
-                // path component (e.g. "dist/index.html" → "index.html") without
-                // going through a string representation.
+                // path component (e.g. "dist/index.html" → "index.html")
+                // without going through a string
+                // representation.
                 let prefix_path = Path::new(prefix.trim_end_matches('/'));
                 path.strip_prefix(prefix_path)
                     .unwrap_or(&path)
                     .to_path_buf()
             }
-            None => path.clone(),
+            None => path,
         };
 
         if rel.as_os_str().is_empty() {
             continue;
         }
 
-        let dest = target_dir.join(&rel);
+        let dest = entry_destination(target_dir, &rel)?;
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&dest)?;
         } else {
@@ -437,7 +470,8 @@ mod tests {
 
     #[test]
     fn zip_no_false_prefix_match() {
-        // "dist" and "dist2" share a textual prefix but not a path-segment prefix.
+        // "dist" and "dist2" share a textual prefix but not a path-segment
+        // prefix.
         let bytes = make_zip(&[("dist/a.html", b"a"), ("dist2/b.html", b"b")]);
         let tmp = tempfile::tempdir().unwrap();
         extract_zip(&bytes, tmp.path()).unwrap();

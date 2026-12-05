@@ -6,6 +6,15 @@ on:
     paths:
       - "clash-lib/src/proxy/**"
       - "clash-lib/src/app/**"
+      - "clash-lib/src/config/**"
+      - "bench/*throughput*.rs"
+      - "bench/throughput-servers.yaml"
+      - "bench/benchmark_env.rs"
+      - "bench/benchmark_process.rs"
+      - "bench/proxy-throughput.yaml"
+      - "bench/collect_env.rs"
+      - "clash-bin/tests/data/config/certs/**"
+      - "clash-bin/tests/data/config/ssh/**"
       - ".github/workflows/proxy-throughput.yml"
   workflow_dispatch:
 
@@ -18,8 +27,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_LOG: "clash_lib=info"
-  RUST_TOOLCHAIN: "stable"
+  RUSTFLAGS: "--cfg tokio_unstable -C target-cpu=native"
+  MIHOMO_VERSION: v1.19.34
   THROUGHPUT_RESULTS_FILE: ${{ github.workspace }}/throughput-results.json
 
 jobs:
@@ -29,109 +38,63 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Prepare iperf3 and reference Mihomo
+        id: prepare
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y cmake libclang-dev protobuf-compiler iperf3
+          curl -fsSL --retry 3 -o mihomo.gz \
+            "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
+          echo "223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc  mihomo.gz" | sha256sum --check
+          gzip -dc mihomo.gz > mihomo
+          chmod +x mihomo
+          ./mihomo -v
+          iperf3 --version
+          # Keep native Cargo objects on runners with the same CPU target and features.
+          echo "cpu=$(gcc -march=native -Q --help=target | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust dependencies
-        uses: Itsusinn/rust-cache@92e40e4
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: throughput-${{ runner.os }}
+          key: throughput-${{ steps.prepare.outputs.cpu }}
 
-      - name: Install system dependencies
+      - name: Test proxy benchmark scripts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libclang-dev protobuf-compiler
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly -Zscript test --manifest-path bench/run_proxy_throughput.rs
+          cargo +nightly -Zscript test --manifest-path bench/format_throughput.rs
 
-      # Build the binary that the tests will spawn as a subprocess.
-      # Do NOT use --all-features here: the `telemetry` feature enables
-      # console_subscriber and OpenTelemetry threads that deadlock with the
-      # main thread during crypto initialization when multiple instances start
-      # concurrently.  Default features already include shadowsocks, tuic,
-      # wireguard, and everything else needed for these tests.
-      - name: Build clash-rs binary (release)
-        run: cargo build --release --bin clash-rs
+      - name: Build ClashRS once for the runner CPU
+        run: cargo build --release --locked --bin clash-rs
 
-      - name: Print environment info
+      - name: Compare both cores with iperf3
+        id: measure
         run: |
-          echo "=== Runner environment ==="
-          echo "OS:     $(uname -a)"
-          echo "CPUs:   $(nproc) logical, $(lscpu | awk '/^Model name/{sub(/.*: */,""); print}')"
-          echo "Memory: $(free -h | awk '/^Mem/{print $2, "total,", $7, "available"}')"
-          echo "Disk:   $(df -h / | awk 'NR==2{print $4, "free on /"}')"
-          echo "=== Docker ==="
-          docker version --format 'Client: {{.Client.Version}}  Server: {{.Server.Version}}'
-          echo "=== Rust ==="
-          rustc --version
-          cargo --version
-          echo "=== Results file will be written to ==="
-          echo "  ${{ env.THROUGHPUT_RESULTS_FILE }}"
-
-      # Pull docker images in advance so test startup is faster
-      - name: Pull docker images
-        run: |
-          docker pull teddysun/shadowsocks-rust:alpine-1.22.0
-          docker pull gists/simple-obfs:latest
-          docker pull ghcr.io/ihciah/shadow-tls:latest
-          docker pull v2fly/v2fly-core:v4.45.2
-          docker pull p4gefau1t/trojan-go:latest
-          docker pull teddysun/xray:26.3.27
-          docker pull ghcr.io/sagernet/sing-box:v1.13.8
-          docker pull tobyxdd/hysteria:latest
-          docker pull ghcr.io/itsusinn/tuic-server:latest
-          docker pull ghcr.io/spongebob888/shadowquic:latest
-          docker pull docker.io/linuxserver/openssh-server:latest
-          docker pull nicolaka/netshoot:latest
-
-      # Download once so parallel clash-rs instances don't race to fetch it
-      - name: Download Country.mmdb
-        run: |
-          mmdb_path="clash-bin/tests/data/config/Country.mmdb"
-          curl -fL https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mmdb \
-            -o "$mmdb_path"
-
-      - name: Run throughput tests
-        env:
-          # Absolute path: cargo test -p clash-lib sets the test binary's CWD
-          # to clash-lib/, so a relative path would land there instead of the
-          # workspace root.  The workflow-level env sets an absolute path.
-          THROUGHPUT_RESULTS_FILE: ${{ env.THROUGHPUT_RESULTS_FILE }}
-          RUST_LOG: ${{ env.RUST_LOG }}
-          CLASH_RS_CI: "true"
-        run: |
-          set -o pipefail
-          echo "Results will be written to: ${THROUGHPUT_RESULTS_FILE}"
-          RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --release --all-features \
-            e2e_throughput \
-            -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
+          cargo +nightly -Zscript bench/run_proxy_throughput.rs --clash-rs ./target/release/clash-rs \
+            --mihomo "$RUNNER_TEMP/mihomo" --output "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
         if: always()
         env:
           WORKFLOW_RUN_URL: "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MEASUREMENTS_COMPLETE: ${{ steps.measure.outcome == 'success' }}
         run: |
-          results_file="${{ env.THROUGHPUT_RESULTS_FILE }}"
-          ENV_JSON=$(python3 bench/collect_env.py)
-          if [ -f "$results_file" ]; then
-            python3 bench/format_throughput.py \
-              "$results_file" \
-              --output throughput-comment.md \
-              --run-url "${WORKFLOW_RUN_URL}" \
-              --env-json "$ENV_JSON"
-            # Also write to GitHub step summary
-            cat throughput-comment.md >> $GITHUB_STEP_SUMMARY
-          else
-            echo "## 📊 Proxy Throughput Results" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "⚠️ No results file found — tests may have failed before producing output." >> $GITHUB_STEP_SUMMARY
-            echo "## 📊 Proxy Throughput Results" > throughput-comment.md
-            echo "" >> throughput-comment.md
-            echo "⚠️ No results file found — tests may have failed before producing output." >> throughput-comment.md
+          touch "$THROUGHPUT_RESULTS_FILE"
+          status=0
+          cargo +nightly -Zscript bench/format_throughput.rs "$THROUGHPUT_RESULTS_FILE" \
+            --output throughput-comment.md \
+            --run-url "$WORKFLOW_RUN_URL" \
+            --env-json "$(cargo +nightly -Zscript bench/collect_env.rs)" \
+            --clash-revision "$(git rev-parse --short HEAD)" \
+            --compare-mihomo "$MIHOMO_VERSION" || status=$?
+          if [ "$MEASUREMENTS_COMPLETE" != true ]; then
+            echo -e '\n⚠️ Measurement did not complete successfully. See the per-core logs for failed cases.' >> throughput-comment.md
           fi
+          cat throughput-comment.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload result artifacts
         uses: actions/upload-artifact@v7
@@ -141,11 +104,13 @@ jobs:
           path: |
             ${{ env.THROUGHPUT_RESULTS_FILE }}
             throughput-comment.md
-            throughput-test.log
+            throughput-clash-rs.log
+            throughput-mihomo.log
+            throughput-servers.log
           retention-days: 90
 
       - name: Post PR comment
-        if: always() && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

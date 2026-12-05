@@ -10,6 +10,17 @@ pub struct NetstackDevice {
     rx_queue: mpsc::UnboundedReceiver<Packet>,
 
     tx_sender: mpsc::Sender<Packet>,
+    /// An inbound packet is queued but the last `receive()` could not take
+    /// it because the outbound channel was full. The stack task then waits
+    /// for capacity, since nothing else signals when the TUN writer drains
+    /// it. Only `receive()` updates this: a later successful `transmit()` in
+    /// the same poll does not mean the queued packet was handled.
+    tx_blocked: bool,
+    /// The last `transmit()` found the outbound channel full, so a socket
+    /// with data to send is stuck until the TUN writer drains it. smoltcp
+    /// then reports a zero poll delay; polling again before there is room
+    /// would only spin.
+    tx_full: bool,
     capabilities: DeviceCapabilities,
 
     iface_notifier: mpsc::UnboundedSender<IfaceEvent<'static>>,
@@ -30,6 +41,8 @@ impl NetstackDevice {
             rx_sender,
             rx_queue,
             tx_sender,
+            tx_blocked: false,
+            tx_full: false,
             capabilities,
             iface_notifier,
         }
@@ -37,6 +50,30 @@ impl NetstackDevice {
 
     pub fn create_injector(&self) -> mpsc::UnboundedSender<Packet> {
         self.rx_sender.clone()
+    }
+
+    pub fn tx_blocked(&self) -> bool {
+        self.tx_blocked
+    }
+
+    /// The last `transmit()` failed for lack of room in the outbound channel.
+    pub fn tx_full(&self) -> bool {
+        self.tx_full
+    }
+
+    /// Forget an earlier `transmit()` failure; call before each poll.
+    pub fn reset_tx_full(&mut self) {
+        self.tx_full = false;
+    }
+
+    /// Inbound packets are waiting to be handed to smoltcp.
+    pub fn rx_pending(&self) -> bool {
+        !self.rx_queue.is_empty()
+    }
+
+    /// A handle for awaiting outbound capacity while `tx_blocked()`.
+    pub fn tx_waiter(&self) -> mpsc::Sender<Packet> {
+        self.tx_sender.clone()
     }
 }
 
@@ -50,9 +87,16 @@ impl Device for NetstackDevice {
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         // Reserve a tx slot FIRST before touching rx_queue.
         // If we checked rx_queue first, a successful try_recv() would consume
-        // the inbound packet even when try_reserve() subsequently fails, silently
-        // dropping ACKs and preventing smoltcp from advancing its send window.
-        let permit = self.tx_sender.try_reserve().ok()?;
+        // the inbound packet even when try_reserve() subsequently fails,
+        // silently dropping ACKs and preventing smoltcp from advancing
+        // its send window.
+        if self.rx_queue.is_empty() {
+            self.tx_blocked = false;
+            return None;
+        }
+        let permit = self.tx_sender.try_reserve().ok();
+        self.tx_blocked = permit.is_none();
+        let permit = permit?;
         let packet = self.rx_queue.try_recv().ok()?;
 
         let rx_token = RxTokenImpl { packet };
@@ -64,14 +108,45 @@ impl Device for NetstackDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        self.tx_sender
-            .try_reserve()
-            .map(|permit| TxTokenImpl { tx_sender: permit })
-            .ok()
+        let permit = self.tx_sender.try_reserve().ok();
+        self.tx_full = permit.is_none();
+        permit.map(|permit| TxTokenImpl { tx_sender: permit })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         self.capabilities.clone()
+    }
+}
+
+pub struct RxTokenImpl {
+    packet: Packet,
+}
+
+impl RxToken for RxTokenImpl {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(self.packet.data())
+    }
+}
+
+pub struct TxTokenImpl<'a> {
+    tx_sender: mpsc::Permit<'a, Packet>,
+}
+
+impl<'a> TxToken for TxTokenImpl<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buffer = vec![0u8; len];
+        let result = f(&mut buffer);
+
+        let packet = Packet::new(buffer);
+        self.tx_sender.send(packet);
+
+        result
     }
 }
 
@@ -132,37 +207,5 @@ mod tests {
             "BUG: inbound ACK was silently dropped when tx channel was full; \
              smoltcp will never advance its send window → download stalls to 0"
         );
-    }
-}
-
-pub struct RxTokenImpl {
-    packet: Packet,
-}
-
-impl RxToken for RxTokenImpl {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(self.packet.data())
-    }
-}
-
-pub struct TxTokenImpl<'a> {
-    tx_sender: mpsc::Permit<'a, Packet>,
-}
-
-impl<'a> TxToken for TxTokenImpl<'a> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buffer = vec![0u8; len];
-        let result = f(&mut buffer);
-
-        let packet = Packet::new(buffer);
-        self.tx_sender.send(packet);
-
-        result
     }
 }

@@ -1,6 +1,13 @@
 name: TUN Throughput Benchmark
 
 on:
+  push:
+    branches: ["master"]
+    paths:
+      - 'clash-lib/src/proxy/tun/**'
+      - 'clash-netstack/**'
+      - 'bench/**'
+      - '.github/workflows/benchmark.yml'
   pull_request:
     branches: ["master"]
     paths:
@@ -16,9 +23,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  TUN_BENCHMARK_GIST_ID: ${{ vars.TUN_BENCHMARK_GIST_ID }}
   RUST_TOOLCHAIN: "stable"
   BENCH_DURATION: "10"  # Duration in seconds for each benchmark run
 
@@ -28,21 +36,42 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v6
+      - name: Checkout benchmark revision
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Full history for comparison
-          ref: ${{ needs.check-trigger.outputs.pr_sha || github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      # The PR head being measured may predate the workflow's reporting tools.
+      - name: Checkout cache action and report scripts from workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-actions
+          sparse-checkout: |
+            /.github/actions/setup-sccache/
+            /bench/tun-baseline.rs
+            /bench/tun_report.rs
+            /bench/benchmark_env.rs
+            /bench/benchmark_process.rs
+            /bench/run_tun_benchmark.rs
+            /bench/compare_results.rs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache Rust dependencies
-        uses: Itsusinn/rust-cache@92e40e4
-        with:
-          key: benchmark-${{ runner.os }}
+      - uses: ./.workflow-actions/.github/actions/setup-sccache
+
+      - name: Test the TUN benchmark scripts
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/tun-baseline.rs
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/compare_results.rs
+          cargo +nightly -Zscript test --manifest-path .workflow-actions/bench/run_tun_benchmark.rs
 
       - name: Install system dependencies
         run: |
@@ -60,29 +89,19 @@ jobs:
           uname -a
           echo "Network namespaces support:"
           sudo ip netns list || echo "No namespaces yet"
-          # Clean up any leftover network state from previous runs
-          echo "Cleaning up any leftover network state..."
-          sudo ip netns del benchns 2>/dev/null || true
-          sudo ip link del veth0 2>/dev/null || true
-          sudo ip link del clash-bench 2>/dev/null || true
-          sudo pkill -9 iperf3 2>/dev/null || true
-          sudo pkill -9 clash-rs 2>/dev/null || true
-          echo "Cleanup complete"
 
-      - name: Build clash-rs (release mode)
-        run: |
-          cargo build --release --bin clash-rs --all-features
-          echo "CLASH_BINARY=$PWD/target/release/clash-rs" >> $GITHUB_ENV
+      # Default features (what users run; `tun` is included). Do NOT use
+      # --all-features: `telemetry` writes every span to a Chrome trace file
+      # (over 1 GB in a 10 s run) and adds OpenTelemetry / console_subscriber
+      # threads, which distort the throughput this job measures.
+      - name: Build clash-rs for the benchmark
+        run: cargo build --release --bin clash-rs --config 'build.rustflags=["-C", "target-cpu=native"]'
 
-      - name: Install Python dependencies
-        run: |
-          python3 -m pip install --upgrade pip
-
-      - name: Run benchmark on PR code
+      - name: Run TUN benchmark
         id: pr_benchmark
         run: |
-          echo "Starting TUN benchmark..."
-          sudo python3 bench/run_tun_benchmark.py \
+          export CLASH_BINARY="$PWD/target/release/clash-rs"
+          cargo +nightly -Zscript .workflow-actions/bench/run_tun_benchmark.rs \
             --config bench/tun-benchmark.yaml \
             --duration ${{ env.BENCH_DURATION }} \
             --output benchmark-pr.json || {
@@ -98,6 +117,8 @@ jobs:
             fi
             exit 1
           }
+          jq '.build_profile = "release (target-cpu=native)"' benchmark-pr.json > benchmark-profile.json
+          mv benchmark-profile.json benchmark-pr.json
 
       - name: Upload PR benchmark results
         uses: actions/upload-artifact@v7
@@ -115,30 +136,9 @@ jobs:
           path: clash-rs-bench.log
           retention-days: 30
 
-      # Check for committed baseline file
-      - name: Check for baseline file
-        id: check_baseline
-        run: |
-          if [ -f "bench/baseline-tun-benchmark.json" ]; then
-            echo "baseline_exists=true" >> $GITHUB_OUTPUT
-            echo "✓ Found committed baseline file"
-            cat bench/baseline-tun-benchmark.json | head -20
-          else
-            echo "baseline_exists=false" >> $GITHUB_OUTPUT
-            echo "⚠️  No baseline file found - comparison will be skipped"
-            echo "To create a baseline, run the benchmark on master and commit the result."
-          fi
-
-      - name: Compare results and generate comment
-        id: compare
-        if: steps.check_baseline.outputs.baseline_exists == 'true'
-        run: |
-          echo "Using committed baseline file"
-          python3 bench/compare_results.py \
-            --current benchmark-pr.json \
-            --baseline bench/baseline-tun-benchmark.json \
-            --output benchmark-comment.md
-        continue-on-error: true
+      - name: Compare with the latest master benchmark
+        if: github.event_name == 'pull_request'
+        run: cargo +nightly -Zscript .workflow-actions/bench/tun-baseline.rs compare
 
       - name: Post PR comment
         if: github.event_name == 'pull_request'
@@ -148,26 +148,11 @@ jobs:
           script: |
             const fs = require('fs');
 
-            // Read comment from file or generate fallback
-            let commentBody;
-            if (fs.existsSync('benchmark-comment.md')) {
-              commentBody = fs.readFileSync('benchmark-comment.md', 'utf8');
-            } else if ('${{ steps.check_baseline.outputs.baseline_exists }}' === 'false') {
-              commentBody = '## ⚠️ TUN Throughput Benchmark Results\n\n';
-              commentBody += '**No baseline file found** - comparison skipped.\n\n';
-              commentBody += 'To enable benchmark comparisons:\n';
-              commentBody += '1. Run the benchmark script on the master branch\n';
-              commentBody += '2. Commit the generated `bench/baseline-tun-benchmark.json` file\n';
-              commentBody += '3. Future PRs will compare against this baseline\n\n';
-              commentBody += '### PR Benchmark\n';
-              if (fs.existsSync('benchmark-pr.json')) {
-                const prData = fs.readFileSync('benchmark-pr.json', 'utf8');
-                commentBody += '```json\n' + prData + '\n```\n';
-              } else {
-                commentBody += '❌ PR benchmark failed - check workflow logs\n';
-              }
-            } else {
-              commentBody = '⚠️ Benchmark comparison failed - check workflow logs for details.';
+            const commentBody = fs.readFileSync('benchmark-comment.md', 'utf8');
+
+            if (context.payload.pull_request.head.repo.full_name !== process.env.GITHUB_REPOSITORY) {
+              await core.summary.addRaw(commentBody).write();
+              return;
             }
 
             // Find existing benchmark comment
@@ -213,7 +198,8 @@ jobs:
             clash-rs-bench.log
           retention-days: 30
 
-      - name: Note on performance comparison
-        if: steps.compare.outcome == 'failure'
-        run: |
-          echo "::notice::Performance comparison detected a change (>10%) — see PR comment for details"
+      - name: Publish master benchmark to Gist
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.TUN_BENCHMARK_GIST_TOKEN }}
+        run: cargo +nightly -Zscript .workflow-actions/bench/tun-baseline.rs publish

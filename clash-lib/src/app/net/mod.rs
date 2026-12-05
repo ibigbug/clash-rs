@@ -1,3 +1,6 @@
+mod socket_mark;
+pub use socket_mark::SocketMark;
+
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
 };
@@ -13,22 +16,27 @@ use tracing::trace;
 pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<
     Arc<tokio::sync::RwLock<Option<OutboundInterface>>>,
 > = LazyLock::new(Default::default);
-pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<u32>>> =
+pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
     LazyLock::new(Default::default);
 
-/// Initialize network configuration
-/// globally manage default outbound interface
-/// This function should be called as early as possible
-/// so that other config initialization can use the default outbound interface
-pub async fn init_net_config(tun_somark: Option<u32>) {
-    *DEFAULT_OUTBOUND_INTERFACE.write().await = get_outbound_interface();
-    *TUN_SOMARK.write().await = tun_somark;
+/// Detect the outbound interface and set the process defaults for standalone
+/// users.
+pub async fn init_net_config(tun_somark: Option<SocketMark>) {
+    set_net_config(get_outbound_interface(), tun_somark).await;
+}
 
+pub(crate) async fn set_net_config(
+    iface: Option<OutboundInterface>,
+    tun_somark: Option<SocketMark>,
+) {
     trace!(
         "default outbound interface: {:?}, tun somark: {:?}",
-        *DEFAULT_OUTBOUND_INTERFACE.read().await,
-        *TUN_SOMARK.read().await
+        iface, tun_somark
     );
+    let mut default_interface = DEFAULT_OUTBOUND_INTERFACE.write().await;
+    let mut mark = TUN_SOMARK.write().await;
+    *default_interface = iface;
+    *mark = tun_somark;
 }
 
 /// Represents a parsed outbound interface for use in runtime.
@@ -112,21 +120,24 @@ impl std::fmt::Display for OutboundInterface {
     }
 }
 
-pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
-    let now = std::time::Instant::now();
-
-    let outbound = network_interface::NetworkInterface::show()
+fn find_interface(
+    predicate: impl FnMut(&NetworkInterface) -> bool,
+) -> Option<OutboundInterface> {
+    NetworkInterface::show()
         .ok()?
         .into_iter()
-        .find(|iface| iface.name == name)?
-        .into();
+        .find(predicate)
+        .map(Into::into)
+}
 
+pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
+    let now = std::time::Instant::now();
+    let outbound = find_interface(|iface| iface.name == name)?;
     trace!(
         "found interface by name: {:?}, took: {}ms",
         outbound,
         now.elapsed().as_millis()
     );
-
     Some(outbound)
 }
 
@@ -221,6 +232,15 @@ impl Display for Interface {
 }
 
 impl Interface {
+    pub(crate) fn resolve(&self) -> Option<OutboundInterface> {
+        match self {
+            Self::Name(name) => get_interface_by_name(name),
+            Self::IpAddr(ip) => find_interface(|iface| {
+                iface.addr.iter().any(|addr| addr.ip() == *ip)
+            }),
+        }
+    }
+
     pub fn into_ip_addr(self) -> Option<IpAddr> {
         match self {
             Interface::IpAddr(ip) => Some(ip),

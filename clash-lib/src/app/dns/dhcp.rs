@@ -1,4 +1,5 @@
 use crate::{
+    app::net::SocketMark,
     dns::{
         Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
         helper::make_clients,
@@ -37,7 +38,8 @@ struct Inner {
 
 pub struct DhcpClient {
     iface: OutboundInterface,
-    fw_mark: Option<u32>,
+    outbound_interface: Option<OutboundInterface>,
+    fw_mark: Option<SocketMark>,
 
     inner: Mutex<Inner>,
 }
@@ -72,11 +74,16 @@ impl Client for DhcpClient {
 }
 
 impl DhcpClient {
-    pub async fn new(iface: &str, fw_mark: Option<u32>) -> Self {
+    pub async fn new(
+        iface: &str,
+        outbound_interface: Option<OutboundInterface>,
+        fw_mark: Option<SocketMark>,
+    ) -> Self {
         let iface = get_interface_by_name(iface)
             .unwrap_or_else(|| panic!("can not find interface: {iface}"));
         Self {
             iface,
+            outbound_interface,
             inner: Mutex::new(Inner {
                 clients: vec![],
                 iface_expires_at: Instant::now(),
@@ -99,7 +106,7 @@ impl DhcpClient {
                         net: DNSNetMode::Udp,
                         host: url::Host::Ipv4(s),
                         port: 53,
-                        interface: None,
+                        interface: self.outbound_interface.clone(),
                         proxy: None,
                     })
                     .collect(),
@@ -172,7 +179,6 @@ async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> 
     new_udp_socket(
         Some(listen_addr.parse().expect("must parse")),
         Some(iface),
-        #[cfg(target_os = "linux")]
         None,
         None,
     )

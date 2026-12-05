@@ -45,51 +45,28 @@ fn protocol_id(typ: u32, vendor_id: u32, protocol_id: u32) -> u32 {
     ((typ & 0x03) << 30) | ((vendor_id & 0x3FFF) << 16) | (protocol_id & 0xFFFF)
 }
 
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
-    warn!("adding route to destination {} via {}", dest, via.name);
+fn on_link_route(interface_index: u32, dest: &IpNet) -> MIB_IPFORWARD_ROW2 {
     let mut row = MIB_IPFORWARD_ROW2::default();
     unsafe {
         InitializeIpForwardEntry(&mut row);
     }
-
-    row.InterfaceIndex = via.index;
+    row.InterfaceIndex = interface_index;
     row.DestinationPrefix = IP_ADDRESS_PREFIX {
-        Prefix: match dest {
-            IpNet::V4(ipv4) => {
-                let mut s = SOCKADDR_INET::default();
-                s.Ipv4.sin_family = AF_INET;
-                s.Ipv4.sin_addr = ipv4.addr().into();
-                s
-            }
-            IpNet::V6(ipv6) => {
-                let mut s = SOCKADDR_INET::default();
-                s.Ipv6.sin6_family = AF_INET6;
-                s.Ipv6.sin6_addr = ipv6.addr().into();
-                s
-            }
-        },
+        Prefix: SocketAddr::new(dest.network(), 0).into(),
         PrefixLength: dest.prefix_len(),
     };
-    // May be too harsh to set zero
-    let metric = 0;
-    let next_hop: SocketAddr = if dest.addr().is_ipv4() {
-        (
-            via.addr_v4
-                .ok_or(std::io::Error::other("tun interface has no ipv4 address"))?,
-            0,
-        )
-            .into()
-    } else {
-        (
-            via.addr_v6
-                .ok_or(std::io::Error::other("tun interface has no ipv6 address"))?,
-            0,
-        )
-            .into()
+    let next_hop: SocketAddr = match dest {
+        IpNet::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        IpNet::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     row.NextHop = next_hop.into();
-    row.Metric = metric;
+    row.Metric = 0;
+    row
+}
 
+pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
+    warn!("adding route to destination {} via {}", dest, via.name);
+    let row = on_link_route(via.index, dest);
     unsafe { CreateIpForwardEntry2(&row) }
         .to_hresult()
         .ok()
@@ -119,67 +96,51 @@ fn get_guid(iface: &OutboundInterface) -> Option<GUID> {
         }
     }
 }
-// SetInterfaceDnsSettings()
-// See https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setinterfacednssettings
+
 pub fn set_dns_v4(
     iface: &OutboundInterface,
     name_servers: &[Ipv4Addr],
 ) -> anyhow::Result<()> {
-    let mut dns_wstr = name_servers
-        .iter()
-        .map(|x| x.to_string())
-        .collect::<Vec<String>>()
-        .join(",")
-        .encode_utf16()
-        .collect::<Vec<u16>>();
-    dns_wstr.push(0); // ensure ending with null
-
-    let dns_settings = DNS_INTERFACE_SETTINGS {
-        Version: DNS_INTERFACE_SETTINGS_VERSION1,
-        Flags: DNS_SETTING_NAMESERVER as u64,
-        NameServer: PWSTR::from_raw(dns_wstr.as_mut_ptr()),
-        ..Default::default()
-    };
-
-    let guid =
-        get_guid(iface).ok_or(anyhow!("interface {} not found", iface.name))?;
-
-    unsafe { SetInterfaceDnsSettings(guid, &dns_settings) }
-        .to_hresult()
-        .ok()
-        .map_err(|e| anyhow::anyhow!(e))
+    set_dns(iface, DNS_SETTING_NAMESERVER, name_servers)
 }
 
-// SetInterfaceDnsSettings()
-// See https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setinterfacednssettings
 #[allow(dead_code)]
 pub fn set_dns_v6(
     iface: &OutboundInterface,
     name_servers: &[Ipv6Addr],
 ) -> anyhow::Result<()> {
-    let mut dns_wstr = name_servers
+    set_dns(
+        iface,
+        DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6,
+        name_servers,
+    )
+}
+
+fn set_dns(
+    iface: &OutboundInterface,
+    flags: u32,
+    servers: &[impl ToString],
+) -> anyhow::Result<()> {
+    let mut names: Vec<u16> = servers
         .iter()
-        .map(|x| x.to_string())
-        .collect::<Vec<String>>()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
         .join(",")
         .encode_utf16()
-        .collect::<Vec<u16>>();
-    dns_wstr.push(0); // ensure ending with null
-
-    let dns_settings = DNS_INTERFACE_SETTINGS {
+        .chain(Some(0))
+        .collect();
+    let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
-        Flags: (DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6) as u64,
-        NameServer: PWSTR::from_raw(dns_wstr.as_mut_ptr()),
+        Flags: u64::from(flags),
+        NameServer: PWSTR(names.as_mut_ptr()),
         ..Default::default()
     };
-
-    let guid =
-        get_guid(iface).ok_or(anyhow!("interface {} not found", iface.name))?;
-
-    unsafe { SetInterfaceDnsSettings(guid, &dns_settings) }
+    let guid = get_guid(iface)
+        .ok_or_else(|| anyhow!("interface {} not found", iface.name))?;
+    unsafe { SetInterfaceDnsSettings(guid, &settings) }
         .to_hresult()
         .ok()
-        .map_err(|e| anyhow::anyhow!(e))
+        .map_err(anyhow::Error::from)
 }
 
 /// Adding ipv4/v6 address to the interface.
@@ -239,6 +200,25 @@ pub fn add_address(
             })
     }
 }
+
+pub(super) fn covers_ipv4_default(cfg: &TunConfig) -> bool {
+    cfg.route_all
+        || IpNet::aggregate(&cfg.routes)
+            .contains(&IpNet::V4(ipnet::Ipv4Net::default()))
+}
+
+#[cfg(test)]
+#[test]
+fn split_ipv4_default_triggers_dns_setup() {
+    let mut cfg = TunConfig {
+        routes: vec!["0.0.0.0/1".parse().unwrap(), "::/0".parse().unwrap()],
+        ..Default::default()
+    };
+    assert!(!covers_ipv4_default(&cfg));
+    cfg.routes.push("128.0.0.0/1".parse().unwrap());
+    assert!(covers_ipv4_default(&cfg));
+}
+
 pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
     Ok(())
 }
@@ -382,4 +362,39 @@ pub fn add_route_that_does_not_work(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(address: SOCKADDR_INET) -> IpAddr {
+        // The address family selects the active socket address variant.
+        unsafe {
+            match address.si_family {
+                AF_INET => IpAddr::V4(address.Ipv4.sin_addr.into()),
+                AF_INET6 => IpAddr::V6(address.Ipv6.sin6_addr.into()),
+                family => panic!("unexpected address family {family:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wintun_routes_use_network_prefix_and_on_link_next_hop() {
+        for (cidr, network, next_hop) in [
+            ("192.0.2.17/24", "192.0.2.0", "0.0.0.0"),
+            ("2001:db8::17/64", "2001:db8::", "::"),
+        ] {
+            let dest: IpNet = cidr.parse().unwrap();
+            let row = on_link_route(7, &dest);
+            assert_eq!(row.InterfaceIndex, 7);
+            assert_eq!(row.DestinationPrefix.PrefixLength, dest.prefix_len());
+            assert_eq!(
+                ip(row.DestinationPrefix.Prefix),
+                network.parse::<IpAddr>().unwrap()
+            );
+            assert_eq!(ip(row.NextHop), next_hop.parse::<IpAddr>().unwrap());
+        }
+    }
 }

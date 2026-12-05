@@ -23,11 +23,7 @@ fn create_tar_archive(source: &str, target: &str) -> anyhow::Result<Vec<u8>> {
     let mut ar = tar::Builder::new(Vec::new());
 
     // Remove leading slash for tar path
-    let tar_path = if target.starts_with('/') {
-        &target[1..]
-    } else {
-        target
-    };
+    let tar_path = target.strip_prefix('/').unwrap_or(target);
 
     let source_path = Path::new(source);
     let metadata = std::fs::metadata(source_path)?;
@@ -79,11 +75,17 @@ pub struct DockerTestRunner {
 }
 
 impl DockerTestRunner {
+    /// Share this container's network namespace with a test fixture.
+    #[allow(dead_code)]
+    pub fn container_id(&self) -> &str {
+        &self.id
+    }
+
     pub async fn try_new(
         image_conf: Option<CreateImageOptions>,
         mut container_conf: ContainerCreateBody,
     ) -> anyhow::Result<Self> {
-        let docker: Docker = if let Some(url) = std::env::var("DOCKER_HOST").ok() {
+        let docker: Docker = if let Ok(url) = std::env::var("DOCKER_HOST") {
             if url.starts_with("http://")
                 || url.starts_with("https://")
                 || url.starts_with("tcp://")
@@ -98,10 +100,37 @@ impl DockerTestRunner {
             Docker::connect_with_socket_defaults()?
         };
 
-        docker
-            .create_image(image_conf, None, None)
-            .try_collect::<Vec<_>>()
-            .await?;
+        // Immutable fixtures remain usable when the registry is unavailable.
+        // Mutable tags still refresh on every run.
+        let cached_pinned = match container_conf.image.as_deref() {
+            Some(image) if image.contains("@sha256:") => {
+                docker.inspect_image(image).await.is_ok()
+            }
+            _ => false,
+        };
+        if !cached_pinned {
+            let mut pull_attempts = 0;
+            loop {
+                match docker
+                    .create_image(image_conf.clone(), None, None)
+                    .try_collect::<Vec<_>>()
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(e) if pull_attempts < 3 => {
+                        pull_attempts += 1;
+                        tracing::warn!(
+                            "create_image failed (attempt {}): {}, retrying in \
+                             2s...",
+                            pull_attempts,
+                            e
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
 
         // For remote Docker, we need to handle mounts differently
         let mounts = container_conf
@@ -189,6 +218,50 @@ impl DockerTestRunner {
         })
     }
 
+    /// Wait for application readiness, including UDP-only listeners.
+    #[allow(dead_code)]
+    pub async fn wait_for_log(
+        &self,
+        marker: &str,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let logs = self
+                    .instance
+                    .logs(
+                        &self.id,
+                        Some(LogsOptions {
+                            stdout: true,
+                            stderr: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                let output =
+                    logs.iter().map(ToString::to_string).collect::<String>();
+                let inspect =
+                    self.instance.inspect_container(&self.id, None).await?;
+                if !inspect
+                    .state
+                    .and_then(|state| state.running)
+                    .unwrap_or(false)
+                {
+                    anyhow::bail!("container exited before readiness: {output}");
+                }
+                if output.contains(marker) {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("container readiness timeout waiting for {marker:?}")
+        })?
+    }
+
     pub fn container_ip(&self) -> Option<String> {
         self.inspect
             .network_settings
@@ -202,7 +275,7 @@ impl DockerTestRunner {
                     ]
                     .into_iter()
                     .find(|(gateway, _)| {
-                        gateway.as_ref().map_or(false, |g| !g.is_empty())
+                        gateway.as_ref().is_some_and(|g| !g.is_empty())
                     })
                     .and_then(|(_, ip)| ip.as_ref())
                     .filter(|ip| !ip.is_empty())
@@ -224,7 +297,7 @@ impl DockerTestRunner {
                     [(&j.gateway), (&j.ipv6_gateway)]
                         .into_iter()
                         .find(|gateway| {
-                            gateway.as_ref().map_or(false, |g| !g.is_empty())
+                            gateway.as_ref().is_some_and(|g| !g.is_empty())
                         })
                         .and_then(|gateway| gateway.as_ref())
                         .filter(|ip| !ip.is_empty())
@@ -274,104 +347,6 @@ impl DockerTestRunner {
             }
             StartExecResults::Detached => Ok(String::new()),
         }
-    }
-
-    /// Apply tc netem traffic shaping to this container's eth0 interface by
-    /// starting a short-lived `nicolaka/netshoot` sidecar that shares the
-    /// container's network namespace and has NET_ADMIN capability.
-    ///
-    /// `delay_ms`: one-way delay in milliseconds (e.g. 50 for 50ms)
-    /// `loss_pct`: packet loss percentage (e.g. 1.0 = 1%)
-    #[cfg(all(docker_test, throughput_test))]
-    pub async fn apply_netem(
-        &self,
-        delay_ms: u32,
-        loss_pct: f32,
-    ) -> anyhow::Result<()> {
-        use super::consts::IMAGE_NETEM;
-        use bollard::query_parameters::WaitContainerOptionsBuilder;
-        use futures::StreamExt as _;
-
-        let tc_cmd = format!(
-            "tc qdisc add dev eth0 root netem delay {}ms loss {}%",
-            delay_ms, loss_pct
-        );
-        let network_mode = format!("container:{}", self.id);
-
-        let body = ContainerCreateBody {
-            image: Some(IMAGE_NETEM.to_owned()),
-            cmd: Some(vec!["sh".to_owned(), "-c".to_owned(), tc_cmd]),
-            host_config: Some(HostConfig {
-                network_mode: Some(network_mode),
-                cap_add: Some(vec!["NET_ADMIN".to_owned()]),
-                auto_remove: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let sidecar = self
-            .instance
-            .create_container(Some(CreateContainerOptions::default()), body)
-            .await?;
-
-        self.instance
-            .start_container(
-                &sidecar.id,
-                None::<bollard::query_parameters::StartContainerOptions>,
-            )
-            .await?;
-
-        // Wait for the sidecar to finish running
-        let mut wait_stream = self.instance.wait_container(
-            &sidecar.id,
-            Some(
-                WaitContainerOptionsBuilder::new()
-                    .condition("not-running")
-                    .build(),
-            ),
-        );
-        while let Some(result) = wait_stream.next().await {
-            match result {
-                Ok(status) => {
-                    if status.status_code != 0 {
-                        // Explicit cleanup before bailing
-                        self.instance
-                            .remove_container(
-                                &sidecar.id,
-                                Some(RemoveContainerOptions {
-                                    force: true,
-                                    ..Default::default()
-                                }),
-                            )
-                            .await
-                            .ok();
-                        anyhow::bail!(
-                            "netem sidecar exited with code {}: {:?}",
-                            status.status_code,
-                            status.error
-                        );
-                    }
-                }
-                Err(e) => {
-                    return Err(e.into());
-                }
-            }
-        }
-
-        // Explicitly remove the sidecar now that we have verified the exit code
-        self.instance
-            .remove_container(
-                &sidecar.id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .ok();
-
-        Ok(())
     }
 
     // you can run the cleanup manually
@@ -430,7 +405,8 @@ impl MultiDockerTestRunner {
                      error: {:?}",
                     e
                 );
-                // Cleanup all previously added containers before returning error
+                // Cleanup all previously added containers before returning
+                // error
                 for runner in std::mem::take(&mut self.runners) {
                     let _ = runner.cleanup().await;
                 }
@@ -559,6 +535,7 @@ impl DockerTestRunnerBuilder {
         self
     }
 
+    #[allow(dead_code)]
     pub fn port(mut self, port: u16) -> Self {
         self._server_port = port;
         self.exposed_ports = vec![format!("{}/tcp", port), format!("{}/udp", port)];
@@ -696,15 +673,10 @@ impl DockerTestRunnerBuilder {
             },
         )
         .await
-        .map_err(Into::into)
     }
 }
 
 /// Allocate a unique TCP port number for use in a Docker test.
-///
-/// Delegates to the same process-global counter used by `alloc_port()` so
-/// that Docker port mappings and clash-rs SOCKS/echo ports can never
-/// collide when multiple tests run concurrently.
 #[cfg(docker_test)]
 pub fn alloc_docker_port() -> u16 {
     super::PORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

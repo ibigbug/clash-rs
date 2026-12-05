@@ -20,10 +20,10 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.ADMIN_PAT }}
+          token: ${{ secrets.ADMIN_PAT || github.token }}
 
       - name: Configure Git
         run: |
@@ -32,6 +32,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: ./.github/actions/setup-sccache
 
       - name: Install cargo-edit
         run: cargo install cargo-edit
@@ -48,13 +50,17 @@ jobs:
 
       - name: Commit version bump
         run: |
-          git add Cargo.toml clash-bin/Cargo.toml clash-dns/Cargo.toml clash-doc/Cargo.toml clash-ffi/Cargo.toml clash-lib/Cargo.toml Cargo.lock
+          git add Cargo.toml clash-bin/Cargo.toml clash-dns/Cargo.toml clash-doc/Cargo.toml clash-ffi/Cargo.toml clash-lib/Cargo.toml clash-netstack/Cargo.toml Cargo.lock
           git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
 
       - name: Create tag
         run: git tag ${{ steps.version.outputs.version }}
 
       - name: Push changes
+        env:
+          TAG_NAME: ${{ steps.version.outputs.version }}
         run: |
+          git push https://github.com/Watfaq-legacy/clash-rs.git master
+          git push https://github.com/Watfaq-legacy/clash-rs.git "$TAG_NAME"
           git push origin master
-          git push origin ${{ steps.version.outputs.version }}
+          git push origin "$TAG_NAME"

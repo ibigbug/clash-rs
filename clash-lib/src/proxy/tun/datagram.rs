@@ -1,64 +1,47 @@
 use crate::{
     app::{
         dispatcher::Dispatcher,
-        dns::{ThreadSafeDNSResolver, exchange_with_resolver},
-        net::DEFAULT_OUTBOUND_INTERFACE,
+        dns::ThreadSafeDNSResolver,
+        net::{OutboundInterface, SocketMark},
     },
-    common::errors::new_io_error,
-    proxy::datagram::UdpPacket,
+    proxy::{
+        channel_datagram::ChannelDatagram, datagram::UdpPacket,
+        dns_hijack::DnsHijacker,
+    },
     session::{Network, Session, Type},
 };
-use futures::{Sink, Stream, ready};
-use std::{sync::Arc, task::Poll};
+use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
 pub(crate) async fn handle_inbound_datagram(
     socket: watfaq_netstack::UdpSocket,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
-    so_mark: Option<u32>,
+    interface: Option<OutboundInterface>,
+    so_mark: Option<SocketMark>,
     dns_hijack: bool,
 ) {
-    // tun i/o
-    // lr: app packets went into tun will be accessed from lr
-    // ls: packet written into ls will go back to app from tun
-    let (mut lr, mut ls) = socket.split();
-    let mut ls_dns = ls.clone(); // for dns hijack
-    let resolver_dns = resolver.clone(); // for dns hijack
+    let (mut reader, mut writer) = socket.split();
+    let dns_writer = writer.clone();
+    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(32);
 
-    // dispatcher <-> tun communications
-    // l_tx: dispatcher write packet responded from remote proxy
-    // l_rx: in fut1 items are forwarded to ls
-    let (l_tx, mut l_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-
-    // forward packets from tun to dispatcher
-    let (d_tx, d_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-
-    // for dispatcher - the dispatcher would receive packets from this channel,
-    // which is from the stack and send back packets to this channel, which
-    // is to the tun
-    let udp_stream = TunDatagram::new(l_tx, d_rx);
-
-    let default_outbound = DEFAULT_OUTBOUND_INTERFACE.read().await;
     let sess = Session {
         network: Network::Udp,
         typ: Type::Tun,
-        iface: default_outbound.clone().inspect(|x| {
+        iface: interface.inspect(|x| {
             debug!("selecting outbound interface: {:?} for tun UDP traffic", x);
         }),
         so_mark,
         ..Default::default()
     };
 
-    let closer = dispatcher
-        .dispatch_datagram(sess, Box::new(udp_stream))
-        .await;
+    let session = dispatcher.datagram_session(sess, Box::new(udp_stream), None);
 
     // dispatcher -> tun
-    let fut1 = tokio::spawn(async move {
-        while let Some(pkt) = l_rx.recv().await {
+    let to_tun = async move {
+        while let Some(pkt) = replies.recv().await {
             trace!("tun <- dispatcher: {:?}", pkt);
-            if let Err(e) = ls
+            if let Err(e) = writer
                 .send(
                     (
                         pkt.data,
@@ -72,19 +55,37 @@ pub(crate) async fn handle_inbound_datagram(
                 warn!("failed to send udp packet to netstack: {}", e);
             }
         }
-    });
+    };
 
     // tun -> dispatcher
-    let fut2 = tokio::spawn(async move {
-        'read_packet: while let Some(watfaq_netstack::UdpPacket {
+    let from_tun = async move {
+        let mut dns = dns_hijack.then(|| DnsHijacker::new(resolver));
+        while let Some(watfaq_netstack::UdpPacket {
             data,
             local_addr,
             remote_addr,
-        }) = lr.recv().await
+        }) = reader.recv().await
         {
             if remote_addr.ip().is_multicast() {
                 continue;
             }
+
+            if let Some(dns) = dns.as_mut()
+                && remote_addr.port() == 53
+            {
+                trace!("tun dns hijack: {local_addr} -> {remote_addr}");
+                let mut dns_writer = dns_writer.clone();
+                dns.spawn(data.data().to_vec(), move |reply| async move {
+                    if let Err(e) = dns_writer
+                        .send((reply, remote_addr, local_addr).into())
+                        .await
+                    {
+                        warn!("failed to return TUN DNS response: {e}");
+                    }
+                });
+                continue;
+            }
+
             let pkt = UdpPacket {
                 data: data.data().into(),
                 src_addr: local_addr.into(),
@@ -94,196 +95,48 @@ pub(crate) async fn handle_inbound_datagram(
 
             trace!("tun -> dispatcher: {:?}", pkt);
 
-            if dns_hijack && pkt.dst_addr.port() == 53 {
-                trace!("got dns packet: {:?}, returning from Clash DNS server", pkt);
-
-                match hickory_proto::op::Message::from_vec(&pkt.data) {
-                    Ok(msg) => {
-                        let mut send_response =
-                            async |msg: hickory_proto::op::Message,
-                                   pkt: &UdpPacket| {
-                                match msg.to_vec() {
-                                    Ok(data) => {
-                                        if let Err(e) = ls_dns
-                                            .send(
-                                                (
-                                                    data,
-                                                    pkt.dst_addr
-                                                        .clone()
-                                                        .must_into_socket_addr(),
-                                                    pkt.src_addr
-                                                        .clone()
-                                                        .must_into_socket_addr(),
-                                                )
-                                                    .into(),
-                                            )
-                                            .await
-                                        {
-                                            warn!(
-                                                "failed to send udp packet to \
-                                                 netstack: {}",
-                                                e
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "failed to serialize dns response: {}",
-                                            e
-                                        );
-                                    }
-                                }
-                            };
-
-                        trace!("hijack dns request: {:?}", msg);
-
-                        let mut resp =
-                            match exchange_with_resolver(&resolver_dns, &msg, true)
-                                .await
-                            {
-                                Ok(resp) => resp,
-                                Err(e) => {
-                                    warn!("failed to exchange dns message: {}", e);
-                                    continue 'read_packet;
-                                }
-                            };
-
-                        // TODO: figure out where the message id got lost
-                        resp.metadata.id = msg.metadata.id;
-                        trace!("hijack dns response: {:?}", resp);
-
-                        send_response(resp, &pkt).await;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "failed to parse dns packet: {}, putting it back to \
-                             stack",
-                            e
-                        );
-                    }
-                };
-
-                // don't forward dns packet to dispatcher
-                continue 'read_packet;
-            }
-
-            match d_tx.send(pkt).await {
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("failed to send udp packet to proxy: {}", e);
-                }
+            if requests.send(pkt).await.is_err() {
+                break;
             }
         }
-
-        closer.send(0).ok();
-    });
+    };
 
     debug!("tun UDP ready");
 
-    let _ = futures::future::join(fut1, fut2).await;
-}
-
-#[derive(Debug)]
-pub struct TunDatagram {
-    rx: tokio::sync::mpsc::Receiver<UdpPacket>,
-    tx: tokio::sync::mpsc::Sender<UdpPacket>,
-
-    pkt: Option<UdpPacket>,
-    flushed: bool,
-}
-
-impl TunDatagram {
-    pub fn new(
-        // send to tun
-        tx: tokio::sync::mpsc::Sender<UdpPacket>,
-        // receive from tun
-        rx: tokio::sync::mpsc::Receiver<UdpPacket>,
-    ) -> Self {
-        Self {
-            rx,
-            tx,
-            pkt: None,
-            flushed: true,
-        }
+    tokio::select! {
+        () = session => {}
+        () = to_tun => {}
+        () = from_tun => {}
     }
 }
 
-impl Stream for TunDatagram {
-    type Item = UdpPacket;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, proxy::utils::test_utils::noop::NoopResolver};
 
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-impl Sink<UdpPacket> for TunDatagram {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
-    }
-
-    fn start_send(
-        self: std::pin::Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
-        Ok(())
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut tx,
-            ref mut pkt,
-            ref mut flushed,
-            ..
-        } = *self;
-
-        let pkt = pkt
-            .take()
-            .ok_or(new_io_error("no packet to send, call start_send first"))?;
-
-        match tx.try_send(pkt) {
-            Ok(_) => {
-                *flushed = true;
-                Poll::Ready(Ok(()))
-            }
-            Err(err) => {
-                self.pkt = Some(err.into_inner());
-                Poll::Ready(Err(new_io_error(
-                    "could not send packet, queue full or disconnected",
-                )))
-            }
-        }
-    }
-
-    fn poll_close(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        ready!(self.poll_flush(cx))?;
-        Poll::Ready(Ok(()))
+    #[tokio::test]
+    async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open() {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = Config::Str("{}".into()).try_parse().unwrap();
+        let components =
+            crate::create_components(cwd.path().into(), "cache.db", config, None)
+                .await
+                .unwrap();
+        let (_stack, _tcp, udp) = watfaq_netstack::NetStack::new();
+        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+        let worker = Arc::downgrade(&resolver);
+        let mut handler = Box::pin(handle_inbound_datagram(
+            udp,
+            components.dispatcher,
+            resolver,
+            None,
+            None,
+            true,
+        ));
+        assert!(futures::poll!(&mut handler).is_pending());
+        drop(handler);
+        assert!(worker.upgrade().is_none());
     }
 }

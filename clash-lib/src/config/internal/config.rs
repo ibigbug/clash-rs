@@ -2,7 +2,7 @@ use crate::{
     Error,
     app::{
         dns,
-        net::Interface,
+        net::{Interface, SocketMark},
         remote_content_manager::providers::rule_provider::{
             RuleSetBehavior, RuleSetFormat,
         },
@@ -57,8 +57,21 @@ impl Config {
                 )));
             }
         }
-        // Check for duplicate AnyTLS user passwords
         for opts in &self.listeners {
+            if let super::listener::InboundOpts::Tunnel {
+                proxy: Some(name), ..
+            } = opts
+                // Provider membership can change after the configuration loads.
+                && self.proxy_providers.is_empty()
+                && name != super::proxy::PROXY_GLOBAL
+                && !self.proxies.contains_key(name)
+                && !self.proxy_groups.contains_key(name)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy `{name}` referenced in a tunnel was not found"
+                )));
+            }
+            // Check for duplicate AnyTLS user passwords.
             if let crate::config::internal::listener::InboundOpts::Anytls {
                 common_opts,
                 users,
@@ -86,16 +99,17 @@ pub struct General {
     pub controller: Controller,
     pub mode: RunMode,
     pub log_level: LogLevel,
+    pub unified_delay: bool,
     pub ipv6: bool,
     pub interface: Option<Interface>,
-    pub routing_mask: Option<u32>,
+    pub routing_mask: Option<SocketMark>,
     pub mmdb: Option<String>,
     pub mmdb_download_url: Option<String>,
     pub asn_mmdb: Option<String>,
     pub asn_mmdb_download_url: Option<String>,
 
     pub geosite: Option<String>,
-    pub geosite_download_url: Option<String>,
+    pub geosite_download_url: Option<Vec<String>>,
 }
 
 pub struct Profile {
@@ -108,14 +122,16 @@ pub struct Profile {
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub enable: bool,
+    pub stack: Option<def::TunStack>,
     pub device_id: String,
     pub route_all: bool,
     pub routes: Vec<IpNet>,
     pub gateway: Ipv4Net,
     pub gateway_v6: Option<Ipv6Net>,
     pub mtu: Option<u16>,
-    pub so_mark: Option<u32>,
+    pub so_mark: Option<SocketMark>,
     pub route_table: u32,
+    pub auto_detect_interface: Option<bool>,
     pub dns_hijack: bool,
 }
 
@@ -190,14 +206,21 @@ impl FromStr for BindAddress {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, educe::Educe, Clone, PartialEq, Eq)]
+#[educe(Default)]
 pub struct Controller {
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub pipe_sddl: Option<String>,
     pub external_controller: Option<String>,
     pub external_controller_ipc: Option<String>,
     pub external_ui: Option<String>,
     pub external_ui_download_url: Option<String>,
     pub secret: Option<String>,
     pub cors_allow_origins: Option<Vec<String>>,
+    #[serde(default = "crate::common::utils::default_bool_true")]
+    #[educe(Default = true)]
+    pub cors_allow_private_network: bool,
 }
 
 #[derive(Serialize, Deserialize)]

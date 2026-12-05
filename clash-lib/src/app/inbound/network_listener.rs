@@ -4,6 +4,9 @@ use crate::{
     proxy::{
         anytls::inbound::{AnytlsInbound, InboundOptions as AnytlsInboundOptions},
         http::HttpInbound,
+        hysteria2::inbound::{
+            Hysteria2Inbound, InboundOptions as Hysteria2InboundOptions,
+        },
         inbound::InboundHandlerTrait,
         mixed::MixedInbound,
         socks::inbound::SocksInbound,
@@ -13,30 +16,40 @@ use crate::{
 
 #[cfg(all(target_os = "linux", feature = "redir"))]
 use crate::proxy::redir::RedirInbound;
-#[cfg(all(target_os = "linux", feature = "tproxy"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "tproxy"
+))]
 use crate::proxy::tproxy::TproxyInbound;
 
 use crate::Dispatcher;
 use futures::future::BoxFuture;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, info_span, warn};
 
 #[cfg(feature = "shadowsocks")]
 use crate::proxy::shadowsocks::inbound::{InboundOptions, ShadowsocksInbound};
 use std::sync::Arc;
+
+use crate::app::dns::ThreadSafeDNSResolver;
 
 pub(crate) fn build_network_listeners(
     inbound_opts: &InboundOpts,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
+    dns_resolver: Option<ThreadSafeDNSResolver>,
 ) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
     let name = &inbound_opts.common_opts().name;
     let addr = inbound_opts.common_opts().listen.0;
     let port = inbound_opts.common_opts().port;
 
-    if let Some(handler) =
-        build_handler(inbound_opts, dispatcher, authenticator, users_rx)
-    {
+    if let Some(handler) = build_handler(
+        inbound_opts,
+        dispatcher,
+        authenticator,
+        users_rx,
+        dns_resolver,
+    ) {
         let mut runners: Vec<BoxFuture<'static, Result<(), crate::Error>>> =
             Vec::new();
 
@@ -60,9 +73,9 @@ pub(crate) fn build_network_listeners(
             let udp_listener = handler.clone();
             let name = name.clone();
             runners.push(Box::pin(async move {
-                info!("{} UDP listening at: {}:{}", name, addr, port,);
                 udp_listener
                     .listen_udp()
+                    .instrument(info_span!("udp_listener", inbound = %name))
                     .await
                     .inspect_err(|x| {
                         error!("handler {} udp listen failed: {x}", name);
@@ -88,6 +101,7 @@ fn build_handler(
     #[allow(unused)] users_rx: Option<
         tokio::sync::watch::Receiver<Vec<InboundUser>>,
     >,
+    #[allow(unused)] dns_resolver: Option<ThreadSafeDNSResolver>,
 ) -> Option<Arc<dyn InboundHandlerTrait>> {
     let fw_mark = listener.common_opts().fw_mark;
     match listener {
@@ -115,21 +129,25 @@ fn build_handler(
         ))),
         #[cfg(feature = "tproxy")]
         InboundOpts::TProxy {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             common_opts,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            dns_hijack,
             ..
         } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 Some(Arc::new(TproxyInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
                     common_opts.allow_lan,
                     dispatcher,
                     fw_mark,
+                    dns_resolver,
+                    *dns_hijack,
                 )))
             }
 
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 warn!("tproxy is not supported on this platform");
                 None
@@ -160,6 +178,7 @@ fn build_handler(
             common_opts,
             network,
             target,
+            proxy,
         } => TunnelInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             dispatcher,
@@ -170,7 +189,7 @@ fn build_handler(
         .inspect_err(|x| {
             warn!("tunnel inbound handler failed to create: {x}");
         })
-        .map(|x| Arc::new(x) as _)
+        .map(|x| Arc::new(x.with_proxy(proxy.clone())) as _)
         .ok(),
         #[cfg(feature = "shadowsocks")]
         InboundOpts::Shadowsocks {
@@ -181,7 +200,8 @@ fn build_handler(
             users,
         } => {
             // Use the provided watch receiver, or create a static one for
-            // non-provider (static config) inbounds whose user list never changes.
+            // non-provider (static config) inbounds whose user list never
+            // changes.
             let rx = users_rx
                 .unwrap_or_else(|| tokio::sync::watch::channel(users.clone()).1);
             Some(Arc::new(ShadowsocksInbound::new(InboundOptions {
@@ -220,6 +240,32 @@ fn build_handler(
                 Ok(h) => Some(Arc::new(h)),
                 Err(e) => {
                     warn!("anytls inbound failed to init: {e}");
+                    None
+                }
+            }
+        }
+        InboundOpts::Hysteria2 {
+            common_opts,
+            password,
+            certificate,
+            private_key,
+            users,
+        } => {
+            let rx = users_rx
+                .unwrap_or_else(|| tokio::sync::watch::channel(users.clone()).1);
+            match Hysteria2Inbound::new(Hysteria2InboundOptions {
+                addr: (common_opts.listen.0, common_opts.port).into(),
+                password: password.clone(),
+                certificate: certificate.clone(),
+                private_key: private_key.clone(),
+                allow_lan: common_opts.allow_lan,
+                dispatcher,
+                fw_mark: common_opts.fw_mark,
+                users_rx: rx,
+            }) {
+                Ok(h) => Some(Arc::new(h)),
+                Err(e) => {
+                    warn!("hysteria2 inbound failed to init: {e}");
                     None
                 }
             }

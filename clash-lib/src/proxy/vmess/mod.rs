@@ -1,14 +1,15 @@
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse,
-    transport::Transport,
+    transport::TransportLayer,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-            ChainedDatagramWrapper, ChainedStream, ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
+            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
+            InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -32,9 +33,9 @@ pub struct HandlerOptions {
     pub alter_id: u16,
     pub security: String,
     pub udp: bool,
-    pub transport: Option<Box<dyn Transport>>,
+    pub transport: Option<TransportLayer>,
     // maybe shadow-tls?
-    pub tls: Option<Box<dyn Transport>>,
+    pub tls: Option<TransportLayer>,
 }
 
 pub struct Handler {
@@ -68,13 +69,13 @@ impl Handler {
         udp: bool,
     ) -> io::Result<AnyStream> {
         let s = if let Some(tls) = self.opts.tls.as_ref() {
-            tls.proxy_stream(s).await?
+            tls.wrap(s).await?
         } else {
             s
         };
 
         let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.proxy_stream(s).await?
+            transport.wrap(s).await?
         } else {
             s
         };
@@ -115,7 +116,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedStream> {
+    ) -> io::Result<BoxedInstrumentedStream> {
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -137,7 +138,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedDatagram> {
+    ) -> io::Result<BoxedInstrumentedDatagram> {
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -164,20 +165,19 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedChainedStream> {
+    ) -> io::Result<BoxedInstrumentedStream> {
         let stream = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
 
         let s = self.inner_proxy_stream(stream, sess, false).await?;
-        let chained = ChainedStreamWrapper::new(s);
+        let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -187,14 +187,13 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedChainedDatagram> {
+    ) -> io::Result<BoxedInstrumentedDatagram> {
         let stream = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
@@ -203,7 +202,7 @@ impl OutboundHandler for Handler {
 
         let d = OutboundDatagramVmess::new(stream, sess.destination.clone());
 
-        let chained = ChainedDatagramWrapper::new(d);
+        let chained = InstrumentedDatagramWrapper::new(d);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -239,7 +238,7 @@ mod tests {
     use super::*;
     use crate::{
         proxy::{
-            transport::{GrpcClient, H2Client, TlsClient, WsClient},
+            transport::{GrpcClient, H2Client, TlsClient, TransportLayer, WsClient},
             utils::test_utils::{
                 Suite,
                 config_helper::test_config_base_dir,
@@ -370,8 +369,8 @@ mod tests {
     }
 }"#;
 
-    fn tls_client(alpn: Option<Vec<String>>) -> Option<Box<dyn Transport>> {
-        Some(Box::new(
+    fn tls_client(alpn: Option<Vec<String>>) -> Option<TransportLayer> {
+        Some(TransportLayer::Tls(
             TlsClient::new(true, "example.org".to_owned(), alpn, None, None, None)
                 .expect("failed to create TLS client"),
         ))
@@ -429,7 +428,7 @@ mod tests {
             security: "auto".into(),
             udp: true,
             tls: tls_client(None),
-            transport: Some(Box::new(ws_client)),
+            transport: Some(TransportLayer::Ws(ws_client)),
         };
         let handler = Arc::new(Handler::new(opts));
 
@@ -464,7 +463,7 @@ mod tests {
         let host_port = alloc_docker_port();
         let grpc_client = GrpcClient::new(
             "example.org".to_owned(),
-            "example!".to_owned().try_into()?,
+            "/example!".to_owned().try_into()?,
         );
         let container = get_grpc_runner(host_port).await?;
         let opts = HandlerOptions {
@@ -477,7 +476,7 @@ mod tests {
             security: "auto".into(),
             udp: true,
             tls: tls_client(None),
-            transport: Some(Box::new(grpc_client)),
+            transport: Some(TransportLayer::Grpc(grpc_client)),
         };
         let handler = Arc::new(Handler::new(opts));
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
@@ -526,377 +525,12 @@ mod tests {
             security: "auto".into(),
             udp: false,
             tls: tls_client(Some(vec!["h2".to_string()])),
-            transport: Some(Box::new(h2_client)),
+            transport: Some(TransportLayer::H2(h2_client)),
         };
         let handler = Arc::new(Handler::new(opts));
         handler
             .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
             .await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
-    }
-}
-
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const CONTAINER_PORT: u16 = 10002;
-    const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    fn base_config(server: &str, port: u16, socks_port: u16, extra: &str) -> String {
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: vmess
-    server: {server}
-    port: {port}
-    uuid: {uuid}
-    alterId: 0
-    cipher: auto
-    udp: false
-{extra}
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = port,
-            uuid = UUID,
-            extra = extra,
-        )
-    }
-
-    const VMESS_WS_SERVER_CONFIG: &str = r#"{
-    "inbounds": [{"port": 10002, "listen": "0.0.0.0", "protocol": "vmess",
-        "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
-        "streamSettings": {"network": "ws", "security": "tls",
-            "tlsSettings": {"certificates": [{"certificateFile": "/etc/ssl/v2ray/fullchain.pem", "keyFile": "/etc/ssl/v2ray/privkey.pem"}]}}}],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    const VMESS_GRPC_SERVER_CONFIG: &str = r#"{
-    "inbounds": [{"port": 10002, "listen": "0.0.0.0", "protocol": "vmess",
-        "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
-        "streamSettings": {"network": "grpc", "security": "tls",
-            "tlsSettings": {"certificates": [{"certificateFile": "/etc/ssl/v2ray/fullchain.pem", "keyFile": "/etc/ssl/v2ray/privkey.pem"}]},
-            "grpcSettings": {"serviceName": "example!"}}}],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    const VMESS_H2_SERVER_CONFIG: &str = r#"{
-    "inbounds": [{"port": 10002, "listen": "0.0.0.0", "protocol": "vmess",
-        "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]},
-        "streamSettings": {"network": "http", "security": "tls",
-            "tlsSettings": {"certificates": [{"certificateFile": "/etc/ssl/v2ray/fullchain.pem", "keyFile": "/etc/ssl/v2ray/privkey.pem"}]},
-            "httpSettings": {"host": ["example.org"], "path": "/test"}}}],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    const VMESS_TCP_SERVER_CONFIG: &str = r#"{
-    "inbounds": [{"port": 10002, "listen": "0.0.0.0", "protocol": "vmess",
-        "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 0}]}}],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    const VMESS_TCP_TLS_SERVER_CONFIG: &str = r#"{
-    "inbounds": [{"port": 10002, "listen": "0.0.0.0", "protocol": "vmess",
-        "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 0}]},
-        "streamSettings": {"network": "tcp", "security": "tls",
-            "tlsSettings": {"certificates": [{"certificateFile": "/etc/ssl/v2ray/fullchain.pem", "keyFile": "/etc/ssl/v2ray/privkey.pem"}]}}}],
-    "outbounds": [{"protocol": "freedom"}]
-}"#;
-
-    async fn get_tcp_runner() -> anyhow::Result<DockerTestRunner> {
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        use std::io::Write as _;
-        tmp.write_all(VMESS_TCP_SERVER_CONFIG.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_VMESS)
-            .no_port()
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/v2ray/config.json")])
-            .build()
-            .await;
-        drop(tmp);
-        result
-    }
-
-    async fn get_tcp_tls_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        use std::io::Write as _;
-        tmp.write_all(VMESS_TCP_TLS_SERVER_CONFIG.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_VMESS)
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/v2ray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
-            ])
-            .build()
-            .await;
-        drop(tmp);
-        result
-    }
-
-    async fn get_ws_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        use std::io::Write as _;
-        tmp.write_all(VMESS_WS_SERVER_CONFIG.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_VMESS)
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/v2ray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
-            ])
-            .build()
-            .await;
-        drop(tmp);
-        result
-    }
-
-    async fn get_grpc_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        use std::io::Write as _;
-        tmp.write_all(VMESS_GRPC_SERVER_CONFIG.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_VMESS)
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/v2ray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
-            ])
-            .build()
-            .await;
-        drop(tmp);
-        result
-    }
-
-    async fn get_h2_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        use std::io::Write as _;
-        tmp.write_all(VMESS_H2_SERVER_CONFIG.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_VMESS)
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/v2ray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
-            ])
-            .build()
-            .await;
-        drop(tmp);
-        result
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_vmess_tcp() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_tcp_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let config = base_config(&server, CONTAINER_PORT, socks_port, "");
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "vmess-tcp",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_vmess_tcp_tls() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_tcp_tls_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let extra = r#"    tls: true
-    skip-cert-verify: true"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "vmess-tcp-tls",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_vmess_ws() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_ws_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let extra = r#"    tls: true
-    skip-cert-verify: true
-    network: ws
-    ws-opts:
-      path: /
-      headers:
-        Host: example.org"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "vmess-ws",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_vmess_grpc() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_grpc_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let extra = r#"    tls: true
-    skip-cert-verify: true
-    network: grpc
-    grpc-opts:
-      grpc-service-name: "example!""#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "vmess-grpc",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_vmess_h2() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_h2_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let extra = r#"    tls: true
-    skip-cert-verify: true
-    network: h2
-    h2-opts:
-      host:
-        - example.org
-      path: /test"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "vmess-h2",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
     }
 }

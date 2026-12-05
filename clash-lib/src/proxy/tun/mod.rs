@@ -1,11 +1,10 @@
 mod datagram;
+mod device;
+pub(crate) use device::validate_device_id;
 mod routes;
 pub mod runner;
 pub use runner::TunRunner;
 mod stream;
-
-#[cfg(target_os = "linux")] // for tproxy
-pub use datagram::TunDatagram;
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +35,7 @@ mod tests {
     tun:
       enable: true
       device-id: "dev://utun1989"
+      auto-route: false
       route-all: false
       routes:
         - 1.1.1.1/32

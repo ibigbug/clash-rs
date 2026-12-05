@@ -1,6 +1,6 @@
 [package]
 name = "watfaq-netstack"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT OR Apache-2.0"
 repository.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ homepage.workspace = true
 default = []
 
 [dependencies]
-smoltcp = { version = "0.13", default-features = false, features = [
+smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "log",
     "medium-ip",
@@ -20,6 +20,7 @@ smoltcp = { version = "0.13", default-features = false, features = [
     "socket-tcp",
     "socket-udp",
     "socket-icmp",
+    "auto-icmp-echo-reply",
     "async",
     "socket-tcp-cubic",
 ]}
@@ -28,7 +29,7 @@ tokio = { version = "1.52", features = ["full"] }
 futures = "0.3"
 log = "0.4"
 rand = "0.10"
-etherparse = "0.20"
+etherparse = "0.21"
 
 
 [dev-dependencies]

@@ -15,6 +15,18 @@ fn global_root_store() -> Arc<RootCertStore> {
     Arc::new(root_store)
 }
 
+pub(crate) fn is_inline_pem(value: &str) -> bool {
+    value.contains("-----BEGIN")
+}
+
+pub(crate) fn read_pem(value: &str) -> std::io::Result<String> {
+    if is_inline_pem(value) {
+        Ok(value.to_owned())
+    } else {
+        std::fs::read_to_string(value)
+    }
+}
+
 /// Load a PEM certificate chain and private key from either inline PEM strings
 /// or file paths. A string containing `-----BEGIN` is treated as inline PEM;
 /// otherwise it is interpreted as a file path.
@@ -26,27 +38,19 @@ pub fn load_cert_and_key(
     cert: &str,
     key: &str,
 ) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_pem = if cert.contains("-----BEGIN") {
-        cert.to_owned()
-    } else {
-        std::fs::read_to_string(cert).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("failed to read certificate '{cert}': {e}"),
-            )
-        })?
-    };
+    let cert_pem = read_pem(cert).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to read certificate '{cert}': {e}"),
+        )
+    })?;
 
-    let key_pem = if key.contains("-----BEGIN") {
-        key.to_owned()
-    } else {
-        std::fs::read_to_string(key).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("failed to read private key '{key}': {e}"),
-            )
-        })?
-    };
+    let key_pem = read_pem(key).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to read private key '{key}': {e}"),
+        )
+    })?;
 
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_pem.as_bytes())
@@ -78,6 +82,47 @@ pub fn load_cert_and_key(
         })?;
 
     Ok((certs, private_key))
+}
+
+/// Resolve a server certificate chain and key for an inbound listener.
+///
+/// - both provided → loaded via [`load_cert_and_key`] (inline PEM or file path)
+/// - both absent → an ephemeral self-signed certificate for `localhost`
+/// - exactly one provided → an error
+///
+/// `who` names the caller (e.g. `"anytls"`, `"hysteria2"`) for error messages.
+pub fn resolve_server_cert_and_key(
+    certificate: Option<&str>,
+    private_key: Option<&str>,
+    who: &str,
+) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    match (certificate, private_key) {
+        (Some(cert), Some(key)) => load_cert_and_key(cert, key),
+        (None, None) => {
+            let rcgen::CertifiedKey { cert, signing_key } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                    .map_err(|e| {
+                        std::io::Error::other(format!(
+                            "failed to generate ephemeral {who} certificate: {e}"
+                        ))
+                    })?;
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = PrivateKeyDer::try_from(signing_key.serialize_der())
+                .map_err(|e| {
+                    std::io::Error::other(format!(
+                        "failed to serialize ephemeral {who} key: {e}"
+                    ))
+                })?;
+            Ok((vec![cert_der], key_der))
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{who} inbound: certificate and private-key must both be set, or \
+                 both omitted"
+            ),
+        )),
+    }
 }
 
 /// Build a `rustls` [`ClientConfig`] with a custom certificate verifier and

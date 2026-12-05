@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, net::Ipv6Addr};
 
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
@@ -6,6 +6,7 @@ use tracing::warn;
 
 use crate::{
     Error,
+    app::dns,
     common::auth,
     config::{
         def,
@@ -36,6 +37,47 @@ impl TryFrom<def::Config> for config::Config {
     }
 }
 
+/// Fake IPv6 addresses are only reachable if the TUN handles IPv6, so give it
+/// an address from the range. The pool never hands out the first four.
+fn set_fake_ip_gateway(
+    tun: &mut def::TunConfig,
+    dns: &dns::Config,
+) -> Result<(), Error> {
+    let Some(range) = dns.fake_ip_range6.0 else {
+        return Ok(());
+    };
+    if !tun.enable
+        || !dns.enable
+        || !dns.ipv6
+        || !matches!(dns.enhance_mode, def::DNSMode::FakeIp)
+    {
+        return Ok(());
+    }
+    let network = u128::from(range.network());
+    match &tun.gateway_v6 {
+        // macOS cannot route DIRECT IPv6 traffic around the TUN when the
+        // default gateway is link-local, so IPv6 stays opt-in there.
+        None if cfg!(target_vendor = "apple") => {}
+        None => {
+            let gateway = Ipv6Addr::from(network + 1);
+            tun.gateway_v6 = Some(format!("{gateway}/{}", range.prefix_len()));
+        }
+        Some(gateway) => {
+            if let Ok(gateway) = gateway.parse::<ipnet::Ipv6Net>()
+                && dns::config::fake_ipv6_lease_range(range)
+                    .contains(&gateway.addr().to_bits())
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "tun.gateway-v6 {gateway} could be given to a domain: use one \
+                     of the first four addresses of dns.fake-ip-range6, its last \
+                     address, or an address outside the range"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error> {
     let mut proxy_names =
         vec![String::from(PROXY_DIRECT), String::from(PROXY_REJECT)];
@@ -51,9 +93,13 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     {
         tun.so_mark = c.routing_mark;
     }
+    let dns: dns::Config = (&c).try_into()?;
+    if let Some(tun) = &mut c.tun {
+        set_fake_ip_gateway(tun, &dns)?;
+    }
     config::Config {
         general: general::convert(&c)?,
-        dns: (&c).try_into()?,
+        dns,
         experimental: c.experimental.take(),
         tun: tun::convert(c.tun.take())?,
         profile: Profile {
@@ -121,13 +167,13 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
             .unwrap_or_default()
             .into_iter()
             .map(|(name, mut provider)| {
-                // `name` is `#[serde(skip)]` so it defaults to ""; populate from the
-                // map key.
+                // `name` is `#[serde(skip)]` so it defaults to ""; populate
+                // from the map key.
                 provider.set_name(name.clone());
                 (name, provider)
             })
             .collect(),
-        listeners: listener::convert(c.listeners.take(), &c)?,
+        listeners: listener::convert(c.listeners.take(), c.tunnels.take(), &c)?,
         inbound_providers: c
             .inbound_provider
             .take()

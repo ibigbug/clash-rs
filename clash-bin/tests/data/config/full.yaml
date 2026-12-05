@@ -43,7 +43,7 @@ mode: rule
 log-level: info
 
 # ── IPv6 ──────────────────────────────────────────────────────────────────────
-ipv6: false             # When false, AAAA DNS queries return empty answers
+ipv6: false             # Enable IPv6 globally
 
 # ── External Controller (REST API) ────────────────────────────────────────────
 external-controller: 127.0.0.1:9090
@@ -62,12 +62,16 @@ external-ui: public
 # API authentication secret (strongly recommended when not on 127.0.0.1)
 # secret: "change-me"
 
-# CORS allowed origins for the REST API
-# cors-allow-origins:
-#   - "https://my-dashboard.example.com"
+# CORS policy for the REST API
+# external-controller-cors:
+#   allow-origins:
+#     - "https://my-dashboard.example.com"
+#   allow-private-network: true
 
 # ── Outbound Interface ────────────────────────────────────────────────────────
-# Bind outbound connections to a specific network interface (not yet implemented)
+# With TUN enabled, select the outbound interface by name or local IP address.
+# Omit for automatic selection. interface-name is an alias for interface.
+# On FreeBSD, omit this setting so TUN uses the system's default route.
 # interface: en0
 
 # fwmark for outbound packets on Linux — use in iptables to avoid routing loops
@@ -81,7 +85,11 @@ asn-mmdb: Country-asn.mmdb   # ASN database (optional)
 # asn-mmdb-download-url: "https://github.com/Loyalsoldier/geoip/releases/download/.../Country-asn.mmdb"
 
 geosite: geosite.dat    # GeoSite database for GEOSITE rules (optional)
-# geosite-download-url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/.../geosite.dat"
+# Initial downloads and updates try these mirrors in order for the latest
+# GeoSite database. A single URL is also accepted.
+# geosite-download-url:
+#   - "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
+#   - "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 
 # ── Profile ───────────────────────────────────────────────────────────────────
 profile:
@@ -104,7 +112,7 @@ experimental:
 dns:
   enable: true
 
-  ipv6: false             # When false, AAAA queries return empty results
+  ipv6: false             # Enable IPv6 in the DNS resolver
 
   # DNS listen address — simple UDP-only form:
   #   listen: 127.0.0.1:53
@@ -134,8 +142,13 @@ dns:
   #   redir-host — return a loopback IP; deprecated, prefer fake-ip
   enhanced-mode: fake-ip
 
-  # CIDR for the fake-IP pool (must not overlap with real routes)
+  # Choose pools that do not overlap real routes. With IPv6 DNS enabled,
+  # uncomment the second range to return synthetic AAAA records as well.
   fake-ip-range: 198.18.0.1/16
+  # fake-ip-range6: fdfe:dcba:9876::1/64
+  # An empty range gives mapped domains an empty answer for that family.
+  # For IPv6-only fake IPs, set fake-ip-range to "", configure fake-ip-range6,
+  # and enable both ipv6 and dns.ipv6.
 
   # Domains that bypass fake-IP — always resolved to their real IPs
   fake-ip-filter:
@@ -221,7 +234,10 @@ tun:
   gateway: "198.18.0.1/24"         # TUN IPv4 address and prefix
   gateway-v6: "fd00:fac::1/64"     # TUN IPv6 address (enables IPv6 in TUN)
 
+  auto-route: false                 # Use the native route-all and routes settings
   route-all: true                   # Install a default route through the TUN
+  # auto-redirect: false             # Enabling this with an active TUN is unsupported on Linux.
+  # exclude-interface: [eth0]        # Accepted on Windows for shared profiles. Has no effect on Windows routes.
 
   # Additional static routes through the TUN (used when route-all is false)
   routes:
@@ -778,11 +794,13 @@ rule-providers:
 
 # ── Rules ─────────────────────────────────────────────────────────────────────
 # Evaluated top-to-bottom; first match wins.
-# Format: RULE-TYPE,payload,proxy[,no-resolve]
+# Format: RULE-TYPE,payload,proxy[,no-resolve][,interface=<name>]
 # `no-resolve` skips DNS resolution for IP-based rules — use for LAN/private ranges.
+# `interface=<name>` binds matched connections to that exact network interface.
 rules:
   # ── Domain rules ────────────────────────────────────────────────────────────
   - DOMAIN,example.com,Manual                    # exact domain match
+  - DOMAIN,ios.example.com,DIRECT,interface=pdp_ip0 # bind to an exact iOS interface
   - DOMAIN-SUFFIX,example.com,Manual             # domain + all subdomains
   - DOMAIN-KEYWORD,google,Auto                   # substring match in any domain label
   - DOMAIN-REGEX,^www\.google\.com$,Auto         # full regex match

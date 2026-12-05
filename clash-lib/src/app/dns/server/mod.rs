@@ -10,7 +10,7 @@ use super::ThreadSafeDNSResolver;
 mod handler;
 pub use handler::exchange_with_resolver;
 
-static DEFAULT_DNS_SERVER_TTL: u32 = 60;
+pub(super) const DEFAULT_DNS_SERVER_TTL: u32 = 60;
 
 struct DnsMessageExchanger {
     resolver: ThreadSafeDNSResolver,
@@ -18,7 +18,8 @@ struct DnsMessageExchanger {
 
 impl watfaq_dns::DnsMessageExchanger for DnsMessageExchanger {
     fn ipv6(&self) -> bool {
-        self.resolver.ipv6()
+        // Fake-IP mode handles AAAA per domain, including filter exclusions.
+        self.resolver.ipv6() || self.resolver.fake_ip_enabled()
     }
 
     #[instrument(skip(self))]

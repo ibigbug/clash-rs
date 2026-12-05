@@ -3,7 +3,11 @@ use crate::common::{
     wait_port_ready,
 };
 use bytes::{Buf, Bytes};
-use clash_lib::{Config, Options};
+use clash_lib::{
+    Config, Options,
+    app::logging::{EventCollector, setup_logging},
+    config::def::LogLevel,
+};
 use http_body_util::BodyExt;
 use std::{path::PathBuf, time::Duration};
 
@@ -11,6 +15,11 @@ mod common;
 
 // Port layout for client tests: 7 ports per instance
 const CLIENT_PORT_BLOCK: u16 = 7;
+
+fn client_ports_without_dns(base: u16) -> Vec<u16> {
+    // API, HTTP, SOCKS and mixed listeners.
+    (base..base + 4).collect()
+}
 
 /// Allocate a unique port block and start an isolated client Clash instance.
 /// Returns (instance, api_port) where api_port = port_base
@@ -28,7 +37,7 @@ fn start_unique_client() -> (ClashInstance, u16) {
             log_file: None,
             config_path: None,
         },
-        (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
+        client_ports_without_dns(port_base),
     )
     .expect("Failed to start client");
     (clash, port_base)
@@ -62,11 +71,176 @@ async fn get_allow_lan(port: u16) -> bool {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_wildcard_cors_returns_any_origin_header() {
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let config_str = format!(
+        "{}\ncors-allow-origins:\n  - \"*\"\n",
+        make_client_config_str(port_base)
+    );
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        client_ports_without_dns(port_base),
+    )
+    .expect("Failed to start client with wildcard CORS origins");
+
+    let version_url = format!("http://127.0.0.1:{}/version", port_base);
+    let auth_header = ["Bearer ", "clash-rs"].concat();
+    let req = hyper::Request::builder()
+        .uri(&version_url)
+        .header(hyper::header::AUTHORIZATION, auth_header)
+        .header(http::header::ORIGIN, "https://example.com")
+        .method(http::method::Method::GET)
+        .body(http_body_util::Empty::<Bytes>::new())
+        .expect("Failed to build request");
+
+    let res = send_http_request(version_url.parse().unwrap(), req)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(res.status(), http::StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+}
+
+async fn private_network_preflight(
+    port: u16,
+    origin: &str,
+) -> std::io::Result<http::Response<hyper::body::Incoming>> {
+    let url = format!("http://127.0.0.1:{port}/version");
+    let request = hyper::Request::options(&url)
+        .header(http::header::ORIGIN, origin)
+        .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header("access-control-request-private-network", "true")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    send_http_request(url.parse().unwrap(), request).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_cors_preflight_before_and_after_policy_reload() {
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let config_str = format!(
+        "{}\ncors-allow-origins:\n  - \"*\"\n",
+        make_client_config_str(port_base)
+    );
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str.clone()),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        client_ports_without_dns(port_base),
+    )
+    .expect("Failed to start client with wildcard CORS origins");
+
+    // Preflight OPTIONS request WITHOUT Authorization header
+    // This is what browsers send and it must return CORS headers.
+    let res = private_network_preflight(port_base, "https://example.com")
+        .await
+        .expect("Failed to send OPTIONS preflight request");
+
+    // Preflight must succeed, not return 401
+    assert_eq!(res.status(), http::StatusCode::OK);
+    assert_eq!(
+        res.headers()["access-control-allow-private-network"],
+        "true"
+    );
+
+    // Must include CORS headers so the browser allows the actual request
+    assert_eq!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    // Must allow the actual request method
+    assert!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("GET"))
+            .unwrap_or(false),
+        "preflight response should allow GET method"
+    );
+
+    // Must allow the Authorization header that the actual request will send
+    assert!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("authorization"))
+            .unwrap_or(false),
+        "preflight response should allow Authorization header"
+    );
+
+    let origin = "https://dashboard.example";
+    let url = format!("http://127.0.0.1:{port_base}/configs");
+    for private_network in [false, true] {
+        let payload = format!(
+            "{config_str}\nexternal-controller-cors:\n  allow-origins: \
+             [{origin}]\n  allow-private-network: {private_network}\n"
+        );
+        let req = hyper::Request::put(&url)
+            .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "payload": payload }).to_string())
+            .unwrap();
+        let res = send_http_request(url.parse().unwrap(), req).await.unwrap();
+        assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(res) = private_network_preflight(port_base, origin).await {
+                    let headers = res.headers();
+                    if headers.get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                        == Some(&http::HeaderValue::from_static(origin))
+                        && headers.get("access-control-allow-private-network")
+                            == private_network
+                                .then_some(&http::HeaderValue::from_static("true"))
+                    {
+                        assert_eq!(res.status(), http::StatusCode::OK);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reloaded CORS policy did not take effect");
+    }
+    let denied = private_network_preflight(port_base, "https://example.com")
+        .await
+        .unwrap();
+    assert!(
+        !denied
+            .headers()
+            .contains_key(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_config_reload_via_payload() {
     let wd =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
 
-    // Allocate 8 ports: 7 for the initial instance + 1 for the reloaded controller
+    // Allocate 8 ports: 7 for the initial instance + 1 for the reloaded
+    // controller
     let port_base = alloc_ports(8);
     let config_str = make_client_config_str(port_base);
 
@@ -79,7 +253,7 @@ async fn test_config_reload_via_payload() {
             log_file: None,
             config_path: None,
         },
-        (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
+        client_ports_without_dns(port_base),
     )
     .expect("Failed to start clash");
 
@@ -136,6 +310,133 @@ proxies:
         !get_allow_lan(port_base + 7).await,
         "expected allow-lan=false after reload"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_config_reload_same_controller_hot_swap_immediately_available() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    // The host already owns the subscriber when Clash tries to install its own.
+    setup_logging(LogLevel::Info, EventCollector::new(vec![]), ".", None);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let config_str = make_client_config_str(port_base);
+
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        client_ports_without_dns(port_base),
+    )
+    .expect("Failed to start clash");
+
+    assert!(
+        get_allow_lan(port_base).await,
+        "expected allow-lan=true before reload"
+    );
+
+    // Reload with same external-controller, but adding my-socks5 and
+    // allow-lan=false
+    let new_payload = format!(
+        r#"
+socks-port: {}
+bind-address: 127.0.0.1
+allow-lan: false
+mode: direct
+log-level: info
+external-controller: :{}
+secret: clash-rs
+tun:
+  enable: false
+proxies:
+  - name: my-socks5
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: my-selector
+    type: select
+    proxies:
+      - DIRECT
+"#,
+        port_base + 2,
+        port_base
+    );
+    let body = serde_json::json!({ "payload": new_payload }).to_string();
+
+    let configs_url = format!("http://127.0.0.1:{}/configs", port_base);
+    let req = hyper::Request::builder()
+        .uri(&configs_url)
+        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .method(http::method::Method::PUT)
+        .body(body)
+        .expect("Failed to build request");
+
+    let res = send_http_request::<String>(configs_url.parse().unwrap(), req)
+        .await
+        .expect("Failed to send PUT /configs request");
+    assert_eq!(
+        res.status(),
+        http::StatusCode::NO_CONTENT,
+        "PUT /configs should return 204 No Content"
+    );
+
+    // ZERO SLEEP: The API server must be immediately accessible on the SAME
+    // port, and must already be serving the new components!
+    assert!(
+        !get_allow_lan(port_base).await,
+        "expected allow-lan=false immediately after reload"
+    );
+
+    let all_proxies_url = format!("http://127.0.0.1:{}/proxies", port_base);
+    let all_proxies_res = send_http_request(
+        all_proxies_url.parse().unwrap(),
+        auth_get(&all_proxies_url),
+    )
+    .await
+    .expect("API server should be immediately reachable");
+    let all_json = parse_json(all_proxies_res).await;
+    assert!(all_json["proxies"].get("my-socks5").is_some());
+    assert!(all_json["proxies"].get("my-selector").is_some());
+
+    let proxy_url = format!("http://127.0.0.1:{}/proxies/my-socks5", port_base);
+    let proxy_res =
+        send_http_request(proxy_url.parse().unwrap(), auth_get(&proxy_url))
+            .await
+            .expect(
+                "API server should be immediately reachable without reconnection \
+                 errors",
+            );
+    assert_eq!(
+        proxy_res.status(),
+        http::StatusCode::OK,
+        "newly added proxy should be immediately accessible via API"
+    );
+    let json = parse_json(proxy_res).await;
+    assert_eq!(json["name"], "my-socks5");
+
+    let group_url = format!("http://127.0.0.1:{}/proxies/my-selector", port_base);
+    let group_res =
+        send_http_request(group_url.parse().unwrap(), auth_get(&group_url))
+            .await
+            .expect(
+                "API server should be immediately reachable without reconnection \
+                 errors",
+            );
+    assert_eq!(
+        group_res.status(),
+        http::StatusCode::OK,
+        "newly added proxy group should be immediately accessible via API"
+    );
+    let group_json = parse_json(group_res).await;
+    assert_eq!(group_json["name"], "my-selector");
+    assert_eq!(group_json["type"], "Selector");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -229,50 +530,47 @@ async fn test_config_reload_rejects_empty_or_directory_path_without_panicking() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_config_reload_via_empty_path_uses_stored_config_path() {
-    let wd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
-
-    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
-    let config_str = make_client_config_str(port_base);
-
-    // Write config to a temp file so we can pass a real config_path.
-    let tmp = tempfile::NamedTempFile::new().expect("Failed to create temp file");
-    std::fs::write(tmp.path(), &config_str).expect("Failed to write config");
-    let config_file = tmp.path().to_string_lossy().to_string();
+async fn test_config_reload_explicit_and_stored_paths() {
+    let wd = tempfile::tempdir().unwrap();
+    let config_file = wd.path().join("reload.yaml");
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config_str = format!("external-controller: 127.0.0.1:{port}\n");
+    std::fs::write(&config_file, &config_str).unwrap();
 
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(config_str),
-            cwd: Some(wd.to_string_lossy().to_string()),
+            cwd: Some(wd.path().to_str().unwrap().into()),
             rt: None,
             log_file: None,
-            config_path: Some(config_file),
+            config_path: Some(config_file.to_str().unwrap().into()),
         },
-        (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
+        vec![port],
     )
     .expect("Failed to start clash");
 
-    let configs_url = format!("http://127.0.0.1:{}/configs", port_base);
+    let configs_url = format!("http://127.0.0.1:{port}/configs");
 
-    // PUT /configs with empty path should reload from the stored config_path
-    // and return 204 No Content (not 400).
-    let req = hyper::Request::builder()
-        .uri(&configs_url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PUT)
-        .body("{\"path\":\"\"}".into())
-        .expect("Failed to build PUT /configs request");
-
-    let res = send_http_request::<String>(configs_url.parse().unwrap(), req)
-        .await
-        .expect("Failed to send PUT /configs request");
-    assert_eq!(
-        res.status(),
-        http::StatusCode::NO_CONTENT,
-        "PUT /configs with empty path and a stored config_path should succeed"
-    );
+    for (path, expected) in [
+        (config_file.to_str().unwrap(), http::StatusCode::BAD_REQUEST),
+        ("reload.yaml", http::StatusCode::NO_CONTENT),
+        ("", http::StatusCode::NO_CONTENT),
+    ] {
+        let req = hyper::Request::builder()
+            .uri(&configs_url)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .method(http::method::Method::PUT)
+            .body(serde_json::json!({ "path": path }).to_string())
+            .expect("Failed to build PUT /configs request");
+        let res = send_http_request::<String>(configs_url.parse().unwrap(), req)
+            .await
+            .expect("Failed to send PUT /configs request");
+        assert_eq!(res.status(), expected, "reload path {path:?}");
+    }
 }
 
 #[cfg(feature = "shadowsocks")]
@@ -323,14 +621,9 @@ async fn test_connections_returns_proxy_chain_names() {
             log_file: None,
             config_path: None,
         },
-        (client_base..client_base + CLIENT_PORT_BLOCK).collect(),
+        client_ports_without_dns(client_base),
     )
     .expect("Failed to start client");
-
-    // Also wait for the SOCKS5 port used by the request task —
-    // ClashInstance::start() only waits for the API port (first in the list)
-    // and the proxy listeners may bind slightly later.
-    wait_port_ready(client_base + 3).expect("mixed-proxy port not ready");
 
     let request_handle = tokio::spawn(async move {
         let proxy =
@@ -1054,6 +1347,15 @@ fn auth_get(url: &str) -> hyper::Request<http_body_util::Empty<Bytes>> {
         .expect("Failed to build request")
 }
 
+fn auth_post(url: &str) -> hyper::Request<http_body_util::Empty<Bytes>> {
+    hyper::Request::builder()
+        .uri(url)
+        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+        .method(http::method::Method::POST)
+        .body(http_body_util::Empty::<Bytes>::new())
+        .expect("Failed to build request")
+}
+
 /// Helper to parse the response body as JSON.
 async fn parse_json(
     response: http::Response<hyper::body::Incoming>,
@@ -1589,80 +1891,6 @@ async fn test_patch_mode_does_not_block_get_configs() {
     );
 }
 
-/// PATCH /configs with log-level should return 202 and the change must be
-/// stable (no panic, no deadlock).
-#[tokio::test(flavor = "current_thread")]
-async fn test_patch_log_level() {
-    let (_clash, api_port) = start_client_clash();
-
-    let url = format!("http://127.0.0.1:{}/configs", api_port);
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PATCH)
-        .body(r#"{"log-level": "info"}"#.to_string())
-        .expect("Failed to build request");
-
-    let res = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to PATCH /configs log-level");
-    assert_eq!(
-        res.status(),
-        http::StatusCode::ACCEPTED,
-        "PATCH /configs log-level should return 202"
-    );
-
-    let get_res = send_http_request(url.parse().unwrap(), auth_get(&url))
-        .await
-        .expect("Failed to GET /configs after log-level PATCH");
-    let json = parse_json(get_res).await;
-    assert_eq!(
-        json.get("log-level").and_then(|v| v.as_str()),
-        Some("info"),
-        "log-level should be 'info' after PATCH"
-    );
-}
-
-/// PATCH with both mode and log-level in a single request: both must take
-/// effect.  This exercises the previously-buggy code path where global_state
-/// was held across mode-set and log-level-set in a single critical section.
-#[tokio::test(flavor = "current_thread")]
-async fn test_patch_mode_and_log_level_together() {
-    let (_clash, api_port) = start_client_clash();
-
-    let url = format!("http://127.0.0.1:{}/configs", api_port);
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PATCH)
-        .body(r#"{"mode": "global", "log-level": "info"}"#.to_string())
-        .expect("Failed to build request");
-
-    let res = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to PATCH /configs");
-    assert_eq!(res.status(), http::StatusCode::ACCEPTED);
-
-    let after_json = parse_json(
-        send_http_request(url.parse().unwrap(), auth_get(&url))
-            .await
-            .expect("Failed to GET /configs after combined PATCH"),
-    )
-    .await;
-    assert_eq!(
-        after_json.get("mode").and_then(|v| v.as_str()),
-        Some("global"),
-        "mode should be 'global' after combined PATCH"
-    );
-    assert_eq!(
-        after_json.get("log-level").and_then(|v| v.as_str()),
-        Some("info"),
-        "log-level should be 'info' after combined PATCH"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // GET /proxies/{name}/delay  – measures latency of a single proxy
 // ---------------------------------------------------------------------------
@@ -1709,8 +1937,40 @@ async fn test_proxy_delay_direct() {
 }
 
 // ---------------------------------------------------------------------------
-// GET /group/{name}/delay  – measures latency for a proxy group
+// GET /group and /group/{name}
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_group_list_and_lookup() -> anyhow::Result<()> {
+    let (_clash, port) = start_client_clash();
+    let url = format!("http://127.0.0.1:{port}/group");
+    let response = send_http_request(url.parse()?, auth_get(&url)).await?;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let json = parse_json(response).await;
+    let groups = json["proxies"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected group list"))?;
+    assert_eq!(
+        groups.last().map(|g| &g["name"]),
+        Some(&serde_json::json!("GLOBAL"))
+    );
+    let group = groups
+        .iter()
+        .find(|g| g["name"] == "url-test")
+        .ok_or_else(|| anyhow::anyhow!("missing url-test"))?;
+    let lookup = format!("{url}/url-test");
+    let response = send_http_request(lookup.parse()?, auth_get(&lookup)).await?;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(parse_json(response).await["all"], group["all"]);
+    let plain = format!("{url}/DIRECT");
+    assert_eq!(
+        send_http_request(plain.parse()?, auth_get(&plain))
+            .await?
+            .status(),
+        http::StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
 
 /// Test `GET /group/url-test/delay` using a local mock HTTP server as the
 /// target.  The url-test group has DIRECT as its sole member, which makes a
@@ -1747,4 +2007,52 @@ async fn test_group_delay_url_test() {
         json.get("url-test").and_then(|v| v.as_u64()).is_some(),
         "response should have a numeric 'url-test' delay field"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_cache_flush_apis() {
+    let (_clash, api_port) = start_client_clash();
+
+    // 1. POST /cache/fakeip/flush when fakeip is not enabled -> 400 Bad Request
+    let fakeip_url = format!("http://127.0.0.1:{}/cache/fakeip/flush", api_port);
+    let resp =
+        send_http_request(fakeip_url.parse().unwrap(), auth_post(&fakeip_url))
+            .await
+            .expect("Failed to send POST /cache/fakeip/flush");
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+
+    // 2. POST /cache/dns/flush -> 204 No Content
+    let dns_url = format!("http://127.0.0.1:{}/cache/dns/flush", api_port);
+    let resp = send_http_request(dns_url.parse().unwrap(), auth_post(&dns_url))
+        .await
+        .expect("Failed to send POST /cache/dns/flush");
+    assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_cache_fakeip_flush_enabled() {
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let config_str = make_client_config_str(port_base)
+        .replace("enable: false", "enable: true")
+        .replace("enhanced-mode: normal", "enhanced-mode: fake-ip");
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
+    )
+    .expect("Failed to start client with fake-ip");
+
+    let fakeip_url = format!("http://127.0.0.1:{}/cache/fakeip/flush", port_base);
+    let resp =
+        send_http_request(fakeip_url.parse().unwrap(), auth_post(&fakeip_url))
+            .await
+            .expect("Failed to send POST /cache/fakeip/flush");
+    assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
 }

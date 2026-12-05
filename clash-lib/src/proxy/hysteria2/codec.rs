@@ -23,6 +23,151 @@ pub struct Hy2TcpResp {
     pub msg: String,
 }
 
+impl Hy2TcpResp {
+    /// A success response (status `0x00`, empty message).
+    pub fn ok() -> Self {
+        Self {
+            status: 0x00,
+            msg: String::new(),
+        }
+    }
+}
+
+/// Server-side codec for reading TCP relay requests from the client.
+///
+/// ### Client → Server format
+///
+/// ```text
+/// [varint] Request ID (must be 0x401)
+/// [varint] Address length
+/// [bytes]  Address string "host:port"
+/// [varint] Padding length
+/// [bytes]  Random padding (skipped)
+/// ```
+pub struct Hy2TcpReqCodec;
+
+/// Upper bound on the client-supplied address length. A `host:port` string is
+/// at most a 253-byte DNS name plus a port, so 512 is generous.
+const MAX_ADDR_LEN: usize = 512;
+/// Upper bound on the client-supplied padding length. Hysteria2 padding is a
+/// few hundred bytes; cap well above that but far below a DoS-worthy size.
+const MAX_PADDING_LEN: usize = 64 * 1024;
+
+/// Parsed TCP relay request from the client.
+pub struct Hy2TcpReq {
+    pub addr: SocksAddr,
+}
+
+impl Decoder for Hy2TcpReqCodec {
+    type Error = std::io::Error;
+    type Item = Hy2TcpReq;
+
+    fn decode(
+        &mut self,
+        src: &mut BytesMut,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        if src.is_empty() {
+            return Ok(None);
+        }
+        let mut tmp = src.clone();
+        // A `VarInt::decode` error here means the buffer does not yet hold the
+        // full varint (quinn's only decode error is `UnexpectedEnd`). Since the
+        // request may arrive split across QUIC reads — especially given the up
+        // to 512 bytes of trailing padding — treat that as "need more bytes"
+        // (`Ok(None)`) rather than a fatal protocol error that drops the
+        // stream. Request ID
+        let Ok(req_id) = VarInt::decode(&mut tmp) else {
+            return Ok(None);
+        };
+        const EXPECTED_REQ_ID: u64 = 0x401;
+        if req_id.into_inner() != EXPECTED_REQ_ID {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "unexpected hysteria2 TCP request ID: {:#x}",
+                    req_id.into_inner()
+                ),
+            ));
+        }
+        // Address length + bytes
+        let Ok(addr_len) = VarInt::decode(&mut tmp) else {
+            return Ok(None);
+        };
+        let addr_len = addr_len.into_inner() as usize;
+        // Bound the peer-controlled length so a bogus varint can't make us
+        // buffer unboundedly (memory DoS). A `host:port` string fits easily.
+        if addr_len > MAX_ADDR_LEN {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "hysteria2 TCP request: address length too large",
+            ));
+        }
+        if tmp.remaining() < addr_len {
+            return Ok(None);
+        }
+        let addr_bytes: Vec<u8> = tmp.split_to(addr_len).into();
+        // Padding length + bytes
+        let Ok(padding_len) = VarInt::decode(&mut tmp) else {
+            return Ok(None);
+        };
+        let padding_len = padding_len.into_inner() as usize;
+        if padding_len > MAX_PADDING_LEN {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "hysteria2 TCP request: padding length too large",
+            ));
+        }
+        if tmp.remaining() < padding_len {
+            return Ok(None);
+        }
+        tmp.advance(padding_len);
+
+        // Commit: advance src by amount consumed
+        let consumed = src.remaining() - tmp.remaining();
+        src.advance(consumed);
+
+        let addr = to_socksaddr(&addr_bytes)?;
+        Ok(Some(Hy2TcpReq { addr }))
+    }
+}
+
+/// Encodes a server TCP response.
+///
+/// ### Server → Client format
+///
+/// ```text
+/// [uint8]  Status (0x00 = OK, 0x01 = Error)
+/// [varint] Message length
+/// [bytes]  Message string
+/// [varint] Padding length
+/// [bytes]  Random padding
+/// ```
+pub struct Hy2TcpRespEncoder;
+
+impl Encoder<Hy2TcpResp> for Hy2TcpRespEncoder {
+    type Error = std::io::Error;
+
+    fn encode(
+        &mut self,
+        item: Hy2TcpResp,
+        buf: &mut BytesMut,
+    ) -> Result<(), Self::Error> {
+        let pad = padding(64..=512);
+        let msg_bytes = item.msg.into_bytes();
+        let msg_var = VarInt::from_u32(msg_bytes.len() as u32);
+        let pad_var = VarInt::from_u32(pad.len() as u32);
+        buf.reserve(
+            1 + var_size(msg_var) + msg_bytes.len() + var_size(pad_var) + pad.len(),
+        );
+        buf.put_u8(item.status);
+        msg_var.encode(buf);
+        buf.put_slice(&msg_bytes);
+        pad_var.encode(buf);
+        buf.put_slice(&pad);
+        Ok(())
+    }
+}
+
 impl Decoder for Hy2TcpCodec {
     type Error = std::io::Error;
     type Item = Hy2TcpResp;
@@ -165,6 +310,13 @@ impl HysUdpPacket {
         let frag_count = buf.get_u8();
         let addr_len =
             VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner() as usize;
+        // `addr_len` is attacker-controlled; guard against an oversized value
+        // so `split_to` cannot panic on a malformed datagram.
+        if buf.remaining() < addr_len {
+            return Err(anyhow!(
+                "hysteria2 udp packet: address length out of bounds"
+            ));
+        }
         let addr: Vec<u8> = buf.split_to(addr_len).into();
         let data = buf.split().to_vec();
         Ok(Self {
@@ -239,7 +391,11 @@ where
         let addr_var = VarInt::from_u32(addr.len() as u32);
 
         let fixed_size = 4 + 2 + 1 + 1 + addr.len() + var_size(addr_var);
-        let max_data_size = max_pkt_size - fixed_size;
+        // `max_pkt_size` comes from the peer-advertised max datagram size and
+        // `fixed_size` grows with the (attacker-influenced) address length.
+        // Clamp to at least 1 so the `div_ceil` below can neither underflow nor
+        // divide by zero when the header does not fit the advertised datagram.
+        let max_data_size = max_pkt_size.saturating_sub(fixed_size).max(1);
         // TODO: report warning when frag_total > u8::MAX
         let frag_total = payload.as_ref().len().div_ceil(max_data_size) as u8;
 
@@ -266,7 +422,8 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next_frag_id < self.frag_total {
-            let max_payload_size = self.max_pkt_size - self.fixed_size;
+            let max_payload_size =
+                self.max_pkt_size.saturating_sub(self.fixed_size).max(1);
             let next_frag_end = (self.next_frag_start + max_payload_size)
                 .min(self.payload.as_ref().len());
             let payload =
@@ -379,4 +536,85 @@ fn test_decode_addr() {
     let addr_bytes = addr.to_string().into_bytes();
     let decoded_addr = to_socksaddr(&addr_bytes).unwrap();
     assert_eq!(addr, decoded_addr);
+}
+
+#[test]
+fn udp_decode_oversized_addr_len_does_not_panic() {
+    // header (session_id, pkt_id, frag_id, frag_count) + a varint addr_len of
+    // 63 (single-byte varint) but no address bytes following. Must return Err,
+    // not panic in `split_to`.
+    let mut buf = BytesMut::new();
+    buf.put_u32(1); // session_id
+    buf.put_u16(1); // pkt_id
+    buf.put_u8(0); // frag_id
+    buf.put_u8(1); // frag_count
+    buf.put_u8(63); // varint addr_len = 63, but zero address bytes follow
+    let err = HysUdpPacket::decode(&mut buf);
+    assert!(err.is_err(), "oversized addr_len must be a decode error");
+}
+
+#[test]
+fn tcp_req_codec_waits_for_partial_frame() {
+    // A truncated request (only the first byte of the 2-byte request-ID varint)
+    // must yield Ok(None) so the framed reader waits for more bytes, rather
+    // than erroring and dropping the stream.
+    let mut req = BytesMut::new();
+    const REQ_ID: VarInt = VarInt::from_u32(0x401);
+    REQ_ID.encode(&mut req);
+    // keep only the first byte of the (2-byte) request-id varint
+    let mut partial = BytesMut::from(&req[..1]);
+    let out = Hy2TcpReqCodec.decode(&mut partial).unwrap();
+    assert!(out.is_none(), "partial frame should decode to None");
+}
+
+/// Encode a Hy2 TCP request frame (as the client does) for decoder tests.
+#[cfg(test)]
+fn encode_tcp_req(addr: &str, padding_len: usize) -> BytesMut {
+    let mut buf = BytesMut::new();
+    VarInt::from_u32(0x401).encode(&mut buf);
+    VarInt::from_u32(addr.len() as u32).encode(&mut buf);
+    buf.put_slice(addr.as_bytes());
+    VarInt::from_u32(padding_len as u32).encode(&mut buf);
+    buf.put_slice(&vec![0u8; padding_len]);
+    buf
+}
+
+#[test]
+fn tcp_req_codec_decodes_full_frame() {
+    let mut buf = encode_tcp_req("example.com:443", 16);
+    let req = Hy2TcpReqCodec
+        .decode(&mut buf)
+        .unwrap()
+        .expect("a full frame should decode");
+    assert_eq!(req.addr, SocksAddr::Domain("example.com".into(), 443));
+    assert!(buf.is_empty(), "the whole frame should be consumed");
+}
+
+#[test]
+fn tcp_req_codec_rejects_oversized_lengths() {
+    // addr_len far beyond MAX_ADDR_LEN must be a hard error, not unbounded
+    // buffering.
+    let mut buf = BytesMut::new();
+    VarInt::from_u32(0x401).encode(&mut buf);
+    VarInt::from_u32(1_000_000).encode(&mut buf); // addr_len ≫ MAX_ADDR_LEN
+    assert!(Hy2TcpReqCodec.decode(&mut buf).is_err());
+
+    // padding_len far beyond MAX_PADDING_LEN must likewise be rejected.
+    let mut buf = BytesMut::new();
+    VarInt::from_u32(0x401).encode(&mut buf);
+    VarInt::from_u32(3).encode(&mut buf);
+    buf.put_slice(b"a:1");
+    VarInt::from_u32(10_000_000).encode(&mut buf); // padding_len ≫ MAX_PADDING_LEN
+    assert!(Hy2TcpReqCodec.decode(&mut buf).is_err());
+}
+
+#[test]
+fn tcp_resp_encode_decode_roundtrip() {
+    let mut buf = BytesMut::new();
+    Hy2TcpRespEncoder
+        .encode(Hy2TcpResp::ok(), &mut buf)
+        .unwrap();
+    let resp = Hy2TcpCodec.decode(&mut buf).unwrap().unwrap();
+    assert_eq!(resp.status, 0x00);
+    assert!(resp.msg.is_empty());
 }

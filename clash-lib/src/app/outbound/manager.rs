@@ -17,6 +17,7 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
+        net::SocketMark,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyManager,
@@ -97,7 +98,33 @@ impl OutboundManager {
         dns_resolver: ThreadSafeDNSResolver,
         cache_store: ThreadSafeCacheFile,
         cwd: String,
-        fw_mark: Option<u32>,
+        fw_mark: Option<SocketMark>,
+        registry: OutboundHandlerRegistry,
+    ) -> Result<Self, Error> {
+        let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
+        Self::new_with_proxy_manager(
+            outbounds,
+            outbound_groups,
+            proxy_providers,
+            proxy_names,
+            dns_resolver,
+            cache_store,
+            cwd,
+            proxy_manager,
+            registry,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_proxy_manager(
+        outbounds: Vec<AnyOutboundHandler>,
+        outbound_groups: Vec<OutboundGroupProtocol>,
+        proxy_providers: HashMap<String, OutboundProxyProviderDef>,
+        proxy_names: Vec<String>,
+        dns_resolver: ThreadSafeDNSResolver,
+        cache_store: ThreadSafeCacheFile,
+        cwd: String,
+        proxy_manager: ProxyManager,
         registry: OutboundHandlerRegistry,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
@@ -106,7 +133,6 @@ impl OutboundManager {
         let mut handlers: HashMap<String, AnyOutboundHandler> = HashMap::new();
         let provider_registry = HashMap::new();
         let selector_control = HashMap::new();
-        let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
 
         let mut m = Self {
             registry,
@@ -152,8 +178,19 @@ impl OutboundManager {
     /// Look up a handler by name. Returns `None` when the name is not
     /// registered.  The registry is read under a shared lock, so this method
     /// is `async` — callers must `.await` the result.
+    /// If not found in the static registry, searches in proxy providers.
     pub async fn get_outbound(&self, name: &str) -> Option<AnyOutboundHandler> {
-        self.registry.read().await.get(name).cloned()
+        if let Some(h) = self.registry.read().await.get(name).cloned() {
+            return Some(h);
+        }
+        for provider in self.proxy_providers.values() {
+            for proxy in provider.proxies().await {
+                if proxy.name() == name {
+                    return Some(proxy);
+                }
+            }
+        }
+        None
     }
 
     /// this doesn't populate history/liveness information
@@ -167,6 +204,28 @@ impl OutboundManager {
         name: &str,
     ) -> Option<ThreadSafeSelectorControl> {
         self.selector_control.get(name).cloned()
+    }
+
+    pub async fn get_groups(&self) -> Vec<AnyOutboundHandler> {
+        // The default provider contains static handlers in profile order.
+        let mut groups = if let Some(provider) =
+            self.get_proxy_provider(RESERVED_PROVIDER_NAME)
+        {
+            provider
+                .proxies()
+                .await
+                .into_iter()
+                .filter(|p| {
+                    p.name() != PROXY_GLOBAL && p.try_as_group_handler().is_some()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(global) = self.get_outbound(PROXY_GLOBAL).await {
+            groups.push(global);
+        }
+        groups
     }
 
     /// Get all proxies in the manager, excluding those in providers.
@@ -248,15 +307,27 @@ impl OutboundManager {
         );
     }
 
-    /// a wrapper of proxy_manager.url_test so that proxy_manager is not exposed
+    /// a wrapper of proxy_manager.url_test so that proxy_manager is not
+    /// exposed.
+    ///
+    /// `force` is forwarded to [`ProxyManager::check`]: `true` for manual
+    /// user-triggered latency tests (bypass backoff, test every node),
+    /// `false` for automatic health checks (honour backoff for dead nodes).
     pub async fn url_test(
         &self,
         outbounds: &Vec<AnyOutboundHandler>,
         url: &str,
         timeout: Duration,
+        force: bool,
     ) -> Vec<std::io::Result<(Duration, Duration)>> {
         let proxy_manager = self.proxy_manager.clone();
-        proxy_manager.check(outbounds, url, Some(timeout)).await
+        proxy_manager
+            .check(outbounds, url, Some(timeout), force)
+            .await
+    }
+
+    pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
+        &self.proxy_manager.unified_delay
     }
 
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {
@@ -270,10 +341,23 @@ impl OutboundManager {
         &self,
         handlers: &HashMap<String, AnyOutboundHandler>,
     ) -> Result<(), Error> {
+        // Merge the passed-in handler map with every proxy provider's
+        // handlers.  Healthcheck / url_test hold Arc clones of provider
+        // handlers; if a provider handler declares a `connect-via` /
+        // `dialer-proxy` connector it MUST be registered here too, otherwise
+        // delay tests silently fall back to a direct connection that may be
+        // RST-blocked upstream (e.g. AnyTLS on a filtered port).
+        let mut all_handlers = handlers.clone();
+        for provider in self.proxy_providers.values() {
+            for proxy in provider.proxies().await {
+                all_handlers.entry(proxy.name().to_owned()).or_insert(proxy);
+            }
+        }
+
         let mut connectors = HashMap::new();
-        for handler in handlers.values() {
+        for handler in all_handlers.values() {
             if let Some(connector_name) = handler.support_dialer() {
-                let outbound = handlers
+                let outbound = all_handlers
                     .get(connector_name)
                     .ok_or(Error::InvalidConfig(format!(
                         "connector {connector_name} not found"
@@ -293,8 +377,19 @@ impl OutboundManager {
         Ok(())
     }
 
+    /// Load the plain (non-group) outbounds at startup.
+    ///
+    /// `cwd` is the directory containing the configuration and is used to
+    /// resolve relative paths such as Tailscale's `state-dir`. The parameter
+    /// remains in the signature when the `tailscale` feature is disabled so
+    /// that call sites stay feature-independent.
     pub fn load_plain_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
+        #[cfg_attr(
+            not(any(feature = "tailscale", feature = "naive")),
+            allow(unused_variables)
+        )]
+        cwd: &std::path::Path,
     ) -> Vec<AnyOutboundHandler> {
         outbounds
             .into_iter()
@@ -379,6 +474,17 @@ impl OutboundManager {
                         })
                         .ok()
                 }
+                #[cfg(feature = "naive")]
+                OutboundProxyProtocol::Naive(mut config) => {
+                    config.resolve_paths(cwd);
+                    let name = &config.common_opts.name;
+                    let handler = crate::proxy::naive::Handler::try_from(&config)
+                        .inspect_err(|e| {
+                            error!("failed to load naive outbound {}: {}", name, e);
+                        })
+                        .ok()?;
+                    Some(Arc::new(handler) as AnyOutboundHandler)
+                }
                 #[cfg(feature = "wireguard")]
                 OutboundProxyProtocol::Wireguard(wg) => {
                     let name = wg.common_opts.name.clone();
@@ -439,8 +545,9 @@ impl OutboundManager {
                         .ok()
                 }
                 #[cfg(feature = "tailscale")]
-                OutboundProxyProtocol::Tailscale(tscfg) => {
+                OutboundProxyProtocol::Tailscale(mut tscfg) => {
                     let name = tscfg.name.clone();
+                    tscfg.resolve_state_dir(cwd);
                     tscfg
                         .try_into()
                         .map(|x: tailscale::Handler| {
@@ -559,6 +666,7 @@ impl OutboundManager {
             name: &str,
             proxies: &Option<Vec<String>>,
             use_provider: &Option<Vec<String>>,
+            url: Option<&str>,
             interval: u64,
             lazy: bool,
             handlers: &HashMap<String, AnyOutboundHandler>,
@@ -573,6 +681,7 @@ impl OutboundManager {
                 let pd = make_provider_from_proxies(
                     name,
                     proxies,
+                    url,
                     interval,
                     lazy,
                     handlers,
@@ -601,6 +710,7 @@ impl OutboundManager {
         fn make_provider_from_proxies(
             name: &str,
             proxies: &[String],
+            url: Option<&str>,
             interval: u64,
             lazy: bool,
             handlers: &HashMap<String, AnyOutboundHandler>,
@@ -624,9 +734,10 @@ impl OutboundManager {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
+            let hc_url = url.unwrap_or(DEFAULT_LATENCY_TEST_URL);
             let hc = HealthCheck::new(
                 proxies.clone(),
-                DEFAULT_LATENCY_TEST_URL.to_owned(),
+                hc_url.to_owned(),
                 interval,
                 lazy,
                 proxy_manager,
@@ -651,6 +762,7 @@ impl OutboundManager {
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        proto.url.as_deref(),
                         0,
                         true,
                         handlers,
@@ -684,6 +796,7 @@ impl OutboundManager {
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        Some(proto.url.as_str()),
                         proto.interval,
                         proto.lazy.unwrap_or_default(),
                         handlers,
@@ -712,13 +825,26 @@ impl OutboundManager {
                         proxy_manager.clone(),
                     );
 
-                    handlers.insert(proto.name.clone(), Arc::new(url_test));
+                    // url-test 也注册 selector_control, 支持手动锁定节点
+                    // (PUT /proxies/AUTO {"name":"JP01"} 会锁定到JP01,
+                    // 不自动切换) url_test_arc 同时实现
+                    // OutboundHandler 和 SelectorControl
+                    let url_test_arc: Arc<urltest::Handler> = Arc::new(url_test);
+                    handlers.insert(
+                        proto.name.clone(),
+                        url_test_arc.clone() as AnyOutboundHandler,
+                    );
+                    selector_control.insert(
+                        proto.name.clone(),
+                        url_test_arc as ThreadSafeSelectorControl,
+                    );
                 }
                 OutboundGroupProtocol::Fallback(proto) => {
                     let providers = build_group_providers(
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        Some(proto.url.as_str()),
                         proto.interval,
                         proto.lazy.unwrap_or_default(),
                         handlers,
@@ -754,6 +880,7 @@ impl OutboundManager {
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        Some(proto.url.as_str()),
                         proto.interval,
                         proto.lazy.unwrap_or_default(),
                         handlers,
@@ -789,6 +916,7 @@ impl OutboundManager {
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        proto.url.as_deref(),
                         0,
                         true,
                         handlers,
@@ -828,6 +956,7 @@ impl OutboundManager {
                         &proto.name,
                         &proto.proxies,
                         &proto.use_provider,
+                        proto.url.as_deref(),
                         0,
                         proto.lazy.unwrap_or_default(),
                         handlers,
@@ -843,22 +972,26 @@ impl OutboundManager {
 
                     handlers.insert(
                         proto.name.clone(),
-                        Arc::new(smart::Handler::new_with_cache(
-                            smart::HandlerOptions {
-                                name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
-                                    icon: proto.icon.clone(),
-                                    url: proto.url.clone(),
-                                    connector: None,
+                        Arc::new(
+                            smart::Handler::new_with_cache(
+                                smart::HandlerOptions {
+                                    name: proto.name.clone(),
+                                    common_opts:
+                                        crate::proxy::HandlerCommonOptions {
+                                            icon: proto.icon.clone(),
+                                            url: proto.url.clone(),
+                                            connector: None,
+                                        },
+                                    udp: proto.udp.unwrap_or(true),
+                                    max_retries: proto.max_retries,
+                                    bandwidth_weight: proto.bandwidth_weight,
                                 },
-                                udp: proto.udp.unwrap_or(true),
-                                max_retries: proto.max_retries,
-                                bandwidth_weight: proto.bandwidth_weight,
-                            },
-                            providers,
-                            proxy_manager.clone(),
-                            cache_store.clone(),
-                        )),
+                                providers,
+                                proxy_manager.clone(),
+                                cache_store.clone(),
+                            )
+                            .await,
+                        ),
                     );
                 }
             }
@@ -875,38 +1008,45 @@ impl OutboundManager {
     ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
-        fn make_proxy_set_provider(
-            name: &str,
-            vehicle: ThreadSafeProviderVehicle,
-            interval_secs: u64,
-            hc: HealthCheck,
-        ) -> Result<ArcProxyProvider, Error> {
-            ProxySetProvider::new(
-                name.to_owned(),
-                Duration::from_secs(interval_secs),
-                vehicle,
-                hc,
-            )
-            .map(|p| Arc::new(p) as ArcProxyProvider)
-            .map_err(|x| {
-                Error::InvalidConfig(format!("invalid provider config: {x}"))
-            })
-        }
+        let registry = self.registry.clone();
+        // Shared by every provider closure below; cloning a `PathBuf` per
+        // provider is cheap and keeps Tailscale `state-dir` resolution
+        // consistent with plain outbounds.
+        let provider_cwd = PathBuf::from(&cwd);
+        let make_proxy_set_provider =
+            move |name: &str,
+                  vehicle: ThreadSafeProviderVehicle,
+                  interval_secs: u64,
+                  hc: HealthCheck|
+                  -> Result<ArcProxyProvider, Error> {
+                ProxySetProvider::new(
+                    name.to_owned(),
+                    Duration::from_secs(interval_secs),
+                    vehicle,
+                    hc,
+                    Some(registry.clone()),
+                    Some(provider_cwd.clone()),
+                )
+                .map(|p| Arc::new(p) as ArcProxyProvider)
+                .map_err(|x| {
+                    Error::InvalidConfig(format!("invalid provider config: {x}"))
+                })
+            };
 
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
-                OutboundProxyProviderDef::Http(http) => {
+                OutboundProxyProviderDef::Http(mut http) => {
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().unwrap_or_else(|_| {
                             print_and_exit!("invalid provider url: {}", http.url);
                         }),
-                        http.path,
-                        Some(cwd.clone()),
+                        http.cache_path().as_str(),
+                        Some(cwd.as_str()),
                         resolver.clone(),
                     );
                     (
                         Arc::new(vehicle) as ThreadSafeProviderVehicle,
-                        http.interval,
+                        http.interval.unwrap_or(86400),
                         http.health_check,
                     )
                 }
@@ -927,9 +1067,17 @@ impl OutboundManager {
 
             let hc = HealthCheck::new(
                 vec![],
-                health_check.url,
-                health_check.interval,
-                health_check.lazy.unwrap_or_default(),
+                health_check
+                    .as_ref()
+                    .and_then(|h| h.url.clone())
+                    .unwrap_or_else(|| {
+                        "http://www.gstatic.com/generate_204".to_string()
+                    }),
+                health_check
+                    .as_ref()
+                    .and_then(|h| h.interval)
+                    .unwrap_or(300),
+                health_check.as_ref().and_then(|h| h.lazy).unwrap_or(true),
                 proxy_manager.clone(),
             );
 
@@ -954,5 +1102,179 @@ impl OutboundManager {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{dns::MockClashResolver, profile::ThreadSafeCacheFile},
+        config::internal::proxy::{
+            OutboundGroupFallback, OutboundGroupProtocol, OutboundGroupSelect,
+            OutboundGroupUrlTest,
+        },
+        proxy::mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_get_groups_lists_registered_global_once_in_profile_order() {
+        let names = ["Zulu", PROXY_GLOBAL, "Alpha"];
+        let groups = names
+            .into_iter()
+            .map(|name| {
+                OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: name.to_owned(),
+                    proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let mgr = OutboundManager::new(
+            vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            groups,
+            HashMap::new(),
+            names.map(str::to_owned).into(),
+            Arc::new(MockClashResolver::new()),
+            ThreadSafeCacheFile::new("", false),
+            ".".to_owned(),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        let listed = mgr.get_groups().await;
+        assert_eq!(
+            listed.iter().map(|group| group.name()).collect::<Vec<_>>(),
+            ["Zulu", "Alpha", PROXY_GLOBAL]
+        );
+        let global = mgr.get_outbound(PROXY_GLOBAL).await.unwrap();
+        assert!(Arc::ptr_eq(listed.last().unwrap(), &global));
+    }
+
+    #[tokio::test]
+    async fn test_group_healthcheck_url() {
+        let mut node1 = MockDummyOutboundHandler::new();
+        node1.expect_name().return_const("node-1".to_owned());
+        let node1 = Arc::new(node1);
+        let outbounds: Vec<AnyOutboundHandler> = vec![node1];
+        let outbound_groups = vec![
+            OutboundGroupProtocol::UrlTest(OutboundGroupUrlTest {
+                name: "url-test-grp".to_string(),
+                proxies: Some(vec!["node-1".to_string()]),
+                url: "http://custom-url.test/generate_204".to_string(),
+                interval: 300,
+                lazy: Some(true),
+                ..Default::default()
+            }),
+            OutboundGroupProtocol::Fallback(OutboundGroupFallback {
+                name: "fallback-grp".to_string(),
+                proxies: Some(vec!["node-1".to_string()]),
+                url: "http://fallback-url.test/generate_204".to_string(),
+                interval: 300,
+                lazy: Some(true),
+                ..Default::default()
+            }),
+            OutboundGroupProtocol::Select(OutboundGroupSelect {
+                name: "select-grp".to_string(),
+                proxies: Some(vec!["node-1".to_string()]),
+                url: None, // should default to DEFAULT_LATENCY_TEST_URL
+                ..Default::default()
+            }),
+        ];
+
+        let resolver = Arc::new(MockClashResolver::new());
+        let cache_store = ThreadSafeCacheFile::new("", false);
+        let registry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        let mgr = OutboundManager::new(
+            outbounds,
+            outbound_groups,
+            HashMap::new(),
+            vec!["node-1".to_string()],
+            resolver,
+            cache_store,
+            ".".to_string(),
+            None,
+            registry,
+        )
+        .await
+        .expect("build outbound manager");
+
+        let urltest_provider = mgr
+            .proxy_providers
+            .get("url-test-grp")
+            .expect("url-test provider");
+        assert_eq!(
+            urltest_provider.healthcheck_url(),
+            Some("http://custom-url.test/generate_204")
+        );
+
+        let fallback_provider = mgr
+            .proxy_providers
+            .get("fallback-grp")
+            .expect("fallback provider");
+        assert_eq!(
+            fallback_provider.healthcheck_url(),
+            Some("http://fallback-url.test/generate_204")
+        );
+
+        let select_provider = mgr
+            .proxy_providers
+            .get("select-grp")
+            .expect("select provider");
+        assert_eq!(
+            select_provider.healthcheck_url(),
+            Some(DEFAULT_LATENCY_TEST_URL)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_outbound_finds_provider_proxy() {
+        let resolver = Arc::new(MockClashResolver::new());
+        let cache_store = ThreadSafeCacheFile::new("", false);
+        let registry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        let mut direct_node = MockDummyOutboundHandler::new();
+        direct_node
+            .expect_name()
+            .return_const("direct-node".to_owned());
+        let outbounds: Vec<AnyOutboundHandler> = vec![Arc::new(direct_node)];
+
+        let mut mgr = OutboundManager::new(
+            outbounds,
+            vec![],
+            HashMap::new(),
+            vec!["direct-node".to_string()],
+            resolver,
+            cache_store,
+            ".".to_string(),
+            None,
+            registry,
+        )
+        .await
+        .expect("build outbound manager");
+
+        let mut mock_provider = MockDummyProxyProvider::new();
+        mock_provider
+            .expect_name()
+            .return_const("sub-provider".to_owned());
+        mock_provider.expect_proxies().returning(|| {
+            let mut node = MockDummyOutboundHandler::new();
+            node.expect_name().return_const("sub-node-1".to_owned());
+            vec![Arc::new(node)]
+        });
+
+        mgr.proxy_providers
+            .insert("sub-provider".to_string(), Arc::new(mock_provider));
+
+        let found = mgr.get_outbound("sub-node-1").await;
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().name(), "sub-node-1");
+
+        let not_found = mgr.get_outbound("non-existent-node").await;
+        assert!(not_found.is_none());
     }
 }

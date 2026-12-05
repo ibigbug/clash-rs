@@ -1,6 +1,6 @@
 use std::{
     fs::{self, metadata},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -8,6 +8,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, trace, warn};
 
 use crate::common::utils;
@@ -17,8 +18,6 @@ use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 struct Inner {
     updated_at: SystemTime,
     hash: [u8; 16],
-
-    thread_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct Fetcher<U, P> {
@@ -29,6 +28,15 @@ pub struct Fetcher<U, P> {
     inner: Arc<RwLock<Inner>>,
     parser: Arc<P>,
     pub on_update: Option<Arc<U>>,
+    /// Aborts the polling and file-watch tasks on drop so config reloads don't
+    /// leak tasks or OS watches.
+    cancel_token: CancellationToken,
+}
+
+impl<U, P> Drop for Fetcher<U, P> {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
 }
 
 impl<T, U, P> Fetcher<U, P>
@@ -52,10 +60,10 @@ where
             inner: Arc::new(tokio::sync::RwLock::new(Inner {
                 updated_at: SystemTime::UNIX_EPOCH,
                 hash: [0; 16],
-                thread_handle: None,
             })),
             parser: Arc::new(parser),
             on_update: on_update.map(|f| Arc::new(f)),
+            cancel_token: CancellationToken::new(),
         }
     }
 
@@ -158,7 +166,15 @@ where
 
         if hash == this.hash {
             this.updated_at = now;
-            filetime::set_file_times(vehicle.path(), now.into(), now.into())?;
+            // Only bump the mtime of an http cache file (for the staleness
+            // check). Doing it to a watched `File` vehicle would re-trigger the
+            // watcher in an endless read→touch→event loop.
+            if vehicle.typ() != ProviderVehicleType::File {
+                fs::set_times(
+                    vehicle.path(),
+                    fs::FileTimes::new().set_accessed(now).set_modified(now),
+                )?;
+            }
             return Ok((proxies, true));
         }
 
@@ -181,9 +197,138 @@ where
 
     #[cfg(test)]
     pub async fn destroy(&mut self) {
-        if let Some(handle) = self.inner.write().await.thread_handle.take() {
-            handle.abort();
+        self.cancel_token.cancel();
+    }
+
+    /// Run one update cycle, invoking `on_update` when the content changed.
+    /// Shared by the polling loop and the file watcher so they can't diverge.
+    async fn run_update(
+        inner: Arc<RwLock<Inner>>,
+        vehicle: ThreadSafeProviderVehicle,
+        parser: Arc<P>,
+        on_update: Option<Arc<U>>,
+        name: &str,
+    ) {
+        let (elm, same) =
+            match Fetcher::<U, P>::update_inner(inner, vehicle, parser).await {
+                Ok(result) => result,
+                Err(e) => {
+                    warn!("{} update failed: {}", name, e);
+                    return;
+                }
+            };
+
+        if same {
+            trace!("fetcher {} no update", name);
+            return;
         }
+
+        if let Some(on_update) = on_update {
+            info!("fetcher {} updated", name);
+            on_update(elm).await;
+        }
+    }
+
+    /// Watch the provider's local file and reload its content on change.
+    ///
+    /// Watches the parent directory (not the file itself) so atomic-save
+    /// editors that replace the inode — vim, VS Code, `sed -i` — keep working,
+    /// filtering events down to the target file name. No-op for non-`File`
+    /// vehicles.
+    pub async fn start_watch(&self) -> anyhow::Result<()> {
+        use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
+
+        if self.vehicle_type() != ProviderVehicleType::File {
+            return Ok(());
+        }
+
+        let file_path = PathBuf::from(self.vehicle.path());
+        // Watch the parent dir so the watch survives inode replacement; fall
+        // back to the file itself if it has no parent.
+        let watch_dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| file_path.clone());
+        let watch_name = file_path.file_name().map(ToOwned::to_owned);
+
+        let inner = self.inner.clone();
+        let vehicle = self.vehicle.clone();
+        let parser = self.parser.clone();
+        let on_update = self.on_update.clone();
+        let name = self.name.clone();
+        let cancel_token = self.cancel_token.clone();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+
+        let mut watcher =
+            recommended_watcher(move |result: notify::Result<notify::Event>| {
+                let Ok(event) = result else { return };
+                // Accept any non-access event: macOS/Windows backends report
+                // ordinary writes as `Modify(Any)`/`Modify(Metadata)`, so a
+                // narrow filter would miss them. Over-triggering is harmless —
+                // a same-hash reload is a no-op and no longer touches the
+                // mtime.
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                // Filter to our file, but accept directory-scoped events that
+                // carry no path rather than miss a change.
+                if let Some(want) = &watch_name
+                    && !event.paths.is_empty()
+                    && !event.paths.iter().any(|p| p.file_name() == Some(want))
+                {
+                    return;
+                }
+                let _ = tx.try_send(());
+            })
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to create file watcher for {}: {}",
+                    file_path.display(),
+                    e
+                )
+            })?;
+
+        watcher
+            .watch(&watch_dir, RecursiveMode::NonRecursive)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to watch directory {}: {}",
+                    watch_dir.display(),
+                    e
+                )
+            })?;
+
+        tokio::spawn(async move {
+            // Keep the watcher alive in the task so events keep flowing.
+            let _watcher = watcher;
+
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => break,
+                    recv = rx.recv() => {
+                        if recv.is_none() {
+                            break;
+                        }
+                        // Debounce a burst of writes into a single reload.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        while rx.try_recv().is_ok() {}
+
+                        Fetcher::<U, P>::run_update(
+                            inner.clone(),
+                            vehicle.clone(),
+                            parser.clone(),
+                            on_update.clone(),
+                            &name,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        Ok(())
     }
 
     async fn pull_loop(
@@ -196,51 +341,30 @@ where
         let parser = self.parser.clone();
         let on_update = self.on_update.clone();
         let name = self.name.clone();
+        let cancel_token = self.cancel_token.clone();
         let fire_immediately = immediately_update;
 
-        let thread_handle = Some(tokio::spawn(async move {
+        tokio::spawn(async move {
+            let run = |()| {
+                Fetcher::<U, P>::run_update(
+                    inner.clone(),
+                    vehicle.clone(),
+                    parser.clone(),
+                    on_update.clone(),
+                    &name,
+                )
+            };
+
+            if fire_immediately {
+                run(()).await;
+            }
             loop {
-                let inner = inner.clone();
-                let vehicle = vehicle.clone();
-                let parser = parser.clone();
-                let name = name.clone();
-                let on_update = on_update.clone();
-                trace!("fetcher {} tick", &name);
-
-                let update = || async move {
-                    let (elm, same) =
-                        match Fetcher::<U, P>::update_inner(inner, vehicle, parser)
-                            .await
-                        {
-                            Ok((elm, same)) => (elm, same),
-                            Err(e) => {
-                                warn!("{} update failed: {}", &name, e);
-                                return;
-                            }
-                        };
-
-                    if same {
-                        trace!("fetcher {} no update", &name);
-                        return;
-                    }
-
-                    if let Some(on_update) = on_update {
-                        info!("fetcher {} updated", &name);
-                        on_update(elm).await;
-                    }
-                };
-
-                if fire_immediately {
-                    update().await;
-                    ticker.tick().await;
-                } else {
-                    ticker.tick().await;
-                    update().await;
+                tokio::select! {
+                    _ = cancel_token.cancelled() => break,
+                    _ = ticker.tick() => run(()).await,
                 }
             }
-        }));
-
-        self.inner.write().await.thread_handle = thread_handle;
+        });
     }
 }
 

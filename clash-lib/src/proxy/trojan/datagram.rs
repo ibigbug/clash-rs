@@ -1,18 +1,20 @@
 use std::{
-    io,
     net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     task::Poll,
 };
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use futures::{Future, Sink, Stream, pin_mut, ready};
 use tracing::{debug, trace};
 
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::AsyncReadExt;
 
 use crate::{
-    proxy::{AnyStream, datagram::UdpPacket},
+    proxy::{
+        AnyStream,
+        datagram::{StreamSendState, UdpPacket},
+    },
     session::{SocksAddr, SocksAddrType},
 };
 
@@ -23,9 +25,7 @@ pub struct OutboundDatagramTrojan {
     state: ReadState,
     read_buf: BytesMut,
 
-    written: Option<usize>,
-    flushed: bool,
-    pkt: Option<UdpPacket>,
+    send: StreamSendState,
 }
 
 impl OutboundDatagramTrojan {
@@ -37,9 +37,7 @@ impl OutboundDatagramTrojan {
             read_buf: BytesMut::new(),
             state: ReadState::Atyp,
 
-            written: None,
-            flushed: true,
-            pkt: None,
+            send: StreamSendState::Idle,
         }
     }
 }
@@ -51,92 +49,44 @@ impl Sink<UdpPacket> for OutboundDatagramTrojan {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        this.send.poll_send(Pin::new(&mut this.inner), cx)
     }
 
     fn start_send(
         self: std::pin::Pin<&mut Self>,
         item: UdpPacket,
     ) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
-        Ok(())
+        // Trojan UDP frame: addr | u16 len | CRLF | payload
+        let mut payload = BytesMut::new();
+        item.dst_addr.write_buf(&mut payload);
+        payload.put_u16(item.data.len() as u16);
+        payload.put_slice(b"\r\n");
+        payload.put_slice(&item.data);
+        trace!(
+            "queued trojan udp packet, frame len {}, data len {}",
+            payload.len(),
+            item.data.len()
+        );
+        self.get_mut().send.start(payload)
     }
 
     fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut inner,
-            ref mut pkt,
-            ref mut written,
-            ref mut flushed,
-            ..
-        } = *self;
-
-        let mut inner = Pin::new(inner);
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            let data = &pkt.data;
-
-            let mut payload = BytesMut::new();
-            pkt.dst_addr.write_buf(&mut payload);
-            payload.put_u16(data.len() as u16);
-            payload.put_slice(b"\r\n");
-            payload.put_slice(data);
-
-            if written.is_none() {
-                *written = Some(0);
-            }
-
-            while !payload.is_empty() {
-                let n = ready!(inner.as_mut().poll_write(cx, payload.as_ref()))?;
-                *written.as_mut().unwrap() += n;
-                payload.advance(n);
-
-                trace!(
-                    "written {} bytes to trojan stream, remaining {}, data len {}",
-                    n,
-                    payload.len(),
-                    data.len()
-                );
-            }
-
-            if !*flushed {
-                ready!(inner.as_mut().poll_flush(cx))?;
-                *flushed = true;
-            }
-            *written = None;
-            *pkt_container = None;
-
-            Poll::Ready(Ok(()))
-        } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(io::Error::other("no packet to send")))
-        }
+        let this = self.get_mut();
+        this.send.poll_send(Pin::new(&mut this.inner), cx)
     }
 
     fn poll_close(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        ready!(self.poll_flush(cx))?;
-        Poll::Ready(Ok(()))
+        // The sink owns the stream: shut it down so the server sees the
+        // association end instead of an idle connection.
+        let this = self.get_mut();
+        this.send.poll_close(Pin::new(&mut this.inner), cx)
     }
 }
 
@@ -384,5 +334,141 @@ impl Stream for OutboundDatagramTrojan {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+    use std::io;
+
+    struct ChunkedStream {
+        buf: Vec<u8>,
+        chunk_size: usize,
+    }
+
+    impl AsyncWrite for ChunkedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let to_write = std::cmp::min(buf.len(), self.chunk_size);
+            self.buf.extend_from_slice(&buf[..to_write]);
+            Poll::Ready(Ok(to_write))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for ChunkedStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl crate::proxy::ProxyStream for ChunkedStream {}
+
+    #[tokio::test]
+    async fn test_trojan_datagram_sink_partial_writes() {
+        let stream: AnyStream = Box::new(ChunkedStream {
+            buf: Vec::new(),
+            chunk_size: 3,
+        });
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let mut sink = OutboundDatagramTrojan::new(stream, remote_addr.clone());
+
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let payload = b"hello trojan udp payload with enough length";
+        let packet = UdpPacket {
+            data: payload.to_vec(),
+            src_addr: remote_addr.clone(),
+            dst_addr: dst_addr.clone(),
+            inbound_user: None,
+        };
+
+        sink.send(packet).await.expect("send must succeed");
+    }
+
+    #[tokio::test]
+    async fn test_trojan_datagram_roundtrip() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let mut client =
+            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
+        let mut server =
+            OutboundDatagramTrojan::new(Box::new(server_io), remote_addr.clone());
+
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let test_payload = b"roundtrip trojan udp packet data";
+        let packet = UdpPacket {
+            data: test_payload.to_vec(),
+            src_addr: remote_addr.clone(),
+            dst_addr: dst_addr.clone(),
+            inbound_user: None,
+        };
+
+        client.send(packet).await.expect("send should succeed");
+
+        let received = server.next().await.expect("should receive packet");
+        assert_eq!(received.data, test_payload);
+        assert_eq!(received.dst_addr, dst_addr);
+        assert_eq!(received.src_addr, remote_addr);
+    }
+
+    /// Closing the sink must shut the stream down, so the server sees the
+    /// association end rather than an idle connection.
+    #[tokio::test]
+    async fn test_trojan_datagram_close_shuts_stream_down() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let mut client =
+            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
+        let mut server =
+            OutboundDatagramTrojan::new(Box::new(server_io), remote_addr.clone());
+
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        client
+            .send(UdpPacket {
+                data: b"last".to_vec(),
+                src_addr: remote_addr.clone(),
+                dst_addr,
+                inbound_user: None,
+            })
+            .await
+            .unwrap();
+        client.close().await.expect("close must succeed");
+
+        let first = server.next().await.expect("packet sent before close");
+        assert_eq!(first.data, b"last");
+        let end =
+            tokio::time::timeout(std::time::Duration::from_secs(1), server.next())
+                .await
+                .expect("server must see EOF after the client closed the sink");
+        assert!(end.is_none());
     }
 }

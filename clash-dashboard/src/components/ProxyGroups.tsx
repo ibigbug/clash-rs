@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import type { Proxy } from '../lib/api';
+import { useI18n } from '../i18n';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
@@ -41,6 +42,7 @@ interface ProxyGroupsProps {
 }
 
 export function ProxyGroups({ mode }: ProxyGroupsProps) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const [testingGroups, setTestingGroups] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -115,7 +117,11 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   function toggleExpanded(name: string) {
     setExpanded((prev) => {
       const next = new Set(prev);
-      next.has(name) ? next.delete(name) : next.add(name);
+      if (next.has(name)) {
+        next.delete(name);
+      } else {
+        next.add(name);
+      }
       return next;
     });
   }
@@ -143,7 +149,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   }
 
   if (isLoading) {
-    return <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>Loading proxies…</div>;
+    return <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxyGroups.loadingProxies')}</div>;
   }
 
   if (mode === 'direct' || groups.length === 0) {
@@ -151,7 +157,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
       <div className="flex flex-col items-center gap-2 py-4 text-center">
         <div className="text-2xl">⚡️</div>
         <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-          {mode === 'direct' ? 'Direct mode — no proxy groups' : 'No groups for this mode'}
+          {mode === 'direct' ? t('proxyGroups.directModeEmpty') : t('proxyGroups.noGroupsForMode')}
         </div>
       </div>
     );
@@ -202,7 +208,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                     )}
                     {headerLatency !== undefined && (
                       <span className="text-[11px] font-mono flex-shrink-0" style={{ color: headerLatencyColor }}>
-                        {headerLatency === 0 ? 'Timeout' : `${headerLatency}ms`}
+                        {headerLatency === 0 ? t('common.timeout') : `${headerLatency}ms`}
                       </span>
                     )}
                   </div>
@@ -214,7 +220,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                       style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
                     >
                       <RefreshCw size={11} className={isTesting ? 'animate-spin' : ''} />
-                      {isTesting ? 'Testing…' : 'Test'}
+                      {isTesting ? t('proxyGroups.testing') : t('proxyGroups.test')}
                     </button>
                     {isExpanded
                       ? <ChevronUp size={15} style={{ color: 'var(--color-text-secondary)' }} />
@@ -227,7 +233,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                   <div className="px-4 pb-4 border-t pt-3" style={{ borderColor: 'var(--color-separator)' }}>
                     {!isSelector && (
                       <p className="text-[11px] mb-2.5" style={{ color: 'var(--color-text-tertiary)' }}>
-                        Auto-selected — click to force override
+                        {t('proxyGroups.autoSelectedHint')}
                       </p>
                     )}
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
@@ -257,7 +263,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                                 className="text-[10px] font-mono"
                                 style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                               >
-                                {latency === undefined ? '—' : latency === 0 ? 'Timeout' : `${latency}ms`}
+                                {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                               </span>
                             </div>
                           </>

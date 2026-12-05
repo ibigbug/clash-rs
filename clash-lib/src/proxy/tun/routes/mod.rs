@@ -18,12 +18,35 @@ mod linux;
 use linux::add_route;
 #[cfg(target_os = "linux")]
 pub use linux::maybe_routes_clean_up;
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(target_os = "freebsd")]
+use freebsd::add_route;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::ensure_tun_device;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::maybe_routes_clean_up;
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd"
+)))]
 mod other;
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd"
+)))]
 use other::add_route;
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd"
+)))]
 pub use other::maybe_routes_clean_up;
 
 use tracing::warn;
@@ -51,7 +74,7 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
                  interface"
             );
 
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             {
                 use ipnet::IpNet;
 
@@ -88,24 +111,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
                     add_route(&tun_iface, &r)?;
                 }
 
-                #[cfg(target_os = "windows")]
-                {
-                    // Set DNS server or DNS hijack won't work
-                    // We can't set name server to clash DNS listener address
-                    // because it may not be on standard port 53
-                    // Windows only support DNS server on port 53
-                    if cfg.dns_hijack {
-                        warn!(
-                            "DNS hijack is enabled, setting fake DNS servers for \
-                             the tun interface"
-                        );
-                        let name_server = vec!["1.1.1.1".parse().unwrap()];
-                        let _ = windows::set_dns_v4(&tun_iface, &name_server)
-                            .map_err(|e| {
-                                tracing::error!("failed to set dns due to:{}", e)
-                            });
-                    }
-                }
                 #[cfg(target_os = "macos")]
                 {
                     macos::maybe_add_default_route()?;
@@ -115,9 +120,29 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
             {
                 linux::setup_policy_routing(cfg, &tun_iface)?;
             }
+            #[cfg(target_os = "freebsd")]
+            {
+                freebsd::setup_policy_routing(cfg, &tun_iface)?;
+            }
         } else {
             for r in &cfg.routes {
                 add_route(&tun_iface, r)?;
+            }
+            // Even in partial mode we must push the clash process onto the
+            // bypass FIB so its own DIRECT outbounds don't loop back into the
+            // tun for the per-listed destinations (FreeBSD has no fwmark).
+            #[cfg(target_os = "freebsd")]
+            {
+                freebsd::setup_partial_fib(cfg, &tun_iface)?;
+            }
+        }
+
+        #[cfg(windows)]
+        if cfg.dns_hijack && windows::covers_ipv4_default(cfg) {
+            // The Windows resolver requires a DNS server on the TUN adapter.
+            let server = std::net::Ipv4Addr::new(1, 1, 1, 1);
+            if let Err(e) = windows::set_dns_v4(&tun_iface, &[server]) {
+                tracing::error!("failed to set TUN DNS server: {e}");
             }
         }
     }

@@ -11,13 +11,13 @@ use tracing::{debug, warn};
 use crate::{
     app::{
         dispatcher::{
-            BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-            ChainedStream, ChainedStreamWrapper,
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
+            InstrumentedDatagram, InstrumentedStream, InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
     },
     impl_default_connector,
-    proxy::transport::Transport,
+    proxy::transport::TransportLayer,
     session::Session,
 };
 
@@ -48,6 +48,54 @@ const STREAM_ID: u32 = 1;
 /// newline), matching how anytls-go serialises a single-entry scheme.
 const CLIENT_PADDING_SCHEME_MD5: &str = "47edb1f4ed8a99480bf416d178311f10";
 
+/// Default duplex buffer size (16KB). Can be overridden via
+/// `experimental.anytls-duplex-buffer-size` in config.
+pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
+/// Default relay buffer size (4KB). Can be overridden via
+/// `experimental.anytls-relay-buffer-size` in config.
+pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 4 * 1024;
+
+/// Global buffer size configuration. Uses AtomicUsize so it can be
+/// updated on config reload (unlike OnceLock which is set-once).
+static DUPLEX_BUFFER_SIZE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_DUPLEX_BUFFER_SIZE);
+static RELAY_BUFFER_SIZE_CONFIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_RELAY_BUFFER_SIZE);
+
+/// Set the global AnyTLS buffer sizes. Called during config loading.
+/// Validates sizes: `duplex` must be > 0, and `relay` must be in
+/// `1..=u16::MAX`.
+pub fn set_buffer_config(duplex: usize, relay: usize) {
+    let duplex = if duplex > 0 {
+        duplex
+    } else {
+        warn!(
+            "invalid AnyTLS duplex buffer size: {}, using default {}",
+            duplex, DEFAULT_DUPLEX_BUFFER_SIZE
+        );
+        DEFAULT_DUPLEX_BUFFER_SIZE
+    };
+    let relay = if (1..=u16::MAX as usize).contains(&relay) {
+        relay
+    } else {
+        warn!(
+            "invalid AnyTLS relay buffer size: {}, using default {}",
+            relay, DEFAULT_RELAY_BUFFER_SIZE
+        );
+        DEFAULT_RELAY_BUFFER_SIZE
+    };
+    DUPLEX_BUFFER_SIZE.store(duplex, std::sync::atomic::Ordering::Release);
+    RELAY_BUFFER_SIZE_CONFIG.store(relay, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn duplex_buffer_size() -> usize {
+    DUPLEX_BUFFER_SIZE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn relay_buffer_size() -> usize {
+    RELAY_BUFFER_SIZE_CONFIG.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct HandlerOptions {
     pub name: String,
     pub common_opts: HandlerCommonOptions,
@@ -55,8 +103,8 @@ pub struct HandlerOptions {
     pub port: u16,
     pub password: String,
     pub udp: bool,
-    pub tls: Option<Box<dyn Transport>>,
-    pub transport: Option<Box<dyn Transport>>,
+    pub tls: Option<TransportLayer>,
+    pub transport: Option<TransportLayer>,
 }
 
 pub struct Handler {
@@ -76,8 +124,6 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
-    const DUPLEX_BUFFER_SIZE: usize = 64 * 1024;
-    const RELAY_BUFFER_SIZE: usize = 16 * 1024;
     const UDP_OVER_TCP_V2_MAGIC_ADDR: &str = "sp.v2.udp-over-tcp.arpa";
 
     pub fn new(opts: HandlerOptions) -> Self {
@@ -93,13 +139,13 @@ impl Handler {
         sess: &Session,
     ) -> io::Result<AnyStream> {
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
-            tls_client.proxy_stream(s).await?
+            tls_client.wrap(s).await?
         } else {
             s
         };
 
         let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.proxy_stream(s).await?
+            transport.wrap(s).await?
         } else {
             s
         };
@@ -141,7 +187,7 @@ impl Handler {
         stream.flush().await?;
 
         let (mut remote_read, mut remote_write) = tokio::io::split(stream);
-        let (app_stream, relay_stream) = tokio::io::duplex(Self::DUPLEX_BUFFER_SIZE);
+        let (app_stream, relay_stream) = tokio::io::duplex(duplex_buffer_size());
         let (mut relay_read, mut relay_write) = tokio::io::split(relay_stream);
         let name_a = self.opts.name.clone();
         let name_b = self.opts.name.clone();
@@ -151,7 +197,7 @@ impl Handler {
         let cancel_b = cancel;
 
         tokio::spawn(async move {
-            let mut buf = vec![0u8; Self::RELAY_BUFFER_SIZE];
+            let mut buf = vec![0u8; relay_buffer_size()];
             loop {
                 tokio::select! {
                     biased;
@@ -292,21 +338,32 @@ impl Handler {
             ));
         }
 
-        writer.write_u8(command).await?;
-        writer.write_u32(stream_id).await?;
-        writer.write_u16(data.len() as u16).await?;
+        // Build the entire frame in a single buffer to minimize syscalls.
+        // Frame format: [cmd:1B][stream_id:4B][len:2B][data:NB]
+        // This reduces 4 write syscalls to 1, which is critical for
+        // high-throughput scenarios on resource-constrained devices.
+        let mut buf = BytesMut::with_capacity(7 + data.len());
+        buf.put_u8(command);
+        buf.put_u32(stream_id);
+        buf.put_u16(data.len() as u16);
         if !data.is_empty() {
-            writer.write_all(data).await?;
+            buf.put_slice(data);
         }
-        Ok(())
+        writer.write_all(&buf).await
     }
 
     async fn read_frame(
         reader: &mut (impl AsyncRead + Unpin),
     ) -> io::Result<(u8, u32, Vec<u8>)> {
-        let command = reader.read_u8().await?;
-        let stream_id = reader.read_u32().await?;
-        let data_len = reader.read_u16().await? as usize;
+        // Read the 7-byte header in one syscall instead of 3 separate
+        // reads (read_u8 + read_u32 + read_u16). This halves the number
+        // of read syscalls per frame, improving latency on slow links.
+        let mut header = [0u8; 7];
+        reader.read_exact(&mut header).await?;
+        let command = header[0];
+        let stream_id =
+            u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        let data_len = u16::from_be_bytes([header[5], header[6]]) as usize;
         let mut data = vec![0u8; data_len];
         if data_len > 0 {
             reader.read_exact(&mut data).await?;
@@ -344,7 +401,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedStream> {
+    ) -> io::Result<BoxedInstrumentedStream> {
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -366,7 +423,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedChainedDatagram> {
+    ) -> io::Result<BoxedInstrumentedDatagram> {
         let dialer = self.connector.read().await;
 
         if let Some(dialer) = dialer.as_ref() {
@@ -393,20 +450,19 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedChainedStream> {
+    ) -> io::Result<BoxedInstrumentedStream> {
         let stream = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
 
         let s = self.inner_proxy_stream(stream, sess).await?;
-        let chained = ChainedStreamWrapper::new(s);
+        let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -416,14 +472,13 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedChainedDatagram> {
+    ) -> io::Result<BoxedInstrumentedDatagram> {
         let stream = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
                 self.opts.port,
                 sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
                 sess.so_mark,
             )
             .await?;
@@ -444,7 +499,8 @@ impl OutboundHandler for Handler {
         stream.flush().await?;
 
         let datagram = OutboundDatagramAnytls::new(stream, sess.destination.clone());
-        let chained = crate::app::dispatcher::ChainedDatagramWrapper::new(datagram);
+        let chained =
+            crate::app::dispatcher::InstrumentedDatagramWrapper::new(datagram);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -490,7 +546,7 @@ mod tests {
     #[cfg(docker_test)]
     use crate::{
         proxy::{
-            transport,
+            transport::{self, TransportLayer},
             utils::test_utils::{
                 Suite,
                 config_helper::test_config_base_dir,
@@ -538,7 +594,7 @@ mod tests {
 }"#;
 
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
-        use crate::proxy::transport::TlsClient;
+        use crate::proxy::transport::{TlsClient, TransportLayer};
         Handler::new(HandlerOptions {
             name: "test".to_owned(),
             common_opts: Default::default(),
@@ -547,7 +603,7 @@ mod tests {
             password: "secret".to_owned(),
             udp,
             tls: if with_tls {
-                Some(Box::new(
+                Some(TransportLayer::Tls(
                     TlsClient::new(
                         true,
                         "example.org".to_owned(),
@@ -890,7 +946,7 @@ mod tests {
             port: 10002,
             password: "example".to_owned(),
             udp: true,
-            tls: Some(Box::new(tls)),
+            tls: Some(TransportLayer::Tls(tls)),
             transport: None,
         };
         let handler = Arc::new(Handler::new(opts));
@@ -898,126 +954,5 @@ mod tests {
             .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
             .await;
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
-    }
-}
-
-#[cfg(all(test, docker_test, throughput_test))]
-mod e2e {
-    use std::io::Write as _;
-
-    use crate::{
-        proxy::utils::test_utils::{
-            config_helper,
-            consts::*,
-            docker_runner::{
-                DockerTestRunner, DockerTestRunnerBuilder, RunAndCleanup,
-            },
-            docker_utils::{
-                alloc_port, clash_process_e2e_throughput, find_clash_rs_binary,
-            },
-        },
-        tests::initialize,
-    };
-
-    const CONTAINER_PORT: u16 = 10002;
-    const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
-
-    const ANYTLS_SERVER_CONFIG: &str = r#"{
-    "log": {"level": "info"},
-    "inbounds": [{
-        "type": "anytls",
-        "tag": "anytls-in",
-        "listen": "0.0.0.0",
-        "listen_port": 10002,
-        "users": [{"name": "user", "password": "example"}],
-        "padding_scheme": ["stop=0"],
-        "tls": {
-            "enabled": true,
-            "certificate_path": "/etc/ssl/v2ray/fullchain.pem",
-            "key_path": "/etc/ssl/v2ray/privkey.pem"
-        }
-    }],
-    "outbounds": [{"type": "direct", "tag": "direct"}]
-}"#;
-
-    async fn get_anytls_runner() -> anyhow::Result<DockerTestRunner> {
-        let test_config_dir = config_helper::test_config_base_dir();
-        let cert = test_config_dir.join("certs/example.org.pem");
-        let key = test_config_dir.join("certs/example.org-key.pem");
-
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(ANYTLS_SERVER_CONFIG.as_bytes())?;
-
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_SINGBOX)
-            .cmd(&["run", "-c", "/etc/sing-box/config.json"])
-            .no_port()
-            .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/sing-box/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
-            ])
-            .build()
-            .await?;
-        drop(tmp);
-        Ok(runner)
-    }
-
-    #[tokio::test]
-    async fn e2e_throughput_anytls_tls() -> anyhow::Result<()> {
-        initialize();
-        let socks_port = alloc_port();
-        let echo_port = alloc_port();
-
-        let container = get_anytls_runner().await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
-        let gateway_ip = container.docker_gateway_ip();
-
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let config = format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: global
-log-level: error
-proxies:
-  - name: proxy
-    type: anytls
-    server: {server}
-    port: {port}
-    password: example
-    skip-cert-verify: true
-    sni: example.org
-    udp: false
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
-        );
-        let binary = find_clash_rs_binary();
-
-        container
-            .run_and_cleanup(async move {
-                clash_process_e2e_throughput(
-                    &binary,
-                    &config,
-                    "anytls-tls",
-                    socks_port,
-                    echo_port,
-                    gateway_ip,
-                    E2E_PAYLOAD_BYTES,
-                )
-                .await
-                .map(|_| ())
-            })
-            .await
     }
 }

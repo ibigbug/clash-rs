@@ -3,10 +3,13 @@ mod statistics_manager;
 mod tracked;
 
 pub use dispatcher_impl::Dispatcher;
-pub use statistics_manager::Manager as StatisticsManager;
+pub use statistics_manager::{
+    ClosedFlowInfo, DEFAULT_CLOSED_FLOWS_CAP, Manager as StatisticsManager,
+    MemLimitMode, set_closed_flows_cap,
+};
 pub use tracked::{
-    BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-    ChainedDatagramWrapper, ChainedStream, ChainedStreamWrapper, TrackedStream,
+    BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedDatagram,
+    InstrumentedDatagramWrapper, InstrumentedStream, InstrumentedStreamWrapper,
 };
 
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]

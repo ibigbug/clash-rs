@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use axum::{
     Json, Router,
@@ -13,14 +16,13 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::{
-    GlobalState,
+    ConfigCommand, GlobalState, RuntimeComponents,
     app::{
         api::AppState,
-        dispatcher,
-        dns::{ThreadSafeDNSResolver, config::DNSListenAddr},
-        inbound::manager::{InboundEndpoint, InboundManager, Ports},
+        inbound::manager::{InboundEndpoint, Ports},
+        logging,
     },
-    config::{def, internal::config::BindAddress},
+    config::{def, internal::config::BindAddress, safe_paths::SafePaths},
 };
 
 #[derive(Serialize)]
@@ -39,21 +41,13 @@ struct DnsListenInfo {
 
 #[derive(Clone)]
 struct ConfigState {
-    inbound_manager: Arc<InboundManager>,
-    dispatcher: Arc<dispatcher::Dispatcher>,
+    components: Arc<RwLock<Arc<RuntimeComponents>>>,
     global_state: Arc<Mutex<GlobalState>>,
-    dns_resolver: ThreadSafeDNSResolver,
-    dns_listen_addr: DNSListenAddr,
-    dns_enabled: bool,
 }
 
 pub fn routes(
-    inbound_manager: Arc<InboundManager>,
-    dispatcher: Arc<dispatcher::Dispatcher>,
+    components: Arc<RwLock<Arc<RuntimeComponents>>>,
     global_state: Arc<Mutex<GlobalState>>,
-    dns_resolver: ThreadSafeDNSResolver,
-    dns_listen_addr: DNSListenAddr,
-    dns_enabled: bool,
 ) -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -61,22 +55,43 @@ pub fn routes(
             get(get_configs).put(update_configs).patch(patch_configs),
         )
         .with_state(ConfigState {
-            inbound_manager,
-            dispatcher,
+            components,
             global_state,
-            dns_resolver,
-            dns_listen_addr,
-            dns_enabled,
         })
 }
 
-async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
-    let run_mode = state.dispatcher.get_mode().await;
-    let log_level = {
-        let global_state = state.global_state.lock().await;
-        global_state.log_level
+pub fn geo_routes(global_state: Arc<Mutex<GlobalState>>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/configs/geo", axum::routing::post(update_geo))
+        .route("/upgrade/geo", axum::routing::post(update_geo))
+        .with_state(global_state)
+}
+
+async fn update_geo(
+    State(global): State<Arc<Mutex<GlobalState>>>,
+) -> impl IntoResponse {
+    let tx = global.lock().await.reload_tx.clone();
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let result = if tx.send(ConfigCommand::UpdateGeo(done)).await.is_ok() {
+        wait.await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
+    } else {
+        Err(anyhow::anyhow!("could not signal GeoData update"))
     };
-    let inbound_manager = state.inbound_manager.clone();
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": format!("{e:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
+    let components = state.components.read().unwrap().clone();
+    let run_mode = components.dispatcher.get_mode().await;
+    let inbound_manager = components.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;
     let allow_lan = inbound_manager.get_allow_lan().await;
@@ -108,8 +123,8 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
         None
     };
 
-    let dns_listen = if state.dns_enabled {
-        let addr = &state.dns_listen_addr;
+    let dns_listen = if components.dns_enabled {
+        let addr = &components.dns_listen;
         Some(DnsListenInfo {
             udp: addr.udp.map(|a| a.to_string()),
             tcp: addr.tcp.map(|a| a.to_string()),
@@ -129,8 +144,12 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
         mixed_port: ports.mixed_port,
         bind_address: Some(bind_address),
         mode: Some(run_mode),
-        log_level: Some(log_level),
-        ipv6: Some(state.dns_resolver.ipv6()),
+        log_level: Some(logging::effective_log_level()),
+        ipv6: Some(components.dns_resolver.ipv6()),
+        unified_delay: components
+            .outbound_manager
+            .unified_delay()
+            .load(std::sync::atomic::Ordering::Relaxed),
         allow_lan: Some(allow_lan),
         listeners: Some(listeners),
         lan_ips,
@@ -166,25 +185,35 @@ async fn update_configs(
 
         // Non-empty explicit path: validate and reload from that file.
         (Some(p), None) if !p.is_empty() => {
-            let mut path = p.to_string();
-            if !PathBuf::from(&path).is_absolute() {
-                path = PathBuf::from(&cwd).join(path).to_string_lossy().to_string();
-            }
-            if !PathBuf::from(&path).exists() {
+            let path = if let Some(root) = SafePaths::current() {
+                match root.asset_path(Path::new(p)) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        return (StatusCode::BAD_REQUEST, err.to_string())
+                            .into_response();
+                    }
+                }
+            } else if Path::new(p).is_absolute() {
+                return (StatusCode::BAD_REQUEST, "config path must be relative")
+                    .into_response();
+            } else {
+                Path::new(&cwd).join(p)
+            };
+            if !path.exists() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("config file {path} not found"),
+                    format!("config file {} not found", path.display()),
                 )
                     .into_response();
             }
-            if PathBuf::from(&path).is_dir() {
+            if path.is_dir() {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("config path {path} is a directory"),
+                    format!("config path {} is a directory", path.display()),
                 )
                     .into_response();
             }
-            crate::Config::File(path)
+            crate::Config::File(path.to_string_lossy().into_owned())
         }
 
         // Empty path or no path: reload from the startup config file.
@@ -198,9 +227,17 @@ async fn update_configs(
     };
 
     let (done, wait) = tokio::sync::oneshot::channel();
-    match reload_tx.send((cfg, done)).await {
+    match reload_tx
+        .send(ConfigCommand::Reload(Box::new(cfg), done))
+        .await
+    {
         Ok(_) => match wait.await {
-            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Err(e)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message": e.to_string()})),
+            )
+                .into_response(),
             Err(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config reload did not complete",
@@ -218,15 +255,21 @@ async fn update_configs(
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct GetConfigResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     socks_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     redir_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tproxy_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mixed_port: Option<u16>,
     bind_address: Option<String>,
     mode: Option<def::RunMode>,
     log_level: Option<def::LogLevel>,
     ipv6: Option<bool>,
+    unified_delay: bool,
     allow_lan: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     listeners: Option<Vec<InboundEndpoint>>,
@@ -248,6 +291,7 @@ struct PatchConfigRequest {
     mode: Option<def::RunMode>,
     log_level: Option<def::LogLevel>,
     ipv6: Option<bool>,
+    unified_delay: Option<bool>,
     allow_lan: Option<bool>,
 }
 
@@ -266,22 +310,29 @@ async fn patch_configs(
     State(state): State<ConfigState>,
     Json(payload): Json<PatchConfigRequest>,
 ) -> impl IntoResponse {
-    let inbound_manager = state.inbound_manager.clone();
+    let components = state.components.read().unwrap().clone();
+    let inbound_manager = components.inbound_manager.clone();
     let mut need_restart = false;
-    if let Some(bind_address) = payload.bind_address.clone() {
-        match bind_address.parse::<BindAddress>() {
-            Ok(bind_address) => {
-                inbound_manager.set_bind_address(bind_address).await;
-                need_restart = true;
-            }
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid bind address: {bind_address}"),
-                )
-                    .into_response();
-            }
-        }
+    let bind_address = if let Some(addr) = &payload.bind_address {
+        let Ok(bind_address) = addr.parse::<BindAddress>() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid bind address: {addr}"),
+            )
+                .into_response();
+        };
+        Some(bind_address)
+    } else {
+        None
+    };
+    if let Some(level) = payload.log_level
+        && let Err(e) = logging::set_log_level(level)
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
+    }
+    if let Some(bind_address) = bind_address {
+        inbound_manager.set_bind_address(bind_address).await;
+        need_restart = true;
     }
 
     if payload.rebuild_listeners() {
@@ -300,31 +351,29 @@ async fn patch_configs(
         && allow_lan != inbound_manager.get_allow_lan().await
     {
         inbound_manager.set_allow_lan(allow_lan).await;
-        // TODO: can be done with AtomicBool in each inbound manager, but requires
-        // more changes
+        // TODO: can be done with AtomicBool in each inbound manager, but
+        // requires more changes
         need_restart = true;
     }
 
     // Apply mode change before restarting listeners so that new connections
     // established after the restart immediately use the updated mode.
     if let Some(mode) = payload.mode {
-        state.dispatcher.set_mode(mode).await;
+        components.dispatcher.set_mode(mode).await;
     }
 
     if need_restart {
         let _ = inbound_manager.restart().await;
     }
 
-    if let Some(ipv6) = payload.ipv6 {
-        state.dns_resolver.set_ipv6(ipv6);
+    if let Some(unified) = payload.unified_delay {
+        components
+            .outbound_manager
+            .unified_delay()
+            .store(unified, std::sync::atomic::Ordering::Relaxed);
     }
-
-    // Only lock global_state for the small section that actually needs it.
-    // Holding it across inbound_manager.restart() (which can be slow) was
-    // blocking concurrent GET /configs requests unnecessarily.
-    if let Some(log_level) = payload.log_level {
-        let mut global_state = state.global_state.lock().await;
-        global_state.log_level = log_level;
+    if let Some(ipv6) = payload.ipv6 {
+        components.dns_resolver.set_ipv6(ipv6);
     }
 
     (
