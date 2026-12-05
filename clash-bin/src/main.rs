@@ -321,6 +321,7 @@ fn main() -> anyhow::Result<()> {
             #[cfg(windows)]
             controller_pipe_sddl: pipe_sddl_override(cli.controller_pipe_sddl),
             compatibility: cli.compatibility,
+            standalone: true,
         },
     )
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;

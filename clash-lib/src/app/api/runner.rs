@@ -122,6 +122,7 @@ impl Runner for ApiRunner {
                 .route("/version", get(handlers::version::handle))
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
+                .route("/upgrade", post(handlers::upgrade::handle))
                 .merge(handlers::config::geo_routes(global_state.clone()))
                 .nest("/ws", websocket::routes(app_state.clone()))
                 .nest(

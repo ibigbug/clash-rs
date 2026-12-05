@@ -95,6 +95,17 @@ pub struct StartupOverrides {
     #[cfg(windows)]
     pub controller_pipe_sddl: Option<String>,
     pub compatibility: bool,
+    /// The process is the clash-rs binary itself rather than an application
+    /// that embeds the library. Only then may `/restart` and `/upgrade`
+    /// re-run or replace the executable.
+    pub standalone: bool,
+}
+
+static STANDALONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_standalone() -> bool {
+    STANDALONE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl StartupOverrides {
@@ -216,6 +227,10 @@ pub fn start_scaffold_with_overrides(
     opts: Options,
     overrides: StartupOverrides,
 ) -> Result<()> {
+    #[cfg(windows)]
+    app::api::handlers::restart::wait_for_previous_process();
+    STANDALONE.store(overrides.standalone, std::sync::atomic::Ordering::Relaxed);
+
     let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
         TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -967,6 +982,7 @@ mod tests {
             #[cfg(windows)]
             controller_pipe_sddl: None,
             compatibility: true,
+            standalone: false,
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");
