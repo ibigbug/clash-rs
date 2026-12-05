@@ -514,8 +514,11 @@ async fn start_with_overrides(
             {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
+                    // Shutting down meanwhile: no TUN to bring back.
                     #[cfg(feature = "tun")]
-                    tun_reload.bootstrap_failed().await;
+                    if !reload_token.is_cancelled() {
+                        tun_reload.bootstrap_failed().await;
+                    }
                     error!("failed to reload config: {}", e);
                     let _ = done.send(Err(e));
                     continue;
@@ -546,12 +549,25 @@ async fn start_with_overrides(
                 new_components.stop_on_failed_activation(activation).await
             {
                 #[cfg(feature = "tun")]
-                previous_tun
-                    .activation_failed(&new_components.tun_runner)
-                    .await;
+                if reload_token.is_cancelled() {
+                    new_components.tun_runner.stop().await;
+                } else {
+                    previous_tun
+                        .activation_failed(&new_components.tun_runner)
+                        .await;
+                }
                 error!("failed to activate reloaded config: {e}");
                 let _ = done.send(Err(e));
                 continue;
+            }
+            // Shutting down while the new TUN started: stop it rather than
+            // switch over.
+            if reload_token.is_cancelled() {
+                #[cfg(feature = "tun")]
+                new_components.tun_runner.stop().await;
+                new_components.stop_listeners().await;
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
             }
             old_components.stop_listeners().await;
             new_components.apply_runtime_settings().await;
