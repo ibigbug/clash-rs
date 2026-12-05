@@ -220,10 +220,8 @@ impl Handler {
         self.dns_checked.call_once(|| {
             tracing::warn!(
                 "Naive could not pin server {} to an address resolved by Clash; \
-                 Cronet will resolve the name itself and may receive a fake IP \
-                 under TUN + fake-ip. Configure dns.proxy-server-nameserver or add \
-                 {} to dns.fake-ip-filter.",
-                self.opts.server,
+                 Cronet will resolve the name itself. Configure \
+                 dns.proxy-server-nameserver to select the resolver for this node.",
                 self.opts.server
             );
         });
@@ -232,7 +230,7 @@ impl Handler {
 
 /// Resolve `server` once into a `HostResolverRules` rule.
 ///
-/// IP literals, failed lookups, and fake-IP answers produce `None`.
+/// IP literals, failed lookups, and empty answers produce `None`.
 async fn resolve_server_rule(
     server: &str,
     resolver: &ThreadSafeDNSResolver,
@@ -246,18 +244,11 @@ async fn resolve_server_rule(
         .await
         .ok()?
         .ok()?;
+    // Upstream DNS owns these answers. The socket policy affects dialing,
+    // including through another TUN, but does not invalidate a DNS answer.
     // A pinned IPv6 address has no Happy Eyeballs fallback.
-    let ip = ips
-        .iter()
-        .find(|ip| ip.is_ipv4())
-        .or_else(|| ips.first())?
-        .to_owned();
-
-    if resolver.is_fake_ip(ip).await {
-        return None;
-    }
-
-    Some(host_resolver_rule(server, ip))
+    let ip = ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first())?;
+    Some(host_resolver_rule(server, *ip))
 }
 
 fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
@@ -568,7 +559,6 @@ mod dns_tests {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
             .returning(|_, _| Ok(vec!["203.0.113.7".parse().unwrap()]));
-        mock.expect_is_fake_ip().returning(|_| false);
 
         let opts = handler("proxy.example").wind_opts(&resolver(mock)).await;
         assert_eq!(
@@ -636,7 +626,6 @@ mod dns_tests {
                 "203.0.113.7".parse().unwrap(),
             ])
         });
-        mock.expect_is_fake_ip().returning(|_| false);
 
         let rule = resolve_server_rule(
             "proxy.example",
@@ -653,7 +642,6 @@ mod dns_tests {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
             .returning(|_, _| Ok(vec!["2001:db8::7".parse().unwrap()]));
-        mock.expect_is_fake_ip().returning(|_| false);
 
         let rule = resolve_server_rule(
             "proxy.example",
@@ -666,21 +654,36 @@ mod dns_tests {
     }
 
     #[tokio::test]
-    async fn fake_ip_is_not_pinned() {
+    async fn fake_ipv4_only_answer_is_pinned() {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
+            .withf(|_, enhanced| !enhanced)
             .returning(|_, _| Ok(vec!["198.18.0.7".parse().unwrap()]));
-        mock.expect_is_fake_ip().returning(|_| true);
 
-        assert!(
-            resolve_server_rule(
-                "proxy.example",
-                &resolver(mock),
-                Duration::from_secs(1),
-            )
-            .await
-            .is_none()
-        );
+        let rule = resolve_server_rule(
+            "proxy.example",
+            &resolver(mock),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(rule.as_deref(), Some("MAP proxy.example 198.18.0.7"));
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_answer_is_pinned_over_ipv6() {
+        let mut mock = MockClashResolver::new();
+        let fake = "198.18.0.7".parse().unwrap();
+        let real = "2001:db8::7".parse().unwrap();
+        mock.expect_resolve_all()
+            .returning(move |_, _| Ok(vec![real, fake]));
+
+        let rule = resolve_server_rule(
+            "proxy.example",
+            &resolver(mock),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(rule.as_deref(), Some("MAP proxy.example 198.18.0.7"));
     }
 
     #[tokio::test]

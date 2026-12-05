@@ -133,6 +133,51 @@ async fn check_timeout(udp: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[tokio::test]
+#[cfg_attr(
+    not(all(feature = "naive-static", not(feature = "naive-dynamic"))),
+    ignore = "set CLASH_NAIVE_CRONET_LIB to an absolute path for dynamic builds"
+)]
+async fn upstream_dns_pin_is_independent_of_socket_policy() -> Result<()> {
+    use crate::app::dns::MockClashResolver;
+    let (_listener, _tls, handler) = fixture_for("proxy.test").await?;
+    let mut mock = MockClashResolver::new();
+    mock.expect_resolve_all()
+        .withf(|_, enhanced| !enhanced)
+        .returning(|_, _| Ok(vec!["2001:db8::7".parse()?, "198.18.0.7".parse()?]));
+    let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+    let bound = |name: &str, index| {
+        Some(SocketPolicy {
+            interface: Some(wind_naive::SocketInterface {
+                name: name.into(),
+                index,
+            }),
+            so_mark: None,
+        })
+    };
+    // Engine creation installs the rule before any socket is opened.
+    for policy in [
+        None,
+        bound("eth0", 2),
+        bound("tun0", 3),
+        #[cfg(target_os = "linux")]
+        Some(SocketPolicy {
+            interface: None,
+            so_mark: Some(1),
+        }),
+    ] {
+        let engine = handler
+            .cached_engine(&EngineCell::default(), policy, &resolver)
+            .await?;
+        assert_eq!(
+            engine.resolver_rule.as_deref(),
+            Some("MAP proxy.test 198.18.0.7")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(
     not(all(feature = "naive-static", not(feature = "naive-dynamic"))),
@@ -183,7 +228,6 @@ async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<
                 answers.next().context("unexpected DNS lookup")?.parse()?,
             ])
         });
-        mock.expect_is_fake_ip().returning(|_| false);
         let resolver: ThreadSafeDNSResolver = Arc::new(mock);
         let session = Session {
             destination: SocksAddr::Ip("127.0.0.1:80".parse()?),
