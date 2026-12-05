@@ -3,11 +3,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex, RwLock},
 };
 
-use axum::{
-    Router, middleware,
-    response::Redirect,
-    routing::{get, post},
-};
+use axum::{Router, middleware, response::Redirect, routing::get};
 use http::{Method, header};
 use tokio::sync::{Mutex, broadcast::Sender};
 use tower::ServiceBuilder;
@@ -121,7 +117,7 @@ impl Runner for ApiRunner {
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
                 .route("/memory", get(handlers::memory::handle))
-                .route("/restart", post(handlers::restart::handle))
+                .merge(handlers::restart::routes(global_state.clone()))
                 .merge(handlers::config::geo_routes(global_state.clone()))
                 .nest("/ws", websocket::routes(app_state.clone()))
                 .nest(

@@ -90,14 +90,34 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
-/// Open (or create and set up) the TUN device configured in `cfg`.
+/// Open (or create and set up) the TUN device configured in `cfg`. The flag
+/// is set when the device was created and set up here, so its routes are ours
+/// to remove once it is closed.
 pub(super) async fn open_device(
     cfg: &TunConfig,
-) -> Result<tun_rs::AsyncDevice, Error> {
+) -> Result<(tun_rs::AsyncDevice, bool), Error> {
     match DeviceSource::parse(&cfg.device_id)? {
-        DeviceSource::Fd(fd) => open_fd(fd),
+        DeviceSource::Fd(fd) => open_fd(fd).map(|d| (d, false)),
         DeviceSource::Named(dev) => open_named(cfg, &dev).await,
     }
+}
+
+/// Wait (a bounded time) until the interface `cfg` names is gone.
+#[cfg(windows)]
+pub(super) fn wait_until_removed(cfg: &TunConfig) {
+    const ATTEMPTS: u32 = 50;
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
+        return;
+    };
+    for _ in 0..ATTEMPTS {
+        if !desktop::interface_exists(&dev.name).unwrap_or_default() {
+            return;
+        }
+        std::thread::sleep(INTERVAL);
+    }
+    tracing::warn!("tun device {} still present after closing it", dev.name);
 }
 
 #[cfg(unix)]
@@ -119,7 +139,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
 async fn open_named(
     _cfg: &TunConfig,
     _dev: &NamedDevice,
-) -> Result<tun_rs::AsyncDevice, Error> {
+) -> Result<(tun_rs::AsyncDevice, bool), Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -146,14 +166,14 @@ mod desktop {
     pub(super) async fn open_named(
         cfg: &TunConfig,
         dev: &NamedDevice,
-    ) -> Result<tun_rs::AsyncDevice, Error> {
+    ) -> Result<(tun_rs::AsyncDevice, bool), Error> {
         let name = dev.name.as_str();
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
             let device = builder(cfg, dev, false).build_async()?;
             info!("skipping route setup for existing tun {}", name);
-            return Ok(device);
+            return Ok((device, false));
         }
 
         info!("tun device {} does not exist, creating.", name);
@@ -165,7 +185,7 @@ mod desktop {
         info!("setting up routes for tun {}", name);
         maybe_add_routes(cfg, name)?;
         created.keep();
-        Ok(device)
+        Ok((device, true))
     }
 
     /// Linux: create the interface with TUN offload (IFF_VNET_HDR,
@@ -241,7 +261,7 @@ mod desktop {
         builder
     }
 
-    fn interface_exists(name: &str) -> Result<bool, String> {
+    pub(super) fn interface_exists(name: &str) -> Result<bool, String> {
         NetworkInterface::show()
             .map(|ifs| ifs.iter().any(|i| i.name == name))
             .map_err(|e| e.to_string())

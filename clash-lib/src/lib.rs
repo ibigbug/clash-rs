@@ -95,6 +95,9 @@ pub struct StartupOverrides {
     #[cfg(windows)]
     pub controller_pipe_sddl: Option<String>,
     pub compatibility: bool,
+    /// Also shut down cleanly on SIGTERM (Unix). Off by default: a host
+    /// process embedding the library may rely on its default action.
+    pub handle_sigterm: bool,
 }
 
 impl StartupOverrides {
@@ -192,6 +195,8 @@ pub struct GlobalState {
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
+    /// Asks the main loop to shut down and start the process again.
+    restart: Arc<tokio::sync::Notify>,
 }
 
 /// Directory the process was launched from, if it has since moved elsewhere.
@@ -394,6 +399,8 @@ async fn start_with_overrides(
         create_components(cwd.clone(), cache_name, config, None).await?;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let handle_sigterm = overrides.handle_sigterm;
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         #[cfg(feature = "tun")]
@@ -402,6 +409,7 @@ async fn start_with_overrides(
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
+        restart: restart.clone(),
     }));
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
@@ -432,12 +440,23 @@ async fn start_with_overrides(
     shared_components.read().unwrap().start_all();
 
     let cwd_clone = cwd.clone();
+    let final_components = shared_components.clone();
 
     let reload_token = shutdown_token.child_token();
-    tokio::spawn(async move {
+    let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
-        // Listen for config reload signal and reload config
-        while let Some(command) = reload_rx.recv().await {
+        // Listen for config reload signal and reload config. A reload under
+        // way is finished before shutting down, so that the components
+        // left running are the ones stopped.
+        loop {
+            let command = tokio::select! {
+                biased;
+                () = reload_token.cancelled() => break,
+                command = reload_rx.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+            };
             let (config, done) = match command {
                 ConfigCommand::Reload(config, done) => (*config, done),
                 ConfigCommand::UpdateGeo(done) => {
@@ -522,12 +541,53 @@ async fn start_with_overrides(
         Ok::<(), Error>(())
     });
 
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => { result.map_err(Error::Io)?; }
-        _ = shutdown_token.cancelled() => {}
+    let sigterm = async {
+        #[cfg(unix)]
+        if handle_sigterm {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                    return;
+                }
+                Err(e) => warn!("cannot handle SIGTERM: {e}"),
+            }
+        }
+        let _ = handle_sigterm;
+        std::future::pending::<()>().await
+    };
+    let mut restarting = false;
+    let result = tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
+        () = sigterm => Ok(()),
+        () = shutdown_token.cancelled() => Ok(()),
+        () = restart.notified() => {
+            restarting = true;
+            Ok(())
+        }
+    };
+
+    info!("shutting down");
+    // Stops the API server and the reload loop.
+    shutdown_token.cancel();
+    let stop = async {
+        let _ = reload_task.await;
+        let components = final_components.read().unwrap().clone();
+        components.stop_all().await;
+    };
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, stop).await.is_err() {
+        warn!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}, exiting anyway");
     }
-    Ok(())
+    if restarting {
+        let e = app::api::exec_self();
+        error!("failed to restart: {e}");
+        return Err(Error::Io(e));
+    }
+    result
 }
+
+/// How long shutting down may take before the process exits regardless.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,
@@ -967,6 +1027,7 @@ mod tests {
             #[cfg(windows)]
             controller_pipe_sddl: None,
             compatibility: true,
+            ..Default::default()
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");

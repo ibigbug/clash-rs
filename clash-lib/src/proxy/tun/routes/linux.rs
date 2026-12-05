@@ -110,6 +110,9 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
     }
 
     if device.is_some() {
+        for family in ["-4", "-6"] {
+            remove_stale_rules(family, &table);
+        }
         for (i, entry) in entries.iter().enumerate() {
             if let Err(error) = entry.change("add") {
                 for applied in entries[..i].iter().rev() {
@@ -130,6 +133,103 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+/// Remove the rules a previous run could not (it crashed or was killed), so
+/// they do not pile up: every rule looking up our table, and the
+/// `suppress_prefixlength` rule installed right next to them. A
+/// `suppress_prefixlength` rule elsewhere may belong to another program
+/// (wg-quick adds the same one) and is left alone.
+fn remove_stale_rules(family: &str, table: &str) {
+    let Ok(output) = std::process::Command::new("ip")
+        .args([family, "rule", "show"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    for (pref, table) in stale_rules(&String::from_utf8_lossy(&output.stdout), table)
+    {
+        let pref = pref.to_string();
+        let mut args = vec![family, "rule", "del", "pref", &pref, "table", table];
+        if table == "main" {
+            args.extend(["suppress_prefixlength", "0"]);
+        }
+        warn!("removing stale TUN rule: ip {}", args.join(" "));
+        match std::process::Command::new("ip").args(&args).output() {
+            Ok(output) if !output.status.success() => warn!(
+                "failed to remove stale TUN rule: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Ok(_) => {}
+            Err(e) => warn!("failed to remove stale TUN rule: {e}"),
+        }
+    }
+}
+
+/// From `ip rule show` output, the rules [`remove_stale_rules`] removes: their
+/// preference and the table they look up (`main` for `suppress_prefixlength`).
+fn stale_rules<'a>(rules: &str, table: &'a str) -> Vec<(u32, &'a str)> {
+    const MAIN: [&str; 6] = [
+        "from",
+        "all",
+        "lookup",
+        "main",
+        "suppress_prefixlength",
+        "0",
+    ];
+    let rules: Vec<(u32, Vec<&str>)> = rules
+        .lines()
+        .filter_map(|line| {
+            let (pref, rule) = line.split_once(':')?;
+            Some((pref.trim().parse().ok()?, rule.split_whitespace().collect()))
+        })
+        .collect();
+    let ours = |rule: &[&str]| rule.windows(2).any(|w| w == ["lookup", table]);
+    let ours_at = |pref: u32| rules.iter().any(|(p, r)| *p == pref && ours(r));
+    rules
+        .iter()
+        .filter_map(|(pref, rule)| {
+            if ours(rule) {
+                Some((*pref, table))
+            } else if *rule == MAIN
+                && (pref.checked_add(1).is_some_and(ours_at)
+                    || pref.checked_sub(1).is_some_and(ours_at))
+            {
+                Some((*pref, "main"))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn finds_stale_rules() {
+    let rules = "0:\tfrom all lookup local
+32757:\tfrom all lookup main suppress_prefixlength 0
+32760:\tfrom all dport 53 lookup 2468
+32761:\tfrom all lookup main suppress_prefixlength 0
+32762:\tnot from all fwmark 0xd3d lookup 2468
+32763:\tfrom all lookup 24680
+32766:\tfrom all lookup main
+32767:\tfrom all lookup default
+";
+    assert_eq!(
+        stale_rules(rules, "2468"),
+        [(32760, "2468"), (32761, "main"), (32762, "2468")]
+    );
+    // Only a suppress_prefixlength rule: nothing tells it is ours.
+    assert!(
+        stale_rules(
+            "32765:\tfrom all lookup main suppress_prefixlength 0\n",
+            "2468"
+        )
+        .is_empty()
+    );
 }
 
 pub fn setup_policy_routing(
@@ -213,5 +313,46 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         ..Default::default()
     };
     assert!(maybe_routes_clean_up(&cfg).is_err());
+    assert_eq!(ip_rule(&["show"]), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn setup_replaces_rules_left_by_a_crash() {
+    let ip_rule = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(["-4", "rule"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = ip_rule(&["show"]);
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23458,
+        so_mark: Some(1234.into()),
+        dns_hijack: true,
+        ..Default::default()
+    };
+    let iface = crate::app::net::get_interface_by_name("lo").unwrap();
+    // A run that exited without cleaning up.
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let _ = std::process::Command::new("ip")
+        .args(["-4", "route", "del", "default", "table", "23458"])
+        .output();
+    let after_one = ip_rule(&["show"]);
+
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let rules = ip_rule(&["show"]);
+    assert_eq!(rules.lines().count(), after_one.lines().count(), "{rules}");
+    maybe_routes_clean_up(&cfg).unwrap();
     assert_eq!(ip_rule(&["show"]), before);
 }

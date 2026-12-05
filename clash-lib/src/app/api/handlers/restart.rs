@@ -1,68 +1,79 @@
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use std::sync::Arc;
 
-use axum::{Json, response::IntoResponse};
+use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use serde_json::Map;
+use tokio::sync::Mutex;
 
-pub async fn handle() -> impl IntoResponse {
-    match std::env::current_exe() {
-        Ok(exec) => {
-            let mut map = Map::new();
-            map.insert("status".to_owned(), "ok".into());
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+use crate::{GlobalState, app::api::AppState};
 
-                // The arguments may contain paths relative to the launch
-                // directory. It can be gone or inaccessible by now, which does
-                // not matter if they are all absolute.
-                let working_dir = std::env::current_dir();
-                if let Some(dir) = crate::LAUNCH_DIR.get()
-                    && let Err(e) = std::env::set_current_dir(dir)
-                {
-                    tracing::warn!("cannot return to {}: {e}", dir.display());
-                }
+pub fn routes(global_state: Arc<Mutex<GlobalState>>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/restart", post(handle))
+        .with_state(global_state)
+}
 
-                #[cfg(unix)]
-                {
-                    use tracing::info;
+/// Respond, then have the main loop shut down (which removes the TUN routes)
+/// and start the process again with [`exec_self`].
+async fn handle(State(global): State<Arc<Mutex<GlobalState>>>) -> impl IntoResponse {
+    if let Err(e) = std::env::current_exe() {
+        return (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            .into_response();
+    }
+    let restart = global.lock().await.restart.clone();
+    tokio::spawn(async move {
+        // Let the response go out first.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        restart.notify_one();
+    });
+    let mut map = Map::new();
+    map.insert("status".to_owned(), "ok".into());
+    Json(map).into_response()
+}
 
-                    let err = std::process::Command::new(exec)
-                        .args(std::env::args().skip(1))
-                        .envs(std::env::vars())
-                        .exec();
-                    info!("process restarted: {}", err);
-                }
-                #[cfg(windows)]
-                {
-                    use tracing::error;
+/// Replace the current process with a new instance of the same executable, and
+/// the same arguments and environment. Only returns if that failed.
+pub fn exec_self() -> std::io::Error {
+    let exec = match std::env::current_exe() {
+        Ok(exec) => exec,
+        Err(e) => return e,
+    };
 
-                    match std::process::Command::new(exec)
-                        .args(std::env::args().skip(1))
-                        .envs(std::env::vars())
-                        .stdin(std::process::Stdio::inherit())
-                        .stdout(std::process::Stdio::inherit())
-                        .stderr(std::process::Stdio::inherit())
-                        .spawn()
-                    {
-                        Ok(_) => {
-                            // exit the current process
-                            std::process::exit(0);
-                        }
-                        Err(e) => {
-                            error!("Failed to restart: {}", e);
-                        }
-                    }
-                }
+    // The arguments may contain paths relative to the launch directory. It
+    // can be gone or inaccessible by now, which does not matter if they are
+    // all absolute.
+    if let Some(dir) = crate::LAUNCH_DIR.get()
+        && let Err(e) = std::env::set_current_dir(dir)
+    {
+        tracing::warn!("cannot return to {}: {e}", dir.display());
+    }
 
-                // Still running, so the restart failed.
-                if let Ok(dir) = working_dir {
-                    let _ = std::env::set_current_dir(dir);
-                }
-            });
-            Json(map).into_response()
+    tracing::info!("restarting {}", exec.display());
+    let mut command = std::process::Command::new(exec);
+    command.args(std::env::args_os().skip(1));
+
+    #[cfg(unix)]
+    {
+        command.exec()
+    }
+    #[cfg(windows)]
+    {
+        match command
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+        {
+            Ok(_) => std::process::exit(0),
+            Err(e) => e,
         }
-        Err(e) => {
-            (http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "restart is not supported on this platform",
+        )
     }
 }

@@ -10,11 +10,13 @@
 //! ```
 //!
 //! When any loop ends or the runner is cancelled, the runner drops the other
-//! loops, including the UDP forwarding session. Accepted TCP streams run in
-//! separate tasks until their own I/O ends.
+//! loops, including the UDP forwarding session, closes the device and removes
+//! the routes it added. Accepted TCP streams run in separate tasks until their
+//! own I/O ends. [`Runner::join`] waits for all of that, so a caller about to
+//! exit or restart the process leaves no routes behind.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -42,6 +44,7 @@ pub struct TunRunner {
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
+    task: Mutex<Option<tokio::task::JoinHandle<Result<(), Error>>>>,
 }
 
 impl TunRunner {
@@ -58,6 +61,7 @@ impl TunRunner {
             dispatcher,
             resolver,
             cancellation_token: cancellation_token.unwrap_or_default(),
+            task: Mutex::new(None),
         })
     }
 }
@@ -74,25 +78,34 @@ impl Runner for TunRunner {
                 "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
             );
         }
-        tokio::spawn(run(
+        let task = tokio::spawn(run(
             self.cfg.clone(),
             self.default_interface.clone(),
             self.dispatcher.clone(),
             self.resolver.clone(),
             self.cancellation_token.clone(),
         ));
+        *self.task.lock().unwrap() = Some(task);
     }
 
     fn shutdown(&self) {
         info!("shutting down tun runner");
-        if let Err(e) = routes::maybe_routes_clean_up(&self.cfg) {
-            error!("failed to clean up routes: {}", e);
-        }
         self.cancellation_token.cancel();
     }
 
+    /// Wait until the device is closed and its routes are removed.
     fn join(&self) -> BoxFuture<'_, Result<(), Error>> {
-        async move { Ok(()) }.boxed()
+        let task = self.task.lock().unwrap().take();
+        async move {
+            match task {
+                // Its result was already logged.
+                Some(task) => task.await.map(drop).map_err(|e| {
+                    Error::Operation(format!("tun runner task failed: {e}"))
+                }),
+                None => Ok(()),
+            }
+        }
+        .boxed()
     }
 }
 
@@ -103,7 +116,7 @@ async fn run(
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    let device = open_device(&cfg).await.inspect_err(log_init_error)?;
+    let (device, created) = open_device(&cfg).await.inspect_err(log_init_error)?;
     let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
 
     let framed = tun_rs::async_framed::DeviceFramed::new(
@@ -114,6 +127,11 @@ async fn run(
     let (stack_sink, stack_stream) = stack.split();
 
     let res = tokio::select! {
+        biased;
+        () = cancellation_token.cancelled() => {
+            info!("tun stop signal received");
+            Ok(())
+        }
         e = stack_to_tun(stack_stream, tun_sink) => Err(e),
         e = tun_to_stack(tun_stream, stack_sink) => Err(e),
         e = accept_tcp(
@@ -130,15 +148,28 @@ async fn run(
             cfg.so_mark,
             cfg.dns_hijack,
         ) => Err(stopped("UDP handler")),
-        () = cancellation_token.cancelled() => {
-            info!("tun stop signal received");
-            Ok(())
-        }
     };
 
     match &res {
         Ok(()) => info!("tun runner exited"),
         Err(e) => error!("tun runner error: {}", e),
+    }
+
+    if created {
+        // The device (dropped with the loops above) is closed first, which
+        // takes the routes through it along.
+        let cleanup = tokio::task::spawn_blocking(move || {
+            if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
+                error!("failed to clean up routes: {}", e);
+            }
+            // Wintun removes the adapter in the background. Opening the same
+            // name before it is gone would reuse the dying adapter.
+            #[cfg(windows)]
+            crate::proxy::tun::device::wait_until_removed(&cfg);
+        });
+        if let Err(e) = cleanup.await {
+            error!("failed to clean up routes: {}", e);
+        }
     }
     res
 }
