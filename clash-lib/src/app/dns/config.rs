@@ -364,7 +364,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
     fn try_from(c: &crate::config::def::Config) -> Result<Self, Self::Error> {
         let dc = &c.dns;
         // Shared TUN profiles can enable DNS with only bootstrap servers.
-        let upstream = if dc.enable
+        let use_default_upstream = dc.enable
             && dc.nameserver.is_empty()
             && c.tun.as_ref().is_some_and(|tun| {
                 tun.enable
@@ -373,7 +373,8 @@ impl TryFrom<&crate::config::def::Config> for Config {
                         || tun.auto_route.is_some()
                         || !tun.route_address.is_empty()
                         || !tun.route_exclude_address.is_empty())
-            }) {
+            });
+        let upstream = if use_default_upstream {
             &dc.default_nameserver
         } else {
             &dc.nameserver
@@ -405,6 +406,13 @@ impl TryFrom<&crate::config::def::Config> for Config {
         }
 
         let nameservers = Config::parse_nameserver(upstream)?;
+        if use_default_upstream && nameservers.is_empty() {
+            return Err(Error::InvalidConfig(
+                "dns.default-nameserver has no usable entries for the TUN DNS \
+                 upstream"
+                    .into(),
+            ));
+        }
         let fallback = Config::parse_nameserver(&dc.fallback)?;
         let nameserver_policy =
             Config::parse_nameserver_policy(&dc.nameserver_policy)?;
@@ -629,6 +637,24 @@ mod tests {
             .unwrap();
             assert_eq!(profile.dns.nameserver[0].host.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn shared_tun_requires_a_usable_default_upstream() {
+        let config = |servers| {
+            crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
+                 default-nameserver: [{servers}]}}"
+            ))
+            .try_parse_strict()
+        };
+        assert!(
+            matches!(config("system"), Err(Error::InvalidConfig(message))
+            if message.contains("no usable entries"))
+        );
+        let parsed = config("system, 192.0.2.1").unwrap();
+        assert_eq!(parsed.dns.nameserver.len(), 1);
+        assert_eq!(parsed.dns.nameserver[0].host.to_string(), "192.0.2.1");
     }
 
     #[test]
