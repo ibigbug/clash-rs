@@ -112,7 +112,9 @@ pub(super) fn wait_until_removed(cfg: &TunConfig) {
         return;
     };
     for _ in 0..ATTEMPTS {
-        if !desktop::interface_exists(&dev.name).unwrap_or_default() {
+        // A failed listing proves nothing: it can fail while the adapter is
+        // being removed.
+        if desktop::interface_exists(&dev.name) == Ok(false) {
             return;
         }
         std::thread::sleep(INTERVAL);
@@ -183,7 +185,11 @@ mod desktop {
                     tracing::warn!(
                         "cannot open tun device {name} ({e}), recreating"
                     );
-                    super::wait_until_removed(cfg);
+                    let cfg = cfg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::wait_until_removed(&cfg)
+                    })
+                    .await;
                 }
                 #[cfg(not(windows))]
                 Err(e) => return Err(e.into()),

@@ -99,7 +99,8 @@ static ADDED: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::ne
 
 /// Add a scoped default route. One already present, as left by a previous
 /// run that could not remove it (it crashed or was killed) or added by the
-/// system or another program, is kept and left there on clean-up.
+/// system or another program, is pointed at the current gateway and left
+/// there on clean-up.
 fn add_scoped_default(args: Vec<String>) -> std::io::Result<()> {
     warn!("executing: route add {}", args.join(" "));
     let output = std::process::Command::new("route")
@@ -112,7 +113,25 @@ fn add_scoped_default(args: Vec<String>) -> std::io::Result<()> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("File exists") {
-        warn!("route {} already present, keeping it", args.join(" "));
+        // It may point at a gateway that is gone (the network changed since
+        // a crashed run added it): make it use the current one.
+        warn!(
+            "route already present, executing: route change {}",
+            args.join(" ")
+        );
+        match std::process::Command::new("route")
+            .arg("change")
+            .args(&args)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => warn!(
+                "route change {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => warn!("route change {} failed: {e}", args.join(" ")),
+        }
         return Ok(());
     }
     Err(new_io_error(format!(

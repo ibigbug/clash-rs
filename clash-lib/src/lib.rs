@@ -518,6 +518,12 @@ async fn start_with_overrides(
             }
 
             old_components.stop_all().await;
+            // Shutting down meanwhile: do not start what is about to be
+            // stopped. The main loop stops the old components (a no-op now).
+            if reload_token.is_cancelled() {
+                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                break;
+            }
             new_components.start_all();
             tokio::task::yield_now().await;
             *shared_components.write().unwrap() = new_components.clone();
@@ -549,6 +555,10 @@ async fn start_with_overrides(
 
             let _ = done.send(Ok(()));
         }
+        // Release the API listener before the process restarts or `start`
+        // returns.
+        api_runner.shutdown();
+        let _ = api_runner.join().await;
         Ok::<(), Error>(())
     });
 
@@ -574,9 +584,13 @@ async fn start_with_overrides(
     };
     tokio::select! {
         () = stop => {}
-        _ = tokio::signal::ctrl_c() => warn!("interrupted, exiting without cleaning up"),
+        () = interrupt_signal() => {
+            warn!("interrupted, exiting without cleaning up");
+            restarting = false;
+        }
         () = terminate_signal(handle_sigterm) => {
-            warn!("terminated, exiting without cleaning up")
+            warn!("terminated, exiting without cleaning up");
+            restarting = false;
         }
         () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
             error!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}, exiting anyway")
@@ -593,6 +607,13 @@ async fn start_with_overrides(
 /// How long shutting down may take before the process exits regardless. Only
 /// a stuck route command or device could take this long.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Resolves on Ctrl-C, never if it cannot be handled.
+async fn interrupt_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
+    }
+}
 
 /// Resolves on SIGTERM when `enabled` (Unix), never otherwise.
 async fn terminate_signal(enabled: bool) {

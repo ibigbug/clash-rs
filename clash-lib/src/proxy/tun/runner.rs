@@ -116,6 +116,10 @@ async fn run(
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
+    // Stopped before it got going: nothing to set up only to tear it down.
+    if cancellation_token.is_cancelled() {
+        return Ok(());
+    }
     let (device, created) = open_device(&cfg).await.inspect_err(log_init_error)?;
     let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
 
