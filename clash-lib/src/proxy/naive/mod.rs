@@ -232,7 +232,8 @@ impl Handler {
 
 /// Resolve `server` once into a `HostResolverRules` rule.
 ///
-/// IP literals, failed lookups, and fake-IP answers produce `None`.
+/// IP literals, failed lookups, and answers without a real address produce
+/// `None`.
 async fn resolve_server_rule(
     server: &str,
     resolver: &ThreadSafeDNSResolver,
@@ -242,22 +243,18 @@ async fn resolve_server_rule(
         return None;
     }
 
-    let ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
+    let mut ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
         .await
         .ok()?
         .ok()?;
     // A pinned IPv6 address has no Happy Eyeballs fallback.
-    let ip = ips
-        .iter()
-        .find(|ip| ip.is_ipv4())
-        .or_else(|| ips.first())?
-        .to_owned();
-
-    if resolver.is_fake_ip(ip).await {
-        return None;
+    ips.sort_by_key(std::net::IpAddr::is_ipv6);
+    for ip in ips {
+        if !resolver.is_fake_ip(ip).await {
+            return Some(host_resolver_rule(server, ip));
+        }
     }
-
-    Some(host_resolver_rule(server, ip))
+    None
 }
 
 fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
@@ -681,6 +678,24 @@ mod dns_tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn fake_ipv4_answer_does_not_hide_real_ipv6() {
+        let mut mock = MockClashResolver::new();
+        let fake = "198.18.0.7".parse().unwrap();
+        let real = "2001:db8::7".parse().unwrap();
+        mock.expect_resolve_all()
+            .returning(move |_, _| Ok(vec![real, fake]));
+        mock.expect_is_fake_ip().returning(move |ip| ip == fake);
+
+        let rule = resolve_server_rule(
+            "proxy.example",
+            &resolver(mock),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(rule.as_deref(), Some("MAP proxy.example [2001:db8::7]"));
     }
 
     #[tokio::test]
