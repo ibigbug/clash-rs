@@ -266,6 +266,10 @@ export const getMemory = () => request<MemoryData>('/memory');
 // Restart
 export const restart = () => request<void>('/restart', { method: 'POST' });
 
+// Upgrade
+export const upgrade = () =>
+  request<{ updated: boolean; version: string }>('/upgrade', { method: 'POST' });
+
 // WebSocket URL helper
 export function getWsUrl(path: string): string {
   const baseUrl = getApiUrl();

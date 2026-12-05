@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { getVersion } from '../lib/api';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { getVersion, upgrade } from '../lib/api';
 import { getApiUrl, getSecret, setApiUrl, setSecret } from '../lib/settings';
 import { Save, AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
 import { LOCALES, LOCALE_LABELS, useI18n } from '../i18n';
@@ -30,6 +30,8 @@ export function Settings() {
     retry: 0,
     refetchInterval: 5000,
   });
+
+  const upgradeMutation = useMutation({ mutationFn: upgrade });
 
   const isConnected = !!data && !error;
   const showDevPrompt = isDevMode() && !isConnected && !localStorage.getItem('clash-api-url');
@@ -105,6 +107,16 @@ export function Settings() {
             <>
               <div className="text-[15px] font-semibold text-white">{t('settings.connected')}</div>
               <div className="text-[13px] font-mono text-white/80">v{data.version}</div>
+              {upgradeMutation.data && (
+                <div className="text-[12px] text-white/80">
+                  {upgradeMutation.data.updated
+                    ? t('settings.updateDone', { version: upgradeMutation.data.version })
+                    : t('settings.updateCurrent')}
+                </div>
+              )}
+              {upgradeMutation.error && (
+                <div className="text-[12px] text-white/80 break-words">{upgradeMutation.error.message}</div>
+              )}
             </>
           ) : (
             <>
@@ -113,6 +125,16 @@ export function Settings() {
             </>
           )}
         </div>
+        {isConnected && (
+          <button
+            onClick={() => window.confirm(t('settings.updateConfirm')) && upgradeMutation.mutate()}
+            disabled={upgradeMutation.isPending}
+            className="ml-auto flex-shrink-0 px-4 py-2 rounded-lg text-[13px] font-semibold text-white disabled:opacity-60"
+            style={{ background: 'rgba(255,255,255,0.2)' }}
+          >
+            {upgradeMutation.isPending ? t('settings.updating') : t('settings.update')}
+          </button>
+        )}
       </div>
 
       {/* API URL InsetGroup */}

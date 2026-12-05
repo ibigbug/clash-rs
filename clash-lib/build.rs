@@ -62,6 +62,16 @@ fn main() -> anyhow::Result<()> {
     };
     println!("cargo:rustc-env=CLASH_VERSION_OVERRIDE={version}");
 
+    // Suffix of the matching release binary, see `.github/target.toml`.
+    let mut release_target = std::env::var("TARGET")?;
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env != "musl")
+        && std::env::var("CARGO_CFG_TARGET_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|f| f == "crt-static"))
+    {
+        release_target.push_str("-static-crt");
+    }
+    println!("cargo:rustc-env=CLASH_RELEASE_TARGET={release_target}");
+
     Ok(())
 }
 

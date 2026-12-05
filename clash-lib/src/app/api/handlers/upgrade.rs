@@ -1,0 +1,219 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, ensure};
+use axum::{Json, extract::State, response::IntoResponse};
+use http::StatusCode;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use super::restart;
+use crate::{
+    app::api::AppState,
+    common::{http::HttpClient, utils::download_to_temp},
+};
+
+const LATEST_RELEASE: &str =
+    "https://api.github.com/repos/ibigbug/clash-rs/releases/latest";
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+static IN_PROGRESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+/// Replace the running binary with the latest stable release and restart.
+pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Ok(_guard) = IN_PROGRESS.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"message": "an upgrade is already in progress"})),
+        )
+            .into_response();
+    };
+    // This client follows the routing rules, so GitHub is reached through a
+    // proxy when the config says so.
+    let client = state.components.read().unwrap().geo_client.clone();
+    match upgrade(&client).await {
+        Ok(Some(version)) => {
+            info!("upgraded to {version}, restarting");
+            Json(json!({"status": "ok", "updated": true, "version": version}))
+                .into_response()
+        }
+        Ok(None) => Json(json!({
+            "status": "ok",
+            "updated": false,
+            "version": env!("CLASH_VERSION_OVERRIDE"),
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!("upgrade failed: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message": format!("{e:#}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
+    let metadata = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        download_to_temp(LATEST_RELEASE, &std::env::temp_dir(), client),
+    )
+    .await
+    .context("timed out checking for a new release")?
+    .context("failed to check for a new release")?;
+    let release: Release = serde_json::from_slice(&fs::read(metadata.path())?)
+        .context("unexpected release metadata")?;
+
+    let version = release.tag_name.trim_start_matches('v');
+    if !is_newer(version, env!("CARGO_PKG_VERSION"))? {
+        return Ok(None);
+    }
+
+    let name = format!(
+        "clash-rs-{}{}",
+        env!("CLASH_RELEASE_TARGET"),
+        std::env::consts::EXE_SUFFIX
+    );
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == name)
+        .with_context(|| format!("release {version} has no {name}"))?;
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .with_context(|| format!("{name} has no SHA-256 digest"))?;
+
+    let exe = restart::executable()?;
+    let dir = exe.parent().context("executable has no parent directory")?;
+    info!("downloading {name} {version}");
+    let download = tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        download_to_temp(&asset.browser_download_url, dir, client),
+    )
+    .await
+    .context("timed out downloading the new binary")?
+    .with_context(|| format!("failed to download {name} to {}", dir.display()))?;
+    ensure!(
+        hex::encode(Sha256::digest(fs::read(download.path())?)) == digest,
+        "{name} does not match its SHA-256 digest"
+    );
+
+    // Linux refuses to execute a file that is still open for writing.
+    let new = download.into_temp_path();
+    fs::set_permissions(&new, fs::metadata(&exe)?.permissions())?;
+    check_binary(&new, version).await?;
+
+    replace(&exe, new)?;
+    restart::schedule(exe);
+    Ok(Some(version.to_owned()))
+}
+
+/// Nightlies carry the version of the release they follow, so only the numeric
+/// part counts: a nightly must not be "upgraded" to the older release.
+fn is_newer(candidate: &str, current: &str) -> anyhow::Result<bool> {
+    let parse = |version: &str| {
+        version
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("unsupported version '{version}'"))
+    };
+    Ok(parse(candidate)? > parse(current)?)
+}
+
+/// Make sure the new binary runs on this machine before switching to it.
+async fn check_binary(path: &Path, version: &str) -> anyhow::Result<()> {
+    let output = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        tokio::process::Command::new(path)
+            .arg("-V")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("the new binary did not respond")?
+    .context("the new binary cannot run on this system")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && stdout.trim().ends_with(version),
+        "the new binary failed its version check ({}): {stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// Windows cannot overwrite a running executable but can rename it. Keeping
+/// the old binary as `<name>.old` also leaves a way back.
+fn replace(exe: &Path, new: tempfile::TempPath) -> anyhow::Result<()> {
+    let mut old = exe.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    fs::rename(exe, &old)
+        .with_context(|| format!("failed to back up {}", exe.display()))?;
+    if let Err(e) = new.persist(exe) {
+        fs::rename(&old, exe).with_context(|| {
+            format!("failed to restore {} from {}", exe.display(), old.display())
+        })?;
+        return Err(e).context("failed to install the new binary");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_numerically() {
+        assert!(is_newer("0.10.0", "0.9.9").unwrap());
+        assert!(!is_newer("0.11.0", "0.11.0").unwrap());
+        assert!(!is_newer("0.10.12", "0.11.0").unwrap());
+        assert!(is_newer("latest", "0.11.0").is_err());
+    }
+
+    #[test]
+    fn replace_keeps_a_backup_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("clash-rs");
+        let new = |content: &str| {
+            let file = tempfile::NamedTempFile::new_in(&dir).unwrap();
+            fs::write(file.path(), content).unwrap();
+            file.into_temp_path()
+        };
+        let old = dir.path().join("clash-rs.old");
+        fs::write(&exe, "1").unwrap();
+
+        replace(&exe, new("2")).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"2");
+        assert_eq!(fs::read(&old).unwrap(), b"1");
+
+        let missing = new("3");
+        fs::remove_file(&missing).unwrap();
+        assert!(replace(&exe, missing).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"2");
+    }
+}
