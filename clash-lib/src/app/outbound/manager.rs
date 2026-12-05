@@ -1296,8 +1296,10 @@ mod tests {
                  {{enable: {enable}, interval: 300}}}}"
             ))
             .unwrap();
+            let mut node = MockDummyOutboundHandler::new();
+            node.expect_name().return_const("node".to_owned());
             let _manager = OutboundManager::new_with_proxy_manager(
-                vec![],
+                vec![Arc::new(node)],
                 vec![],
                 HashMap::from([("p".to_owned(), provider.try_into().unwrap())]),
                 vec![],
