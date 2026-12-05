@@ -28,10 +28,6 @@ fn default_tun_device_id() -> String {
     "utun1989".to_string()
 }
 
-fn default_tun_address() -> String {
-    "198.18.0.1/24".to_string()
-}
-
 fn default_route_table() -> u32 {
     DEFAULT_ROUTE_TABLE
 }
@@ -84,9 +80,9 @@ pub struct TunConfig {
     ///
     /// *Note*: macOS requires the `utun` prefix
     pub device_id: String,
-    /// tun interface address
-    #[serde(default = "default_tun_address")]
-    pub gateway: String,
+    /// IPv4 address and prefix for the TUN interface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
     /// tun interface address for IPv6
     /// # Note
     /// - set this to enable IPv6 support in the tun interface

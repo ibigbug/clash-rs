@@ -97,11 +97,12 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     if let Some(tun) = &mut c.tun {
         set_fake_ip_gateway(tun, &dns)?;
     }
+    let tun = tun::convert(c.tun.take(), dns.fake_ip_range.0)?;
     config::Config {
         general: general::convert(&c)?,
         dns,
         experimental: c.experimental.take(),
-        tun: tun::convert(c.tun.take())?,
+        tun,
         profile: Profile {
             store_selected: c.profile.store_selected,
             store_smart_stats: c.profile.store_smart_stats,

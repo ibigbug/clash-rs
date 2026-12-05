@@ -39,6 +39,11 @@ Shared profiles can set `tun.stack` to `system`, `gvisor`, `mixed`, or `mips`.
 ClashRS uses its native smoltcp stack for all four values. An unrecognized
 value fails configuration parsing.
 
+When TUN is enabled and the profile sets `tun.stack`, ClashRS uses the
+reserved first host of `dns.fake-ip-range` with a `/30` prefix as the IPv4
+gateway. An explicit `tun.gateway` takes precedence. If the IPv4 pool is empty
+or the profile omits `tun.stack`, the default gateway is `198.18.0.1/24`.
+
 ## TUN routes
 
 Use `tun.route-address` to select destination prefixes and
