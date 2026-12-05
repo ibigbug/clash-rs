@@ -1,13 +1,17 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, OnceLock, Weak, atomic::Ordering},
 };
 
 use chrono::Utc;
 use memory_stats::memory_stats;
 use portable_atomic::AtomicU64;
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock, oneshot::Sender};
+use tokio::{
+    sync::{Mutex, RwLock, oneshot::Sender},
+    task::JoinHandle,
+};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
 use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
@@ -188,6 +192,16 @@ impl ClosedFlowInfo {
     }
 }
 
+enum TickerState {
+    Running {
+        cancel_on_drop: DropGuard,
+        task: JoinHandle<()>,
+    },
+    // Keep the handle here if the caller drops its stop future.
+    Stopping(JoinHandle<()>),
+    Stopped,
+}
+
 pub struct Manager {
     connections: Arc<Mutex<ConnectionMap>>,
     /// Ring buffer of recently closed connections for the /flows API.
@@ -219,10 +233,10 @@ pub struct Manager {
     /// Stored as the multiplier * 100 (200 = 2.0x) to fit in AtomicU64.
     /// 0 = Hard mode disabled (user prefers OOM kill over connection drop).
     mem_hard_ratio_x100: AtomicU64,
-    /// Cached memory usage in bytes, periodically refreshed by `kick_off`.
+    /// Cached memory usage in bytes, periodically refreshed by the ticker.
     mem_usage_cached: AtomicU64,
-    /// Indicates whether the background stats loop is active.
-    running: Arc<std::sync::atomic::AtomicBool>,
+    // Spawn after the manager has an Arc so the worker can upgrade its Weak.
+    ticker: OnceLock<Mutex<TickerState>>,
 }
 
 /// Default capacity of the `closed_flows` ring buffer.
@@ -301,7 +315,7 @@ impl Manager {
             Err(_) => DEFAULT_HARD_RATIO_X100,
         };
 
-        let v = Arc::new(Self {
+        let manager = Arc::new(Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
             closed_flows: Arc::new(Mutex::new(VecDeque::new())),
             upload_temp: AtomicU64::new(0),
@@ -318,13 +332,25 @@ impl Manager {
             dns_resolver: RwLock::new(None),
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
-            running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ticker: OnceLock::new(),
         });
-        let c = v.clone();
-        tokio::spawn(async move {
-            c.kick_off().await;
+        manager.ticker.get_or_init(|| {
+            let manager = Arc::downgrade(&manager);
+            let cancel = CancellationToken::new();
+            let cancel_on_drop = cancel.clone().drop_guard();
+            let task = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = Self::sample(manager) => {}
+                }
+            });
+            Mutex::new(TickerState::Running {
+                cancel_on_drop,
+                task,
+            })
         });
-        v
+        manager
     }
 
     /// Set memory limit at runtime (bytes). 0 = unlimited.
@@ -588,34 +614,58 @@ impl Manager {
         entry.download += download;
     }
 
-    /// Stop the background ticker and release injected references.
+    /// Stop the background ticker, release its DNS reference and wait for exit.
     pub async fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
-        let mut guard = self.dns_resolver.write().await;
-        *guard = None;
+        let Some(ticker) = self.ticker.get() else {
+            return;
+        };
+        let mut ticker = ticker.lock().await;
+        *ticker = match std::mem::replace(&mut *ticker, TickerState::Stopped) {
+            TickerState::Running {
+                cancel_on_drop,
+                task,
+            } => {
+                drop(cancel_on_drop);
+                TickerState::Stopping(task)
+            }
+            state => state,
+        };
+
+        *self.dns_resolver.write().await = None;
+        if let TickerState::Stopping(task) = &mut *ticker {
+            if let Err(e) = task.await {
+                warn!("statistics ticker failed: {e}");
+            }
+            *ticker = TickerState::Stopped;
+        }
     }
 
-    async fn kick_off(&self) {
+    async fn sample(manager: Weak<Self>) {
         // Memory check runs every 5 seconds (not every 1s) to reduce CPU load.
         // Traffic blip still updates every 1s.
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut mem_check_counter: u32 = 0;
-        while self.running.load(Ordering::Relaxed) {
+        loop {
             ticker.tick().await;
-            self.upload_blip
-                .store(self.upload_temp.load(Ordering::Relaxed), Ordering::Relaxed);
-            self.upload_temp.store(0, Ordering::Relaxed);
-            self.download_blip.store(
-                self.download_temp.load(Ordering::Relaxed),
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            manager.upload_blip.store(
+                manager.upload_temp.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            self.download_temp.store(0, Ordering::Relaxed);
+            manager.upload_temp.store(0, Ordering::Relaxed);
+            manager.download_blip.store(
+                manager.download_temp.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            manager.download_temp.store(0, Ordering::Relaxed);
 
             // Memory pressure check every 5 seconds
             mem_check_counter += 1;
             if mem_check_counter >= 5 {
                 mem_check_counter = 0;
-                self.check_memory_pressure().await;
+                manager.check_memory_pressure().await;
             }
         }
     }
@@ -812,15 +862,58 @@ impl Manager {
     }
 }
 
-impl Drop for Manager {
-    fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ticker_resumes_interrupted_stop_and_stops_sampling() {
+        use std::time::Duration;
+
+        let mgr = Manager::new();
+        let resolver = Arc::new(crate::app::dns::MockClashResolver::new());
+        mgr.set_dns_resolver(resolver.clone()).await;
+        mgr.push_uploaded(4);
+        mgr.push_downloaded(9);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(mgr.now(), (4, 9));
+
+        let dns_resolver = mgr.dns_resolver.write().await;
+        {
+            let mut stop = std::pin::pin!(mgr.stop());
+            assert!(futures::poll!(&mut stop).is_pending());
+        }
+        let ticker = mgr.ticker.get().unwrap();
+        assert!(matches!(*ticker.lock().await, TickerState::Stopping(_)));
+        drop(dns_resolver);
+
+        tokio::join!(mgr.stop(), mgr.stop());
+        assert!(matches!(*ticker.lock().await, TickerState::Stopped));
+        assert!(mgr.dns_resolver.read().await.is_none());
+
+        mgr.push_uploaded(2);
+        mgr.push_downloaded(3);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(mgr.now(), (4, 9));
+        let snapshot = mgr.snapshot().await;
+        assert_eq!((snapshot.upload_total, snapshot.download_total), (6, 12));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_manager_wakes_idle_ticker() {
+        let mgr = Manager::new();
+        let weak = Arc::downgrade(&mgr);
+        let task = match &*mgr.ticker.get().unwrap().lock().await {
+            TickerState::Running { task, .. } => task.abort_handle(),
+            _ => panic!("a new statistics manager must have a running ticker"),
+        };
+        tokio::task::yield_now().await;
+        drop(mgr);
+
+        assert!(weak.upgrade().is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(task.is_finished());
+    }
 
     #[tokio::test]
     async fn test_drain_user_stats_empty() {
