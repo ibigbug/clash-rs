@@ -50,8 +50,8 @@ struct Asset {
 }
 
 /// Replace the running binary with the latest stable release and restart.
-/// Requests and responses follow Mihomo's `POST /upgrade`, as clients such as
-/// Clash Verge rely on them.
+/// Requests and responses follow Mihomo's `POST /upgrade`, which dashboards
+/// such as zashboard and metacubexd call.
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UpgradeQuery>,
