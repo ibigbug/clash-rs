@@ -363,7 +363,23 @@ impl TryFrom<&crate::config::def::Config> for Config {
 
     fn try_from(c: &crate::config::def::Config) -> Result<Self, Self::Error> {
         let dc = &c.dns;
-        if dc.enable && dc.nameserver.is_empty() {
+        // Shared TUN profiles can enable DNS with only bootstrap servers.
+        let use_default_upstream = dc.enable
+            && dc.nameserver.is_empty()
+            && c.tun.as_ref().is_some_and(|tun| {
+                tun.enable
+                    && (tun.stack.is_some()
+                        || tun.auto_detect_interface.is_some()
+                        || tun.auto_route.is_some()
+                        || !tun.route_address.is_empty()
+                        || !tun.route_exclude_address.is_empty())
+            });
+        let upstream = if use_default_upstream {
+            &dc.default_nameserver
+        } else {
+            &dc.nameserver
+        };
+        if dc.enable && upstream.is_empty() {
             return Err(Error::InvalidConfig(String::from(
                 "dns enabled, no nameserver specified",
             )));
@@ -389,7 +405,14 @@ impl TryFrom<&crate::config::def::Config> for Config {
             ));
         }
 
-        let nameservers = Config::parse_nameserver(&dc.nameserver)?;
+        let nameservers = Config::parse_nameserver(upstream)?;
+        if use_default_upstream && nameservers.is_empty() {
+            return Err(Error::InvalidConfig(
+                "dns.default-nameserver has no usable entries for the TUN DNS \
+                 upstream"
+                    .into(),
+            ));
+        }
         let fallback = Config::parse_nameserver(&dc.fallback)?;
         let nameserver_policy =
             Config::parse_nameserver_policy(&dc.nameserver_policy)?;
@@ -598,6 +621,54 @@ impl From<crate::config::def::FallbackFilter> for FallbackFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_tun_profile_can_use_default_nameserver_as_upstream() {
+        for (nameserver, expected) in [
+            ("", "192.0.2.1"),
+            (", nameserver: []", "192.0.2.1"),
+            (", nameserver: [192.0.2.2]", "192.0.2.2"),
+        ] {
+            let profile = crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
+                 default-nameserver: [192.0.2.1]{nameserver}}}"
+            ))
+            .try_parse_strict()
+            .unwrap();
+            assert_eq!(profile.dns.nameserver[0].host.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn shared_tun_requires_a_usable_default_upstream() {
+        let config = |servers| {
+            crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
+                 default-nameserver: [{servers}]}}"
+            ))
+            .try_parse_strict()
+        };
+        assert!(
+            matches!(config("system"), Err(Error::InvalidConfig(message))
+            if message.contains("no usable entries"))
+        );
+        let parsed = config("system, 192.0.2.1").unwrap();
+        assert_eq!(parsed.dns.nameserver.len(), 1);
+        assert_eq!(parsed.dns.nameserver[0].host.to_string(), "192.0.2.1");
+    }
+
+    #[test]
+    fn empty_nameserver_is_rejected_without_an_enabled_shared_tun() {
+        for tun in ["{}", "{enable: false, stack: mixed}", "{enable: true}"] {
+            let profile: crate::config::def::Config =
+                serde_yaml::from_str(&format!(
+                    "tun: {tun}\ndns: {{enable: true, default-nameserver: \
+                     [192.0.2.1]}}"
+                ))
+                .unwrap();
+            assert!(Config::try_from(&profile).is_err(), "{tun}");
+        }
+    }
 
     #[test]
     fn dns_servers_inherit_only_missing_interfaces() {
