@@ -1,5 +1,9 @@
 mod socket_mark;
+#[cfg(windows)]
+mod windows_route;
 pub use socket_mark::SocketMark;
+#[cfg(all(windows, feature = "tun"))]
+pub(crate) use windows_route::ReceivingTun;
 
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
@@ -144,11 +148,25 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
+    #[cfg(windows)]
+    if let Some(outbound) = windows_route::default_interface() {
+        trace!(
+            "found Windows default outbound interface: {:?}, took: {}ms",
+            outbound,
+            now.elapsed().as_millis()
+        );
+        return Some(outbound);
+    }
+
     let mut all_outbounds = network_interface::NetworkInterface::show()
         .ok()?
         .into_iter()
         .map(Into::into)
         .filter(|iface: &OutboundInterface| {
+            #[cfg(windows)]
+            if windows_route::is_receiving_tun(iface.index) {
+                return false;
+            }
             !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })
