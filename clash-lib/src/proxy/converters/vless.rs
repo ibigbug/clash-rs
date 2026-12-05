@@ -49,7 +49,9 @@ impl TryFrom<&OutboundVless> for Handler {
                 super::utils::decode_base64_public_key(&reality_opts.public_key)?;
 
             // reality short id bytes
-            let short_id = super::utils::decode_short_id(&reality_opts.short_id)?;
+            let short_id = super::utils::decode_short_id(
+                reality_opts.short_id.as_deref().unwrap_or_default(),
+            )?;
 
             // SNI
             let sni = s
@@ -322,5 +324,18 @@ mod tests {
             handler.is_ok(),
             "VLess handler with xhttp network should parse successfully"
         );
+    }
+
+    #[test]
+    fn reality_short_id_is_optional() {
+        for short_id in ["", "short-id:", "short-id: abcd"] {
+            let config: OutboundVless = serde_yaml::from_str(&format!(
+                "name: test\nserver: example.com\nport: 443\nuuid: \
+                 test-uuid\nreality-opts:\n  public-key: {}\n  {short_id}\n",
+                "A".repeat(43)
+            ))
+            .unwrap();
+            Handler::try_from(&config).unwrap();
+        }
     }
 }

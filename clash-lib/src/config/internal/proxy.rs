@@ -286,7 +286,7 @@ pub struct XhttpOpt {
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
     pub public_key: String,
-    pub short_id: String,
+    pub short_id: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
