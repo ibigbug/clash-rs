@@ -41,7 +41,7 @@ struct Asset {
 
 /// Replace the running binary with the latest stable release and restart.
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let Ok(_guard) = IN_PROGRESS.try_lock() else {
+    let Ok(guard) = IN_PROGRESS.try_lock() else {
         return (
             StatusCode::CONFLICT,
             Json(json!({"message": "an upgrade is already in progress"})),
@@ -51,7 +51,17 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // This client follows the routing rules, so GitHub is reached through a
     // proxy when the config says so.
     let client = state.components.read().unwrap().geo_client.clone();
-    match upgrade(&client).await {
+    // A separate task, so that closing the page does not abort the upgrade.
+    let task = tokio::spawn(async move {
+        let result = upgrade(&client).await;
+        if matches!(result, Ok(Some(_))) {
+            // Stay locked until the restart: upgrading again would overwrite
+            // the backup.
+            std::mem::forget(guard);
+        }
+        result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
+    });
+    match task.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(Some(version)) => {
             info!("upgraded to {version}, restarting");
             Json(json!({"status": "ok", "updated": true, "version": version}))
@@ -63,14 +73,11 @@ pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "version": env!("CLASH_VERSION_OVERRIDE"),
         }))
         .into_response(),
-        Err(e) => {
-            warn!("upgrade failed: {e:#}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"message": format!("{e:#}")})),
-            )
-                .into_response()
-        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": format!("{e:#}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -123,6 +130,7 @@ async fn upgrade(client: &HttpClient) -> anyhow::Result<Option<String>> {
 
     // Linux refuses to execute a file that is still open for writing.
     let new = download.into_temp_path();
+    #[cfg(unix)]
     fs::set_permissions(&new, fs::metadata(&exe)?.permissions())?;
     check_binary(&new, version).await?;
 

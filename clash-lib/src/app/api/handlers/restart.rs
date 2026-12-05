@@ -5,6 +5,54 @@ use std::{io, path::PathBuf, sync::OnceLock};
 use axum::{Json, response::IntoResponse};
 use serde_json::Map;
 
+/// Set for the process that replaces this one on Windows.
+#[cfg(windows)]
+const PREVIOUS_PID: &str = "CLASH_RS_PREVIOUS_PID";
+
+/// Windows cannot replace a process in place, so the new one starts while the
+/// old one still holds its ports and TUN device. Wait until it is gone.
+#[cfg(windows)]
+pub(crate) fn wait_for_previous_process() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    let Some(pid) = std::env::var(PREVIOUS_PID)
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+    else {
+        return;
+    };
+    // Opening fails when the process has already exited.
+    if let Ok(process) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+        unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 10_000) };
+    }
+}
+
+/// Sockets are inheritable by default on Windows. A new process that inherits
+/// the listeners keeps their ports occupied and cannot bind them itself. The
+/// standard streams are still passed on, as `Command` duplicates them.
+#[cfg(windows)]
+fn disable_handle_inheritance() {
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+
+    // Handles are multiples of 4; invalid ones just return an error.
+    for handle in (4..=0x4_0000_usize).step_by(4) {
+        let _ = unsafe {
+            SetHandleInformation(
+                HANDLE(handle as _),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAGS(0),
+            )
+        };
+    }
+}
+
 /// Path of the running binary, remembered from the first call. After an upgrade
 /// renames the binary, Linux would report the path of the old one.
 pub(super) fn executable() -> io::Result<PathBuf> {
@@ -38,9 +86,11 @@ pub(super) fn schedule(exec: PathBuf) {
         {
             use tracing::error;
 
+            disable_handle_inheritance();
             match std::process::Command::new(exec)
                 .args(std::env::args().skip(1))
                 .envs(std::env::vars())
+                .env(PREVIOUS_PID, std::process::id().to_string())
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit())

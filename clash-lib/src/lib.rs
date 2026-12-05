@@ -202,6 +202,9 @@ pub fn start_scaffold_with_overrides(
     opts: Options,
     overrides: StartupOverrides,
 ) -> Result<()> {
+    #[cfg(windows)]
+    app::api::handlers::restart::wait_for_previous_process();
+
     let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
         TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
