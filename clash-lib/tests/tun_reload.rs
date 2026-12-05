@@ -1,49 +1,89 @@
 #![cfg(all(windows, feature = "tun"))]
 
 use std::{
-    net::{Ipv4Addr, TcpListener, UdpSocket},
+    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     time::Duration,
 };
 
 use clash_lib::{Config, Options};
 use hickory_proto::{op, rr};
+use http_body_util::BodyExt;
 use serde_json::json;
 
 mod common;
 
 #[tokio::test]
 #[ignore = "requires a Windows guest with Wintun and administrator privileges"]
-async fn disable_releases_tun_before_dns_bootstrap_and_restores_it_on_failure() {
+async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
     let cwd = tempfile::tempdir().unwrap();
     let gateway = Ipv4Addr::new(198, 19, 67, 1);
     let tun_address_available = || UdpSocket::bind((gateway, 0)).is_ok();
+    let wait_for_tun_address = |available, stage| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tun_address_available() != available {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("expected TUN address availability {available} {stage}")
+        });
+    };
     assert!(
         !tun_address_available(),
         "test TUN address is already in use"
     );
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let controller_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mixed_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = controller_socket.local_addr().unwrap().port();
+    let mixed_addr = mixed_socket.local_addr().unwrap();
+    drop((controller_socket, mixed_socket));
     let controller = format!("external-controller: 127.0.0.1:{port}\n");
     let config = format!(
-        "{controller}tun: {{enable: true, device: reload-{}, gateway: \
-         {gateway}/30, auto-route: false}}",
+        "{controller}mixed-port: {}\ntun: {{enable: true, device: reload-{}, \
+         gateway: {gateway}/30, auto-route: false}}",
+        mixed_addr.port(),
         std::process::id()
     );
-    let _instance = common::ClashInstance::start(
+    let instance = common::ClashInstance::start(
         Options {
-            config: Config::Str(config),
+            config: Config::Str(config.clone()),
             cwd: Some(cwd.path().to_str().unwrap().into()),
             rt: None,
             log_file: None,
             config_path: None,
         },
-        vec![port],
+        vec![port, mixed_addr.port()],
     )
     .unwrap();
-    assert!(tun_address_available());
+    wait_for_tun_address(true, "after startup").await;
+
+    let url = format!("http://127.0.0.1:{port}/configs");
+    let reload = |payload: String| {
+        let request = http::Request::put(&url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(json!({"payload": payload}).to_string())
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            common::send_http_request(url.parse().unwrap(), request),
+        )
+    };
+    let unsupported_device =
+        format!("{controller}tun: {{enable: true, device: 'fd://3'}}");
+    let response = reload(unsupported_device).await.unwrap().unwrap();
+    assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("tun fd(3) is only supported on Unix-like systems"),
+        "expected device activation error, got {error}"
+    );
+    wait_for_tun_address(true, "after failed activation").await;
+    assert!(TcpStream::connect(mixed_addr).is_ok());
 
     let dns = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -72,25 +112,29 @@ async fn disable_releases_tun_before_dns_bootstrap_and_restores_it_on_failure() 
         dns.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
         tun_was_up
     };
-    let url = format!("http://127.0.0.1:{port}/configs");
-    let request = http::Request::put(&url)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(json!({"payload": invalid}).to_string())
-        .unwrap();
-    let reload = common::send_http_request(url.parse().unwrap(), request);
     let (response, tun_was_up) =
         tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(reload, observe_bootstrap)
+            tokio::join!(reload(invalid), observe_bootstrap)
         })
         .await
         .unwrap();
     assert_eq!(
-        response.unwrap().status(),
+        response.unwrap().unwrap().status(),
         http::StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(!tun_was_up, "bootstrap ran before the old TUN was removed");
-    assert!(
-        tun_address_available(),
-        "failed reload did not restore the old TUN"
-    );
+    wait_for_tun_address(true, "after failed bootstrap").await;
+    assert!(TcpStream::connect(mixed_addr).is_ok());
+
+    let disabled = format!("{controller}tun: {{enable: false}}");
+    let response = reload(disabled).await.unwrap().unwrap();
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    wait_for_tun_address(false, "after disable").await;
+    assert!(TcpStream::connect(mixed_addr).is_err());
+
+    let response = reload(config).await.unwrap().unwrap();
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    wait_for_tun_address(true, "after re-enable").await;
+    drop(instance);
+    wait_for_tun_address(false, "after shutdown").await;
 }

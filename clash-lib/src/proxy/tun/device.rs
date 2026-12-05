@@ -117,6 +117,19 @@ pub(super) async fn open_device(
     }
 }
 
+#[cfg(windows)]
+pub(super) async fn close_device(
+    device: &tun_rs::AsyncDevice,
+) -> std::io::Result<()> {
+    // The framed I/O workers hold device references beyond the forwarding
+    // future's lifetime. Disable the Wintun session to wake them, then reap
+    // both operations before dropping the adapter and its routes.
+    device.enabled(false)?;
+    let _ = std::future::poll_fn(|cx| device.poll_recv(cx, &mut [])).await;
+    let _ = std::future::poll_fn(|cx| device.poll_send(cx, &[])).await;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     tracing::info!("tun started with fd {}", fd);

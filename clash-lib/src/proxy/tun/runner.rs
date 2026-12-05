@@ -12,6 +12,12 @@
 //! When any loop ends or the runner is cancelled, the runner drops the other
 //! loops, including the UDP forwarding session. Accepted TCP streams run in
 //! separate tasks until their own I/O ends.
+//!
+//! A disabled runner does nothing. A stopped runner opens and configures the
+//! device before spawning forwarding. Stop signals and joins the task, then
+//! cleans up routes. A finished task takes the same path before restart.
+//! Forwarding owns named devices. On Unix the runner retains an external fd
+//! across stops and shares the device if the next profile names the same fd.
 
 use std::{
     sync::Arc,
@@ -35,9 +41,37 @@ use crate::{
     },
 };
 
-struct RunningTun {
+struct ForwardingTask {
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<Result<(), Error>>,
+}
+
+enum TunState {
+    Disabled,
+    Stopped,
+    Forwarding(ForwardingTask),
+    Stopping(ForwardingTask),
+}
+
+impl TunState {
+    async fn stop(&mut self, cfg: &TunConfig) {
+        *self = match std::mem::replace(self, Self::Stopped) {
+            Self::Forwarding(task) => {
+                task.cancel.cancel();
+                Self::Stopping(task)
+            }
+            state => state,
+        };
+        if let Self::Stopping(ForwardingTask { task, .. }) = self {
+            if let Err(e) = task.await {
+                error!("TUN task failed: {e}");
+            }
+            *self = Self::Stopped;
+            if let Err(e) = routes::maybe_routes_clean_up(cfg) {
+                error!("failed to clean up routes: {e}");
+            }
+        }
+    }
 }
 
 pub struct TunRunner {
@@ -45,7 +79,7 @@ pub struct TunRunner {
     default_interface: Option<OutboundInterface>,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
-    running: tokio::sync::Mutex<Option<RunningTun>>,
+    state: tokio::sync::Mutex<TunState>,
     #[cfg(unix)]
     retained_fd: std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
 }
@@ -57,12 +91,17 @@ impl TunRunner {
         dispatcher: Arc<Dispatcher>,
         resolver: ThreadSafeDNSResolver,
     ) -> Self {
+        let state = if cfg.enable {
+            TunState::Stopped
+        } else {
+            TunState::Disabled
+        };
         Self {
             cfg,
             default_interface,
             dispatcher,
             resolver,
-            running: Default::default(),
+            state: tokio::sync::Mutex::new(state),
             #[cfg(unix)]
             retained_fd: Default::default(),
         }
@@ -72,26 +111,27 @@ impl TunRunner {
         self.start_after(None).await
     }
 
-    pub(crate) async fn start_after(
+    async fn start_after(
         &self,
-        _previous: Option<&Self>,
+        _previous: Option<&SuspendedTun<'_>>,
     ) -> Result<(), Error> {
-        if !self.cfg.enable {
-            return Ok(());
-        }
-        let mut running = self.running.lock().await;
-        if let Some(task) = running.as_ref() {
-            if !task.task.is_finished() {
+        let mut state = self.state.lock().await;
+        match &*state {
+            TunState::Disabled => return Ok(()),
+            TunState::Forwarding(task) if !task.task.is_finished() => {
                 return Ok(());
             }
-            self.stop_running(&mut running).await;
+            TunState::Forwarding(_) | TunState::Stopping(_) => {
+                state.stop(&self.cfg).await;
+            }
+            TunState::Stopped => {}
         }
         let device = open_device(
             &self.cfg,
             #[cfg(unix)]
             &self.retained_fd,
             #[cfg(unix)]
-            _previous.and_then(|runner| runner.retained_fd.get()),
+            _previous.and_then(|previous| previous.0.retained_fd.get()),
         )
         .await
         .inspect_err(log_init_error)?;
@@ -110,24 +150,71 @@ impl TunRunner {
             cancel.clone(),
         );
         let task = tokio::spawn(runner);
-        *running = Some(RunningTun { cancel, task });
+        *state = TunState::Forwarding(ForwardingTask { cancel, task });
         Ok(())
     }
 
     pub(crate) async fn stop(&self) {
-        self.stop_running(&mut *self.running.lock().await).await;
+        self.state.lock().await.stop(&self.cfg).await;
+    }
+}
+
+/// The previous TUN normally keeps forwarding through bootstrap. Disabling TUN
+/// on Windows releases Wintun before DNS bootstrap. A failed activation stops
+/// the replacement before restoring the previous runner.
+pub(crate) enum TunReload<'a> {
+    Pending(&'a TunRunner),
+    Suspended(SuspendedTun<'a>),
+}
+
+impl<'a> TunReload<'a> {
+    pub(crate) async fn before_bootstrap(
+        previous: &'a TunRunner,
+        enable_tun: bool,
+    ) -> Self {
+        if cfg!(windows) && !enable_tun {
+            previous.stop().await;
+            Self::Suspended(SuspendedTun(previous))
+        } else {
+            Self::Pending(previous)
+        }
     }
 
-    async fn stop_running(&self, running: &mut Option<RunningTun>) {
-        if let Some(RunningTun { cancel, task }) = running.as_mut() {
-            cancel.cancel();
-            if let Err(e) = task.await {
-                error!("TUN task failed: {e}");
+    pub(crate) async fn bootstrap_failed(self) {
+        if let Self::Suspended(previous) = self {
+            previous.restore().await;
+        }
+    }
+
+    pub(crate) async fn suspend(self) -> SuspendedTun<'a> {
+        match self {
+            Self::Pending(previous) => {
+                previous.stop().await;
+                SuspendedTun(previous)
             }
-            *running = None;
-            if let Err(e) = routes::maybe_routes_clean_up(&self.cfg) {
-                error!("failed to clean up routes: {e}");
-            }
+            Self::Suspended(previous) => previous,
+        }
+    }
+}
+
+pub(crate) struct SuspendedTun<'a>(&'a TunRunner);
+
+impl SuspendedTun<'_> {
+    pub(crate) async fn start_replacement(
+        &self,
+        next: &TunRunner,
+    ) -> Result<(), Error> {
+        next.start_after(Some(self)).await
+    }
+
+    pub(crate) async fn activation_failed(self, next: &TunRunner) {
+        next.stop().await;
+        self.restore().await;
+    }
+
+    async fn restore(self) {
+        if let Err(e) = self.0.start().await {
+            error!("failed to restore previous TUN: {e}");
         }
     }
 }
@@ -142,6 +229,8 @@ async fn run(
 ) -> Result<(), Error> {
     let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
 
+    #[cfg(windows)]
+    let closing_device = device.clone();
     let framed = tun_rs::async_framed::DeviceFramed::new(
         device,
         tun_rs::async_framed::BytesCodec::new(),
@@ -171,6 +260,11 @@ async fn run(
             Ok(())
         }
     };
+
+    #[cfg(windows)]
+    if let Err(e) = super::device::close_device(&closing_device).await {
+        error!("failed to close TUN device: {e}");
+    }
 
     match &res {
         Ok(()) => info!("tun runner exited"),
@@ -344,8 +438,7 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn finished_tun_task_is_reopened() {
+async fn invalid_tun_runner() -> TunRunner {
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
     let mut cfg =
@@ -354,16 +447,21 @@ async fn finished_tun_task_is_reopened() {
             .unwrap();
     // Exercise activation after profile validation has completed.
     cfg.tun.enable = true;
-    let components =
-        crate::create_components(cwd.path().into(), "cache.db", cfg, None)
-            .await
-            .unwrap();
-    let runner = components.tun_runner;
+    crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+        .await
+        .unwrap()
+        .tun_runner
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn finished_tun_task_is_reopened() {
+    let runner = invalid_tun_runner().await;
     let task = tokio::spawn(async { Ok(()) });
     while !task.is_finished() {
         tokio::task::yield_now().await;
     }
-    *runner.running.lock().await = Some(RunningTun {
+    *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: CancellationToken::new(),
         task,
     });
@@ -371,6 +469,39 @@ async fn finished_tun_task_is_reopened() {
         runner.start().await.is_err(),
         "must attempt to open the configured device"
     );
+    assert!(matches!(*runner.state.lock().await, TunState::Stopped));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn interrupted_tun_stop_is_completed_before_reopening() {
+    let runner = invalid_tun_runner().await;
+    let cancel = CancellationToken::new();
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async {
+        wait_for_release.await.unwrap();
+        Ok(())
+    });
+    *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
+        cancel: cancel.clone(),
+        task,
+    });
+
+    {
+        let mut stop = std::pin::pin!(runner.stop());
+        assert!(futures::poll!(&mut stop).is_pending());
+    }
+    assert!(cancel.is_cancelled());
+    assert!(matches!(*runner.state.lock().await, TunState::Stopping(_)));
+
+    let mut restart = std::pin::pin!(runner.start());
+    assert!(futures::poll!(&mut restart).is_pending());
+    release.send(()).unwrap();
+    assert!(
+        restart.await.is_err(),
+        "must reopen the device after joining"
+    );
+    assert!(matches!(*runner.state.lock().await, TunState::Stopped));
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -408,9 +539,14 @@ async fn external_fd_survives_runner_restart() {
     runner.stop().await;
     assert!(present(), "runner dropped the external TUN before restart");
     runner.start().await.unwrap();
-    runner.stop().await;
     let next = make_runner().await;
-    next.start_after(Some(&runner)).await.unwrap();
+    let reload = TunReload::before_bootstrap(&runner, true).await;
+    let previous = reload.suspend().await;
+    previous.start_replacement(&next).await.unwrap();
+    assert!(Arc::ptr_eq(
+        runner.retained_fd.get().unwrap(),
+        next.retained_fd.get().unwrap(),
+    ));
     drop(runner);
     assert!(present());
     next.stop().await;
