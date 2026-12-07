@@ -62,10 +62,18 @@ impl AsyncRead for WebsocketConn {
         loop {
             if self.closing {
                 // Send tungstenite's queued Close reply so the peer isn't
-                // left waiting. The handshake may already be finished, in
-                // which case this errors; EOF is the answer either way.
-                let _ = ready!(Pin::new(&mut self.inner).poll_flush(cx));
-                return Poll::Ready(Ok(()));
+                // left waiting. Errors saying the handshake already finished
+                // are still a clean EOF; real I/O failures are reported.
+                use tokio_tungstenite::tungstenite::Error as WsError;
+                return Poll::Ready(
+                    match ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
+                        Ok(())
+                        | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                            Ok(())
+                        }
+                        Err(e) => Err(ws_io_error(e)),
+                    },
+                );
             }
             let msg = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(msg)) => msg,
