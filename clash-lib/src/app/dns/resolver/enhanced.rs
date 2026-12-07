@@ -15,12 +15,12 @@ use crate::{
             IPNetFilter, PendingMmdb,
         },
         helper::make_clients,
-        parse_ip_literal,
+        normalize_domain, parse_ip_literal,
     },
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use futures::{FutureExt, TryFutureExt};
+use futures::{FutureExt, StreamExt};
 use hickory_proto::{op, rr};
 use rand::seq::IteratorRandom;
 use std::{
@@ -291,7 +291,7 @@ impl EnhancedResolver {
                 let mut p = trie::StringTrie::new();
                 for (domain, ns) in &cfg.nameserver_policy {
                     p.insert(
-                        domain.as_str(),
+                        &normalize_domain(domain),
                         Arc::new(
                             make_clients(
                                 vec![ns.to_owned()],
@@ -320,11 +320,15 @@ impl EnhancedResolver {
                         } else {
                             Box::new(InMemStore::new(1000))
                         };
-                        RwLock::new(Pool::new(net, cache))
+                        let pool = Pool::new(net, cache);
+                        RwLock::new(match cfg.tun_broadcast {
+                            Some(ip) => pool.with_tun_broadcast(ip),
+                            None => pool,
+                        })
                     };
                     let mut skipped = trie::StringTrie::new();
                     for host in &cfg.fake_ip_filter {
-                        skipped.insert(&host.to_ascii_lowercase(), Arc::new(true));
+                        skipped.insert(&normalize_domain(host), Arc::new(true));
                     }
                     Some(FakeDns {
                         ipv4: cfg.fake_ip_range.0.map(|net| build_pool(net.into())),
@@ -374,32 +378,59 @@ impl EnhancedResolver {
             )
             .into());
         }
-        let mut queries = Vec::new();
-        for c in clients {
-            queries.push(
-                async move {
-                    c.exchange(message)
-                        .inspect_err(|x| {
-                            error!(
-                                client = c.id(),
-                                err = ?x,
-                                "resolve error");
-                        })
-                        .await
+        let mut queries: futures::stream::FuturesUnordered<_> = clients
+            .iter()
+            .map(|c| async move { (c, c.exchange(message).await) })
+            .collect();
+
+        // The first usable answer wins. A server-failure reply (SERVFAIL,
+        // REFUSED) counts as a failure so another upstream's answer can still
+        // be used; if every upstream fails, the last such reply is returned
+        // (so the client sees the real rcode), else the last transport error.
+        let race = async move {
+            let mut failed_reply = None;
+            let mut last_err = None;
+            while let Some((c, res)) = queries.next().await {
+                match res {
+                    Ok(msg) if Self::is_server_failure(&msg) => {
+                        debug!(
+                            client = c.id(),
+                            rcode = ?msg.metadata.response_code,
+                            "upstream returned a server failure"
+                        );
+                        failed_reply = Some(msg);
+                    }
+                    Ok(msg) => return Ok(msg),
+                    Err(e) => {
+                        error!(client = c.id(), err = ?e, "resolve error");
+                        last_err = Some(e);
+                    }
                 }
-                .boxed(),
-            )
-        }
+            }
+            match (failed_reply, last_err) {
+                (Some(msg), _) => Ok(msg),
+                (None, Some(e)) => Err(e),
+                (None, None) => {
+                    Err(Error::DNSError("no DNS response".into()).into())
+                }
+            }
+        };
 
         let timeout = tokio::time::sleep(Duration::from_secs(10));
 
         tokio::select! {
-            result = futures::future::select_ok(queries) => match result {
-                Ok(r) => Ok(r.0),
-                Err(e) => Err(e),
-            },
+            result = race => result,
             _ = timeout => Err(Error::DNSError("DNS query timeout".into()).into())
         }
+    }
+
+    /// Upstream replies that mean "this server could not answer", as opposed
+    /// to a real answer such as NOERROR or NXDOMAIN.
+    fn is_server_failure(msg: &op::Message) -> bool {
+        matches!(
+            msg.metadata.response_code,
+            op::ResponseCode::ServFail | op::ResponseCode::Refused
+        )
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -502,10 +533,8 @@ impl EnhancedResolver {
             && let Some(lru_lock) = &self.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
-            && !matches!(
-                msg.metadata.response_code,
-                op::ResponseCode::NXDomain | op::ResponseCode::ServFail
-            )
+            && msg.metadata.response_code != op::ResponseCode::NXDomain
+            && !EnhancedResolver::is_server_failure(msg)
             && {
                 let ips = EnhancedResolver::ip_list_of_message(msg);
                 ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified())
@@ -529,6 +558,10 @@ impl EnhancedResolver {
         self.proxy_server_domains.as_ref().is_some_and(|domains| {
             domains.search(&Self::proxy_domain_key(host)).is_some()
         })
+    }
+
+    fn hosts_entry(&self, host: &str) -> Option<&trie::Node<net::IpAddr>> {
+        self.hosts.as_ref()?.search(&normalize_domain(host))
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
@@ -578,23 +611,38 @@ impl EnhancedResolver {
 
         let main_query = EnhancedResolver::batch_exchange(&self.main, message);
 
-        if self.fallback.is_none() {
+        let Some(fallback) = &self.fallback else {
             return main_query.await;
-        }
+        };
 
-        let fallback_query = EnhancedResolver::batch_exchange(
-            self.fallback.as_ref().unwrap(),
-            message,
-        );
+        // Query main and fallback concurrently so a polluted or failed main
+        // answer doesn't add a second round trip. The fallback future is
+        // driven while main is pending and its result kept if it finishes
+        // first; it is dropped if main's answer is accepted.
+        let mut main_query = std::pin::pin!(main_query);
+        let mut fallback_query =
+            std::pin::pin!(EnhancedResolver::batch_exchange(fallback, message));
+        let mut fallback_result = None;
+        let main_result = loop {
+            tokio::select! {
+                r = &mut main_query => break r,
+                r = &mut fallback_query, if fallback_result.is_none() => {
+                    fallback_result = Some(r);
+                }
+            }
+        };
 
-        if let Ok(main_result) = main_query.await {
+        if let Ok(main_result) = main_result {
             let ip_list = EnhancedResolver::ip_list_of_message(&main_result);
             if !ip_list.is_empty() && !self.should_ip_fallback(&ip_list[0]) {
                 return Ok(main_result);
             }
         }
 
-        fallback_query.await
+        match fallback_result {
+            Some(r) => r,
+            None => fallback_query.await,
+        }
     }
 
     fn should_only_query_fallback(&self, message: &op::Message) -> bool {
@@ -632,7 +680,7 @@ impl EnhancedResolver {
     fn domain_name_of_message(m: &op::Message) -> Option<String> {
         m.queries
             .first()
-            .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
+            .map(|x| normalize_domain(&x.name().to_ascii()))
     }
 
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {
@@ -700,10 +748,7 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv4Addr>> {
-        if enhanced
-            && let Some(hosts) = &self.hosts
-            && let Some(v) = hosts.search(host)
-        {
+        if enhanced && let Some(v) = self.hosts_entry(host) {
             return Ok(v.get_data().and_then(|v| match v {
                 net::IpAddr::V4(v4) => Some(*v4),
                 net::IpAddr::V6(_) => None,
@@ -744,10 +789,7 @@ impl ClashResolver for EnhancedResolver {
             return Err(Error::DNSError("ipv6 disabled".into()).into());
         }
 
-        if enhanced
-            && let Some(hosts) = &self.hosts
-            && let Some(v) = hosts.search(host)
-        {
+        if enhanced && let Some(v) = self.hosts_entry(host) {
             return Ok(v.get_data().and_then(|v| match v {
                 net::IpAddr::V6(v6) => Some(*v6),
                 net::IpAddr::V4(_) => None,
@@ -837,11 +879,7 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn answers_with_fake_ip(&self, host: &str) -> bool {
-        if self
-            .hosts
-            .as_ref()
-            .is_some_and(|hosts| hosts.search(host).is_some())
-        {
+        if self.hosts_entry(host).is_some() {
             return false;
         }
         self.fake_dns_for(host).is_some()
@@ -859,7 +897,7 @@ impl ClashResolver for EnhancedResolver {
         let query = request.queries.first()?;
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
-        let hosts = self.hosts.as_ref().and_then(|hosts| hosts.search(host));
+        let hosts = self.hosts_entry(host);
         if hosts.is_none() && self.fake_dns_for(host).is_none() {
             return None;
         }
@@ -914,7 +952,11 @@ mod tests {
         op::{self, DnsRequest, DnsRequestOptions},
         rr,
     };
-    use std::{net::Ipv4Addr, sync::Arc, time::Instant};
+    use std::{
+        net::{self, Ipv4Addr},
+        sync::Arc,
+        time::Instant,
+    };
 
     use crate::{
         app::dns::{
@@ -1949,5 +1991,215 @@ dns:
                 std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ]
         );
+    }
+
+    /// Scripted upstream for the tests below.
+    #[derive(Debug)]
+    struct FakeUpstream {
+        /// `None` = transport error
+        reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
+        delay: std::time::Duration,
+        calls: std::sync::atomic::AtomicUsize,
+        /// When set, the number of calls `watch` had received by the time
+        /// this upstream finished is stored in `watched_calls`.
+        watch: Option<Arc<FakeUpstream>>,
+        watched_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeUpstream {
+        fn new(
+            reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
+            delay_ms: u64,
+        ) -> Self {
+            Self {
+                reply,
+                delay: std::time::Duration::from_millis(delay_ms),
+                calls: Default::default(),
+                watch: None,
+                watched_calls: Default::default(),
+            }
+        }
+
+        fn answer(ip: Ipv4Addr, delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self::new(
+                Some((op::ResponseCode::NoError, Some(ip))),
+                delay_ms,
+            ))
+        }
+
+        fn rcode(rcode: op::ResponseCode, delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self::new(Some((rcode, None)), delay_ms))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dns::Client for FakeUpstream {
+        fn id(&self) -> String {
+            "fake".into()
+        }
+
+        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            if let Some(w) = &self.watch {
+                self.watched_calls
+                    .store(w.calls.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            let Some((rcode, ip)) = self.reply else {
+                anyhow::bail!("transport error");
+            };
+            let mut response =
+                op::Message::response(msg.metadata.id, op::OpCode::Query);
+            response.metadata.response_code = rcode;
+            if let Some(ip) = ip {
+                response.add_answer(rr::Record::from_rdata(
+                    msg.queries[0].name().clone(),
+                    60,
+                    rr::RData::A(rr::rdata::A(ip)),
+                ));
+            }
+            Ok(response)
+        }
+    }
+
+    fn a_query(name: &str) -> op::Message {
+        let mut m = op::Message::query();
+        let mut q = op::Query::new();
+        q.set_name(rr::Name::from_ascii(name).unwrap());
+        q.set_query_type(rr::RecordType::A);
+        m.add_query(q);
+        m
+    }
+
+    #[tokio::test]
+    async fn batch_exchange_skips_server_failure_replies() {
+        const GOOD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        let msg = a_query("example.com.");
+        let ips = |m: &op::Message| EnhancedResolver::ip_list_of_message(m);
+
+        // a fast SERVFAIL / REFUSED must not beat a slower good answer
+        for rcode in [op::ResponseCode::ServFail, op::ResponseCode::Refused] {
+            let clients: Vec<ThreadSafeDNSClient> = vec![
+                FakeUpstream::rcode(rcode, 0),
+                FakeUpstream::answer(GOOD, 50),
+            ];
+            let r = EnhancedResolver::batch_exchange(&clients, &msg)
+                .await
+                .unwrap();
+            assert_eq!(r.metadata.response_code, op::ResponseCode::NoError);
+            assert_eq!(ips(&r), vec![net::IpAddr::V4(GOOD)]);
+        }
+
+        // NXDOMAIN is a real answer and still wins the race
+        let clients: Vec<ThreadSafeDNSClient> = vec![
+            FakeUpstream::rcode(op::ResponseCode::NXDomain, 0),
+            FakeUpstream::answer(GOOD, 50),
+        ];
+        let r = EnhancedResolver::batch_exchange(&clients, &msg)
+            .await
+            .unwrap();
+        assert_eq!(r.metadata.response_code, op::ResponseCode::NXDomain);
+
+        // all upstreams failed: the failure reply is passed through
+        let clients: Vec<ThreadSafeDNSClient> = vec![
+            FakeUpstream::rcode(op::ResponseCode::Refused, 0),
+            Arc::new(FakeUpstream::new(None, 10)),
+        ];
+        let r = EnhancedResolver::batch_exchange(&clients, &msg)
+            .await
+            .unwrap();
+        assert_eq!(r.metadata.response_code, op::ResponseCode::Refused);
+
+        let clients: Vec<ThreadSafeDNSClient> =
+            vec![Arc::new(FakeUpstream::new(None, 0))];
+        assert!(
+            EnhancedResolver::batch_exchange(&clients, &msg)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn main_and_fallback_are_queried_concurrently() {
+        use std::sync::atomic::Ordering;
+        const MAIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const FALLBACK: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+
+        for polluted in [false, true] {
+            let fallback = FakeUpstream::answer(FALLBACK, 0);
+            let main = Arc::new(FakeUpstream {
+                watch: Some(fallback.clone()),
+                ..FakeUpstream::new(
+                    Some((op::ResponseCode::NoError, Some(MAIN))),
+                    100,
+                )
+            });
+
+            let mut resolver = EnhancedResolver::new_default().await;
+            resolver.main = vec![main.clone()];
+            resolver.fallback = Some(vec![fallback.clone()]);
+            if polluted {
+                resolver.fallback_ip_filters = Some(vec![Box::new(
+                    crate::app::dns::filters::IPNetFilter::new(
+                        "192.0.2.0/24".parse().unwrap(),
+                    ),
+                )]);
+            }
+
+            let r = resolver
+                .ip_exchange(&a_query("example.com."))
+                .await
+                .unwrap();
+            let expected = if polluted { FALLBACK } else { MAIN };
+            assert_eq!(
+                EnhancedResolver::ip_list_of_message(&r),
+                vec![net::IpAddr::V4(expected)]
+            );
+            assert_eq!(
+                main.watched_calls.load(Ordering::SeqCst),
+                1,
+                "fallback must be queried before main answers"
+            );
+            assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_matching_is_case_insensitive() {
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.hosts = Some(
+            crate::app::dns::config::Config::parse_hosts(
+                &std::collections::HashMap::from([(
+                    "MyHost.LAN".to_owned(),
+                    "192.168.1.2".to_owned(),
+                )]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            resolver.resolve_v4("myhost.LAN", true).await.unwrap(),
+            Some(Ipv4Addr::new(192, 168, 1, 2))
+        );
+
+        let mut policy = crate::common::trie::StringTrie::new();
+        policy.insert(
+            "policy.example.com",
+            Arc::new(vec![
+                FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0) as ThreadSafeDNSClient
+            ]),
+        );
+        resolver.policy = Some(policy);
+        assert!(
+            resolver
+                .match_policy(&a_query("Policy.EXAMPLE.com."))
+                .is_some()
+        );
+
+        resolver.fallback = Some(vec![]);
+        resolver.fallback_domain_filters = Some(vec![Box::new(
+            crate::app::dns::filters::DomainFilter::new(vec!["+.google.com"]),
+        )]);
+        assert!(resolver.should_only_query_fallback(&a_query("WWW.Google.COM.")));
     }
 }

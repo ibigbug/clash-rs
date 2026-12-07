@@ -160,6 +160,9 @@ impl TunRunner {
             );
         }
         let cancel = CancellationToken::new();
+        #[cfg(windows)]
+        let receiving_tun =
+            crate::app::net::ReceivingTun::register(device.if_index()?);
         let runner = run(
             device,
             self.cfg.clone(),
@@ -168,6 +171,11 @@ impl TunRunner {
             self.resolver.clone(),
             cancel.clone(),
         );
+        #[cfg(windows)]
+        let runner = async move {
+            let _receiving_tun = receiving_tun;
+            runner.await
+        };
         let task = tokio::spawn(runner);
         *state = TunState::Forwarding(ForwardingTask {
             cancel,
