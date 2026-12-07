@@ -91,7 +91,7 @@ impl From<NetworkInterface> for OutboundInterface {
             for addr in iface.addr.iter() {
                 trace!("inspect interface address: {:?} on {}", addr, iface.name);
 
-                if v4.is_some() && v6.is_some() {
+                if v4.is_some() && v6.is_some_and(|v6: V6IfAddr| v6.ip.is_global()) {
                     break;
                 }
 
@@ -105,7 +105,16 @@ impl From<NetworkInterface> for OutboundInterface {
                         }
                     }
                     network_interface::Addr::V6(addr) => {
-                        if addr.ip.is_unique_local() || addr.ip.is_global() {
+                        // A global address beats a unique-local one: it is
+                        // the one that reaches the internet.
+                        let current_global =
+                            v6.is_some_and(|v6: V6IfAddr| v6.ip.is_global());
+                        let take = if addr.ip.is_global() {
+                            !current_global
+                        } else {
+                            addr.ip.is_unique_local() && v6.is_none()
+                        };
+                        if take {
                             v6 = Some(*addr);
                         }
                     }
@@ -312,5 +321,39 @@ impl Interface {
             Interface::IpAddr(_) => None,
             Interface::Name(name) => Some(name),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use network_interface::{Addr, NetworkInterface, V6IfAddr};
+
+    use super::OutboundInterface;
+
+    #[test]
+    fn a_global_ipv6_address_beats_a_unique_local_one() {
+        let v6 = |ip: &str| {
+            Addr::V6(V6IfAddr {
+                ip: ip.parse().unwrap(),
+                broadcast: None,
+                netmask: None,
+            })
+        };
+        let iface = |addrs: &[&str]| {
+            OutboundInterface::from(NetworkInterface {
+                name: "en0".into(),
+                addr: addrs.iter().map(|ip| v6(ip)).collect(),
+                mac_addr: None,
+                index: 4,
+                internal: false,
+            })
+            .addr_v6
+            .map(|ip| ip.to_string())
+        };
+        assert_eq!(
+            iface(&["fd00::20", "2606:4700::20", "2400:cb00::20"]).as_deref(),
+            Some("2606:4700::20")
+        );
+        assert_eq!(iface(&["fe80::1", "fd00::20"]).as_deref(), Some("fd00::20"));
     }
 }

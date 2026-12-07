@@ -190,10 +190,23 @@ impl NetworkWatch {
     /// addresses: they decide which routes it needs.
     async fn retry_repair(&self) {
         let pending = self.pending_repair.lock().unwrap().take();
-        if let Some(PendingRepair { iface, delay, .. }) = pending {
-            info!("retrying the default route repair for {}", iface.name);
-            let iface = get_interface_by_name(&iface.name).unwrap_or(iface);
-            self.repair(iface, Some(delay)).await;
+        let Some(PendingRepair { iface, delay, .. }) = pending else {
+            return;
+        };
+        info!("retrying the default route repair for {}", iface.name);
+        match get_interface_by_name(&iface.name) {
+            Some(current) => self.repair(current, Some(delay)).await,
+            // Without its current addresses, the routes it needs are unknown:
+            // try again later.
+            None => {
+                warn!("{} not found, retrying the route repair later", iface.name);
+                let delay = (delay * 2).min(REPAIR_RETRY_MAX);
+                *self.pending_repair.lock().unwrap() = Some(PendingRepair {
+                    iface,
+                    delay,
+                    due: Instant::now() + delay,
+                });
+            }
         }
     }
 
@@ -521,6 +534,28 @@ mod tests {
         });
         watch.retry_repair().await;
         assert_eq!(seen.recv().await.unwrap().addr_v4, local.addr_v4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_waits_while_the_interface_cannot_be_found() {
+        let local = local_interface();
+        let (mut watch, _) = watch(&local, local.clone(), 0);
+        watch.repair_route = Some(Arc::new(|_: &OutboundInterface| {
+            panic!("repaired without the current addresses")
+        }));
+        let gone = OutboundInterface {
+            name: "clash-test-gone0".into(),
+            ..local.clone()
+        };
+        *watch.pending_repair.lock().unwrap() = Some(PendingRepair {
+            iface: gone,
+            delay: REPAIR_RETRY_FIRST,
+            due: Instant::now(),
+        });
+        watch.retry_repair().await;
+        let pending = watch.pending_repair.lock().unwrap();
+        let pending = pending.as_ref().expect("still pending");
+        assert_eq!(pending.delay, REPAIR_RETRY_FIRST * 2);
     }
 
     #[test]
