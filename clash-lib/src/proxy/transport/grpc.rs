@@ -220,26 +220,32 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
             format!("unexpected grpc message field tag: {tag:#x}"),
         ));
     }
-    let varint = &buf[6..buf.len().min(6 + 10)];
+    // The varint can't extend past the message body (which starts at 5
+    // and includes the tag) or past 10 bytes.
+    let varint_max = (msg_len - 1).min(10);
+    let varint = &buf[6..buf.len().min(6 + varint_max)];
     let Some(varint_len) = varint.iter().position(|b| b & 0x80 == 0).map(|i| i + 1)
     else {
-        if varint.len() < 10 {
+        if varint.len() < varint_max {
             return Ok(None);
         }
         return Err(Error::new(ErrorKind::InvalidData, "invalid grpc varint"));
     };
     let payload = decode_varint(&mut &varint[..varint_len]).map_err(map_io_error)?;
-    let used = (1 + varint_len) as u64 + payload;
-    if used > msg_len as u64 {
+    // Body space left after the tag and varint; compare before converting so
+    // a huge varint can't overflow or wrap.
+    let room = msg_len - 1 - varint_len;
+    if payload > room as u64 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "grpc payload is longer than its message",
         ));
     }
+    let payload = payload as usize;
     Ok(Some(MessageHeader {
         header_len: 6 + varint_len,
-        payload: payload as usize,
-        skip: msg_len - used as usize,
+        payload,
+        skip: room - payload,
     }))
 }
 
@@ -248,12 +254,15 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
 ///
 /// Stops when `buf` is full or `buffer` no longer holds a complete header.
 /// Empty messages are skipped so that data queued behind them is still
-/// delivered.
+/// delivered. Once any payload is copied it stops before the next header,
+/// so a malformed later message can't make the caller drop bytes already
+/// in `buf`; the error surfaces on the next call.
 fn drain_grpc_buffer(
     buffer: &mut BytesMut,
     msg: &mut MessageState,
     buf: &mut tokio::io::ReadBuf<'_>,
 ) -> io::Result<()> {
+    let filled_before = buf.filled().len();
     loop {
         if msg.payload > 0 {
             let to_read = msg.payload.min(buf.remaining()).min(buffer.len());
@@ -272,6 +281,9 @@ fn drain_grpc_buffer(
             buffer.advance(n);
             msg.skip -= n;
             continue;
+        }
+        if buf.filled().len() > filled_before {
+            return Ok(());
         }
         let Some(header) = parse_message_header(buffer)? else {
             return Ok(());
@@ -414,10 +426,10 @@ impl AsyncWrite for GrpcStream {
         // Half-close with END_STREAM. A RST_STREAM would also abort the
         // download direction and could drop the tail of the upload.
         if !self.write_closed {
-            self.write_closed = true;
             self.send
                 .send_data(Bytes::new(), true)
                 .map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
+            self.write_closed = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -488,7 +500,22 @@ mod tests {
         buffer.extend_from_slice(&[0x10, 0x01]);
         buffer.extend_from_slice(&GrpcStream::encode_buf(b"next"));
         let mut msg = MessageState::default();
-        assert_eq!(drain(&mut buffer, &mut msg), b"abcnext");
+        assert_eq!(drain(&mut buffer, &mut msg), b"abc");
+        assert_eq!(drain(&mut buffer, &mut msg), b"next");
+    }
+
+    /// Payload already copied is returned before a later malformed message
+    /// is reported.
+    #[test]
+    fn drain_returns_payload_before_a_bad_header() {
+        let mut buffer = BytesMut::new();
+        buffer.extend_from_slice(&GrpcStream::encode_buf(b"hello"));
+        buffer.extend_from_slice(&[0, 0, 0, 0, 2, 0x12, 0]);
+        let mut msg = MessageState::default();
+        assert_eq!(drain(&mut buffer, &mut msg), b"hello");
+        let mut storage = [0u8; 8];
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        assert!(drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).is_err());
     }
 
     #[test]
@@ -499,6 +526,13 @@ mod tests {
         assert!(parse_message_header(&[0, 0, 0, 0, 2, 0x12, 0]).is_err());
         // Payload longer than the message.
         assert!(parse_message_header(&[0, 0, 0, 0, 2, 0x0a, 5]).is_err());
+        // A huge varint must not overflow the length check.
+        let mut huge = vec![0, 0, 0, 0, 12, 0x0a];
+        huge.extend([0xff; 9]);
+        huge.push(0x01);
+        assert!(parse_message_header(&huge).is_err());
+        // The body ends right after the tag: no room for a varint.
+        assert!(parse_message_header(&[0, 0, 0, 0, 1, 0x0a]).is_err());
         // Varint that never ends.
         let mut bad = vec![0, 0, 0, 0, 20, 0x0a];
         bad.extend([0xff; 10]);

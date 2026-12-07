@@ -226,10 +226,10 @@ impl AsyncWrite for Http2Stream {
         // An empty DATA frame with END_STREAM needs no flow-control window.
         // Waiting on `poll_capacity` for it never completed.
         if !self.write_closed {
-            self.write_closed = true;
             self.send
                 .send_data(Bytes::new(), true)
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            self.write_closed = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -274,23 +274,26 @@ mod tests {
     #[tokio::test]
     async fn shutdown_sends_end_stream() {
         let (mut stream, mut server_body, _server_send) = pair().await;
-        stream.write_all(b"hello").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), stream.shutdown())
-            .await
-            .expect("shutdown must not hang")
-            .unwrap();
-        // Shutting down twice is harmless.
-        stream.shutdown().await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), async {
+            stream.write_all(b"hello").await.unwrap();
+            stream.shutdown().await.unwrap();
+            // Shutting down twice is harmless.
+            stream.shutdown().await.unwrap();
 
-        let mut got = Vec::new();
-        while let Some(chunk) = server_body.data().await {
-            let chunk = chunk.unwrap();
-            server_body
-                .flow_control()
-                .release_capacity(chunk.len())
-                .unwrap();
-            got.extend_from_slice(&chunk);
-        }
+            // The peer only sees the end of the body if END_STREAM was sent.
+            let mut got = Vec::new();
+            while let Some(chunk) = server_body.data().await {
+                let chunk = chunk.unwrap();
+                server_body
+                    .flow_control()
+                    .release_capacity(chunk.len())
+                    .unwrap();
+                got.extend_from_slice(&chunk);
+            }
+            got
+        })
+        .await
+        .expect("shutdown and END_STREAM must not hang");
         assert_eq!(got, b"hello");
     }
 

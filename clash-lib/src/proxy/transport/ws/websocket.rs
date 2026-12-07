@@ -13,6 +13,17 @@ use crate::{
 pub struct WebsocketConn {
     inner: WebSocketStream<AnyStream>,
     read_buffer: BytesMut,
+    /// The peer sent Close; its reply must be flushed before reporting EOF.
+    closing: bool,
+}
+
+/// Keep socket errors (e.g. `ConnectionReset`) intact; only protocol
+/// errors need wrapping.
+fn ws_io_error(e: tokio_tungstenite::tungstenite::Error) -> std::io::Error {
+    match e {
+        tokio_tungstenite::tungstenite::Error::Io(e) => e,
+        e => map_io_error(e),
+    }
 }
 
 impl Debug for WebsocketConn {
@@ -28,6 +39,7 @@ impl WebsocketConn {
         Self {
             inner: stream,
             read_buffer: BytesMut::new(),
+            closing: false,
         }
     }
 }
@@ -48,9 +60,16 @@ impl AsyncRead for WebsocketConn {
             return Poll::Ready(Ok(()));
         }
         loop {
+            if self.closing {
+                // Send tungstenite's queued Close reply so the peer isn't
+                // left waiting. The handshake may already be finished, in
+                // which case this errors; EOF is the answer either way.
+                let _ = ready!(Pin::new(&mut self.inner).poll_flush(cx));
+                return Poll::Ready(Ok(()));
+            }
             let msg = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(msg)) => msg,
-                Some(Err(e)) => return Poll::Ready(Err(map_io_error(e))),
+                Some(Err(e)) => return Poll::Ready(Err(ws_io_error(e))),
                 // The connection is closed: EOF.
                 None => return Poll::Ready(Ok(())),
             };
@@ -66,7 +85,7 @@ impl AsyncRead for WebsocketConn {
                     }
                     return Poll::Ready(Ok(()));
                 }
-                Message::Close(_) => return Poll::Ready(Ok(())),
+                Message::Close(_) => self.closing = true,
                 // Control frames are handled by tungstenite (it queues the
                 // Pong reply itself); they carry no stream data.
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
@@ -101,11 +120,11 @@ impl AsyncWrite for WebsocketConn {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(map_io_error)?;
+        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(ws_io_error)?;
         let message = Message::Binary(Bytes::copy_from_slice(buf));
         Pin::new(&mut self.inner)
             .start_send(message)
-            .map_err(map_io_error)?;
+            .map_err(ws_io_error)?;
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
@@ -114,7 +133,7 @@ impl AsyncWrite for WebsocketConn {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         let Self { inner, .. } = self.get_mut();
-        Pin::new(inner).poll_flush(cx).map_err(map_io_error)
+        Pin::new(inner).poll_flush(cx).map_err(ws_io_error)
     }
 
     fn poll_shutdown(
@@ -124,7 +143,7 @@ impl AsyncWrite for WebsocketConn {
         // `poll_close` sends the Close frame itself, once, and then waits
         // for it to be flushed.
         let Self { inner, .. } = self.get_mut();
-        Pin::new(inner).poll_close(cx).map_err(map_io_error)
+        Pin::new(inner).poll_close(cx).map_err(ws_io_error)
     }
 }
 
@@ -175,6 +194,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, b"hi");
+    }
+
+    /// When the peer closes, the reader replies before reporting EOF, so the
+    /// peer's close handshake completes even if we never write again.
+    #[tokio::test]
+    async fn peer_close_gets_a_reply() {
+        let (mut conn, mut server) = pair().await;
+        server.send(Message::Ping(Bytes::new())).await.unwrap();
+        server.close(None).await.unwrap();
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.is_empty());
+
+        // `conn` stays alive and idle: the server only finishes if the
+        // reply was flushed during the read.
+        let rest = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut msgs = Vec::new();
+            while let Some(Ok(msg)) = server.next().await {
+                msgs.push(msg);
+            }
+            msgs
+        })
+        .await
+        .expect("close reply must be sent");
+        assert!(rest.iter().any(|m| matches!(m, Message::Close(_))));
+        drop(conn);
     }
 
     #[tokio::test]
