@@ -425,6 +425,20 @@ where
                         )));
                     }
 
+                    // With chunk-stream only (no length masking) the length is
+                    // plaintext and unauthenticated, so a server or on-path
+                    // attacker can send anything. A chunk must at least hold
+                    // the AEAD tag, otherwise `size - overhead_len()` below
+                    // underflows.
+                    if let Some(cipher) = &this.aead_read_cipher
+                        && len < cipher.security.overhead_len()
+                    {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid response - chunk size smaller than tag",
+                        )));
+                    }
+
                     this.read_state = ReadState::StreamWaitingData(len);
                 }
 

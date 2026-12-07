@@ -231,10 +231,17 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
         let get_response = async move {
             loop {
-                let (n_read, _) = r
-                    .recv_from(&mut buf)
-                    .await
-                    .expect("failed to receive DHCP offer");
+                let n_read = match r.recv_from(&mut buf).await {
+                    Ok((n, _)) => n,
+                    Err(e) => {
+                        // e.g. WSAECONNRESET on Windows after an ICMP
+                        // unreachable. The caller's 10s timeout bounds the
+                        // retries; back off a little so we don't spin.
+                        debug!("failed to receive DHCP offer: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
 
                 // fucking deep if-else hell
                 if let Ok(reply) = dhcproto::v4::Message::from_bytes(&buf[..n_read])

@@ -467,6 +467,11 @@ fn verify_appdata(
     if header[1] != TLS_MAJOR || header[2] != TLS_MINOR.0 {
         return false;
     }
+    // The record length comes from the peer; a record too short to carry
+    // the HMAC can't be ours.
+    if data.len() < HMAC_SIZE {
+        return false;
+    }
     hmac.update(&data[HMAC_SIZE..]);
     let hmac_real = hmac.finalize();
     if sep {
@@ -478,4 +483,21 @@ fn verify_appdata(
 impl<S> crate::proxy::ProxyStream for VerifiedStream<S> where
     S: AsyncRead + AsyncWrite + Unpin + Send
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_appdata_rejects_short_record() {
+        // An APPLICATION_DATA record shorter than the HMAC used to panic on
+        // the slice index.
+        let header = [APPLICATION_DATA, TLS_MAJOR, TLS_MINOR.0, 0, 0];
+        let mut hmac = Hmac::new("password", (&[], &[]));
+        for len in 0..HMAC_SIZE {
+            let mut data = vec![0u8; len];
+            assert!(!verify_appdata(&header, &mut data, &mut hmac, false));
+        }
+    }
 }

@@ -92,10 +92,12 @@ where
                 let content = fs::read(&vehicle_path)?;
                 is_local = true;
                 inner.updated_at = meta.modified()?;
+                // A cache file dated in the future (no RTC before NTP sync,
+                // or a file copied from another machine) makes
+                // `duration_since` fail; treat that as stale.
                 immediately_update = SystemTime::now()
                     .duration_since(inner.updated_at)
-                    .expect("wrong system clock")
-                    > self.interval;
+                    .map_or(true, |age| age > self.interval);
                 content
             }
             Err(_) => self.vehicle.read().await?,

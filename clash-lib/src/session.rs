@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-#[derive(Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum SocksAddr {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -246,17 +246,6 @@ impl SocksAddr {
                 Ok(Self::Domain(domain, port))
             }
             _ => Err(invalid_atyp()),
-        }
-    }
-}
-
-impl Clone for SocksAddr {
-    fn clone(&self) -> Self {
-        match self {
-            SocksAddr::Ip(a) => Self::from(a.to_owned()),
-            SocksAddr::Domain(domain, port) => {
-                Self::try_from((domain.clone(), *port)).unwrap()
-            }
         }
     }
 }
@@ -640,5 +629,13 @@ mod tests {
 
         let mut src = BytesMut::from(&[0u8, 0, 0, 0x03, 3, b'a', b'b', b'c'][..]);
         assert!(Socks5UDPCodec.decode(&mut src).is_err());
+    }
+
+    #[test]
+    fn clone_long_domain_does_not_panic() {
+        // Clone used to re-validate through `try_from` and unwrap, which
+        // panicked for domains over 255 bytes.
+        let addr = SocksAddr::Domain("a".repeat(300), 443);
+        assert_eq!(addr.clone(), addr);
     }
 }

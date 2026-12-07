@@ -22,7 +22,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::{FutureExt, TryFutureExt};
 use hickory_proto::{op, rr};
-use rand::seq::IndexedRandom;
+use rand::seq::IteratorRandom;
 use std::{
     net,
     sync::{
@@ -419,7 +419,14 @@ impl EnhancedResolver {
         m.metadata.recursion_desired = true;
 
         let result = self.exchange(&m).await?;
-        let ip_list = EnhancedResolver::ip_list_of_message(&result);
+        let mut ip_list = EnhancedResolver::ip_list_of_message(&result);
+        // An upstream may put records of the other family in the answer
+        // section; only keep the family that was asked for.
+        match record_type {
+            rr::RecordType::A => ip_list.retain(|ip| ip.is_ipv4()),
+            rr::RecordType::AAAA => ip_list.retain(|ip| ip.is_ipv6()),
+            _ => {}
+        }
         if ip_list.is_empty() {
             return Err(anyhow!("no record for hostname: {}", host));
         }
@@ -629,16 +636,16 @@ impl EnhancedResolver {
     }
 
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {
+        // Match on the decoded RData rather than `record_type()`: a record
+        // with an empty RDATA decodes as `RData::Update0(A)` and still
+        // reports type A, so filtering on the type alone lets malformed
+        // upstream answers through.
         m.answers
             .iter()
-            .filter(|r| {
-                r.record_type() == rr::RecordType::A
-                    || r.record_type() == rr::RecordType::AAAA
-            })
-            .map(|r| match &r.data {
-                rr::RData::A(v4) => net::IpAddr::V4(**v4),
-                rr::RData::AAAA(v6) => net::IpAddr::V6(**v6),
-                _ => unreachable!("should be only A/AAAA"),
+            .filter_map(|r| match &r.data {
+                rr::RData::A(v4) => Some(net::IpAddr::V4(**v4)),
+                rr::RData::AAAA(v6) => Some(net::IpAddr::V6(**v6)),
+                _ => None,
             })
             .collect()
     }
@@ -712,10 +719,13 @@ impl ClashResolver for EnhancedResolver {
         }
 
         match self.lookup_ip(host, rr::RecordType::A).await {
-            Ok(result) => match result.choose(&mut rand::rng()).unwrap() {
-                net::IpAddr::V4(v4) => Ok(Some(*v4)),
-                _ => unreachable!("invalid IP family"),
-            },
+            Ok(result) => Ok(result
+                .iter()
+                .filter_map(|ip| match ip {
+                    net::IpAddr::V4(v4) => Some(*v4),
+                    _ => None,
+                })
+                .choose(&mut rand::rng())),
             Err(e) => Err(e),
         }
     }
@@ -749,10 +759,13 @@ impl ClashResolver for EnhancedResolver {
         }
 
         match self.lookup_ip(host, rr::RecordType::AAAA).await {
-            Ok(result) => match result.choose(&mut rand::rng()).unwrap() {
-                net::IpAddr::V6(v6) => Ok(Some(*v6)),
-                _ => unreachable!("invalid IP family"),
-            },
+            Ok(result) => Ok(result
+                .iter()
+                .filter_map(|ip| match ip {
+                    net::IpAddr::V6(v6) => Some(*v6),
+                    _ => None,
+                })
+                .choose(&mut rand::rng())),
 
             Err(e) => Err(e),
         }
@@ -1904,5 +1917,37 @@ dns:
 
         let matched = resolver.match_policy(&req);
         assert!(matched.is_some(), "should match policy nameserver");
+    }
+
+    #[test]
+    fn ip_list_of_message_skips_malformed_records() {
+        // A record whose RDATA failed to decode (e.g. RDLENGTH 0) still
+        // reports type A. It must be skipped, not hit `unreachable!`.
+        let name = rr::Name::from_ascii("example.com.").unwrap();
+        let mut m = op::Message::query();
+        m.add_answer(rr::Record::from_rdata(
+            name.clone(),
+            60,
+            rr::RData::Update0(rr::RecordType::A),
+        ));
+        m.add_answer(rr::Record::from_rdata(
+            name.clone(),
+            60,
+            rr::RData::A(rr::rdata::A(Ipv4Addr::new(1, 2, 3, 4))),
+        ));
+        m.add_answer(rr::Record::from_rdata(
+            name,
+            60,
+            rr::RData::AAAA(rr::rdata::AAAA(std::net::Ipv6Addr::LOCALHOST)),
+        ));
+
+        let ips = EnhancedResolver::ip_list_of_message(&m);
+        assert_eq!(
+            ips,
+            vec![
+                std::net::IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ]
+        );
     }
 }

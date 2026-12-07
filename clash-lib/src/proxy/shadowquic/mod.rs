@@ -305,7 +305,11 @@ fn to_clash_socks_addr(x: SQAddr) -> SocksAddr {
             SocksAddr::Ip(SocketAddr::new(ip.into(), x.port))
         }
         shadowquic::msgs::socks5::AddrOrDomain::Domain(domain) => {
-            SocksAddr::Domain(String::from_utf8(domain.contents).unwrap(), x.port)
+            // The domain bytes come from the peer and need not be UTF-8.
+            SocksAddr::Domain(
+                String::from_utf8_lossy(&domain.contents).into_owned(),
+                x.port,
+            )
         }
     }
 }

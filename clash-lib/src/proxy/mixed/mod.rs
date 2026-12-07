@@ -10,7 +10,11 @@ use super::{http, inbound::InboundHandlerTrait, socks, utils::apply_tcp_options}
 use crate::common::errors::new_io_error;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+/// How long a new mixed-port connection may stay silent before we give up
+/// trying to tell SOCKS5 from HTTP.
+const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
 use tracing::warn;
 
 pub struct MixedInbound {
@@ -63,6 +67,9 @@ impl InboundHandlerTrait for MixedInbound {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("failed to accept socket on {}: {:?}", self.addr, e);
+                    // Back off so a persistent error such as EMFILE does not
+                    // spin the accept loop at 100% CPU.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
@@ -91,61 +98,71 @@ impl InboundHandlerTrait for MixedInbound {
                 continue;
             }
 
-            let mut p = [0; 1];
-            let n = match socket.peek(&mut p).await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!(
-                        "failed to peek socket on mixed listener {}: {:?}",
-                        self.addr, e
-                    );
-                    continue;
-                }
-            };
-            if n != 1 {
-                warn!("failed to peek socket on mixed listener {}", self.addr);
-                continue;
-            }
-
             let dispatcher = self.dispatcher.clone();
             let authenticator = self.authenticator.clone();
             let fw_mark = self.fw_mark;
+            let listen_addr = self.addr;
 
-            match p[0] {
-                socks::SOCKS5_VERSION => {
-                    let mut sess = Session {
-                        network: Network::Tcp,
-                        source: src_addr,
-                        so_mark: fw_mark,
-                        ..Default::default()
-                    };
+            // Sniff the protocol inside the per-connection task: a client
+            // that connects and sends nothing must not stall the accept loop
+            // for everyone else.
+            tokio::spawn(async move {
+                let mut p = [0; 1];
+                let n = match tokio::time::timeout(
+                    PROTOCOL_SNIFF_TIMEOUT,
+                    socket.peek(&mut p),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        warn!(
+                            "failed to peek socket on mixed listener {}: {:?}",
+                            listen_addr, e
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(
+                            "mixed listener {}: no data from {} within {:?}",
+                            listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
+                        );
+                        return;
+                    }
+                };
+                if n != 1 {
+                    warn!("failed to peek socket on mixed listener {}", listen_addr);
+                    return;
+                }
 
-                    tokio::spawn(async move {
-                        socks::inbound::handle_tcp(
+                match p[0] {
+                    socks::SOCKS5_VERSION => {
+                        let mut sess = Session {
+                            network: Network::Tcp,
+                            source: src_addr,
+                            so_mark: fw_mark,
+                            ..Default::default()
+                        };
+                        let _ = socks::inbound::handle_tcp(
                             &mut sess,
                             socket,
                             dispatcher,
                             authenticator,
                         )
-                        .await
-                    });
-                }
-
-                _ => {
-                    let src = src_addr;
-                    let authenticator = authenticator.clone();
-                    tokio::spawn(async move {
+                        .await;
+                    }
+                    _ => {
                         http::handle_http(
                             TokioIo::new(Box::new(socket) as _),
-                            src,
+                            src_addr,
                             dispatcher,
                             authenticator,
                             fw_mark,
                         )
                         .await;
-                    });
+                    }
                 }
-            }
+            });
         }
     }
 

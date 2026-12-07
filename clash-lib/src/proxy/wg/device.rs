@@ -155,12 +155,15 @@ impl DeviceManager {
             'outer: loop {
                 let mut msg = hickory_proto::op::Message::query();
 
+                // `host` comes from the session destination (and from CNAME
+                // targets below), so an invalid name must fail the lookup
+                // rather than abort the process.
+                let name = hickory_proto::rr::Name::from_str_relaxed(&host)
+                    .ok()?
+                    .append_domain(&hickory_proto::rr::Name::root())
+                    .ok()?;
                 msg.add_query({
                     let mut q = hickory_proto::op::Query::new();
-                    let name = hickory_proto::rr::Name::from_str_relaxed(&host)
-                        .unwrap()
-                        .append_domain(&hickory_proto::rr::Name::root())
-                        .unwrap();
                     q.set_name(name);
                     q.set_query_type(rtype);
                     q
@@ -169,7 +172,7 @@ impl DeviceManager {
                 msg.metadata.recursion_desired = true;
 
                 let pkt = UdpPacket::new(
-                    msg.to_vec().unwrap(),
+                    msg.to_vec().ok()?,
                     SocksAddr::any_ipv4(),
                     server.into(),
                 );
@@ -285,16 +288,29 @@ impl DeviceManager {
 
                     match socket {
                         Socket::Tcp(mut socket, remote, sender, mut receiver) => {
-                            socket
-                            .connect(
-                                iface.context(),
-                                remote,
-                                (match remote {
-                                    SocketAddr::V4(_) => IpAddr::V4(self.addr),
-                                    SocketAddr::V6(_) => IpAddr::V6(self.addr_v6.unwrap()),
-                                }, self.get_ephemeral_tcp_port().await),
-                            )
-                            .unwrap();
+                            // Dropping `sender`/`receiver` on failure closes the
+                            // pair, so the caller sees a reset instead of the
+                            // whole process aborting.
+                            let local_ip = match remote {
+                                SocketAddr::V4(_) => Some(IpAddr::V4(self.addr)),
+                                SocketAddr::V6(_) => self.addr_v6.map(IpAddr::V6),
+                            };
+                            let Some(local_ip) = local_ip else {
+                                warn!("wireguard: no ipv6 address configured, dropping tcp connection to {}", remote);
+                                continue;
+                            };
+                            let local_port = match self.tcp_port_pool.next().await {
+                                Ok(port) => port,
+                                Err(e) => {
+                                    warn!("wireguard: dropping tcp connection to {}: {}", remote, e);
+                                    continue;
+                                }
+                            };
+                            if let Err(e) = socket.connect(iface.context(), remote, (local_ip, local_port)) {
+                                warn!("wireguard: failed to connect to {}: {}", remote, e);
+                                self.release_ephemeral_tcp_port(local_port).await;
+                                continue;
+                            }
 
                             let handle = sockets.add(socket);
 
@@ -467,7 +483,8 @@ impl DeviceManager {
                                             continue;
                                         }
                                         Err(udp::RecvError::Truncated) => {
-                                            panic!("udp packet truncated - this should never happen");
+                                            warn!("wireguard: dropping truncated udp packet on socket {}", handle);
+                                            continue;
                                         }
                                     }
                                 }
@@ -513,15 +530,26 @@ impl DeviceManager {
                                                 };
 
                                                 if !socket.is_open() {
-                                                    let local_addr: IpAddr = match ip {
-                                                        IpAddr::V4(_) => self.addr.into(),
-                                                        IpAddr::V6(_) => self.addr_v6.unwrap().into(),
+                                                    let local_addr: Option<IpAddr> = match ip {
+                                                        IpAddr::V4(_) => Some(self.addr.into()),
+                                                        IpAddr::V6(_) => self.addr_v6.map(Into::into),
                                                     };
-                                                    socket
-                                                        .bind(
-                                                            (local_addr, self.get_ephemeral_udp_port().await),
-                                                        )
-                                                    .unwrap();
+                                                    let Some(local_addr) = local_addr else {
+                                                        warn!("wireguard: no ipv6 address configured, dropping udp packet to {}", ip);
+                                                        continue;
+                                                    };
+                                                    let local_port = match self.udp_port_pool.next().await {
+                                                        Ok(port) => port,
+                                                        Err(e) => {
+                                                            warn!("wireguard: dropping udp packet to {}: {}", ip, e);
+                                                            continue;
+                                                        }
+                                                    };
+                                                    if let Err(e) = socket.bind((local_addr, local_port)) {
+                                                        warn!("wireguard: failed to bind udp socket: {}", e);
+                                                        self.release_ephemeral_udp_port(local_port).await;
+                                                        continue;
+                                                    }
                                                 }
 
                                                 match socket.send_slice(&pkt.data, (ip, pkt.dst_addr.port())) {
@@ -605,16 +633,8 @@ impl DeviceManager {
         }
     }
 
-    async fn get_ephemeral_tcp_port(&self) -> u16 {
-        self.tcp_port_pool.next().await.unwrap()
-    }
-
     async fn release_ephemeral_tcp_port(&self, port: u16) {
         self.tcp_port_pool.release(port).await;
-    }
-
-    async fn get_ephemeral_udp_port(&self) -> u16 {
-        self.udp_port_pool.next().await.unwrap()
     }
 
     async fn release_ephemeral_udp_port(&self, port: u16) {

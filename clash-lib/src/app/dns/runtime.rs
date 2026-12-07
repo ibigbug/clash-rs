@@ -15,15 +15,15 @@ use crate::{
     },
     common::errors::new_io_error,
     proxy::{AnyOutboundHandler, datagram::UdpPacket},
-    session::{Network, Session, Type},
+    session::{Network, Session, SocksAddr, Type},
 };
 use futures::{SinkExt, StreamExt};
+use tracing::warn;
 
 use hickory_net::runtime::{
     DnsUdpSocket, RuntimeProvider, TokioHandle, TokioTime,
     iocompat::AsyncIoTokioAsStd,
 };
-use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct DnsRuntimeProvider {
@@ -164,15 +164,35 @@ impl RuntimeProvider for DnsRuntimeProvider {
             outbound
                 .connect_datagram(&sess, dns)
                 .await
-                .map(|x| DnsProxyUdpSocket(Mutex::new(x)))
+                .map(DnsProxyUdpSocket::new)
         })
     }
 }
 
-// Mutex could be inefficient
-// But this is for DNS, it doesn't require high perf
-// SocketAddr indicates the source address of the UDP socket
-pub struct DnsProxyUdpSocket(Mutex<BoxedInstrumentedDatagram>);
+/// UDP socket for DNS queries sent through a proxy outbound.
+///
+/// hickory drives this through `&self`, so the datagram sits behind a
+/// mutex. It is only ever locked inside a single poll call and never held
+/// across an await, so a std mutex is enough and keeps the waker
+/// registration of the inner datagram intact.
+pub struct DnsProxyUdpSocket(std::sync::Mutex<ProxyDatagramState>);
+
+impl DnsProxyUdpSocket {
+    fn new(datagram: BoxedInstrumentedDatagram) -> Self {
+        Self(std::sync::Mutex::new(ProxyDatagramState {
+            datagram,
+            flush_pending: false,
+        }))
+    }
+}
+
+struct ProxyDatagramState {
+    datagram: BoxedInstrumentedDatagram,
+    /// A packet was handed to the sink but its flush returned `Pending`.
+    /// The retry of `poll_send_to` must only finish that flush rather than
+    /// queue the same query a second time.
+    flush_pending: bool,
+}
 
 impl DnsUdpSocket for DnsProxyUdpSocket {
     type Time = TokioTime;
@@ -182,22 +202,30 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<(usize, SocketAddr)>> {
-        let inner = Box::pin(self.0.lock()).as_mut().poll(cx);
-        let mut inner = ready!(inner);
-        let out = ready!(inner.poll_next_unpin(cx))
-            .ok_or(new_io_error("dns proxy outbound is closed"));
-
-        let ret = out.map(|x: crate::proxy::datagram::UdpPacket| {
-            let len = x.data.len().min(buf.len());
-            buf[..len].copy_from_slice(&x.data[0..len]);
-            (
-                len,
-                x.src_addr
-                    .try_into_socket_addr()
-                    .expect("packet source addr can't be a domain for dns proxy"),
-            )
-        });
-        Poll::Ready(ret)
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(pkt) = ready!(state.datagram.poll_next_unpin(cx)) else {
+                return Poll::Ready(Err(new_io_error(
+                    "dns proxy outbound is closed",
+                )));
+            };
+            // hickory needs a concrete source address to match the reply.
+            // A proxy that reports a domain source is not something we can
+            // use, so drop that packet and keep reading.
+            let src = match &pkt.src_addr {
+                SocksAddr::Ip(addr) => *addr,
+                SocksAddr::Domain(..) => {
+                    warn!(
+                        "dropping dns reply with non-ip source {} from proxy",
+                        pkt.src_addr
+                    );
+                    continue;
+                }
+            };
+            let len = pkt.data.len().min(buf.len());
+            buf[..len].copy_from_slice(&pkt.data[..len]);
+            return Poll::Ready(Ok((len, src)));
+        }
     }
 
     fn poll_send_to(
@@ -206,36 +234,28 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         buf: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let inner = Box::pin(self.0.lock()).as_mut().poll(cx);
-        let mut inner = ready!(inner);
-        match inner.poll_ready_unpin(cx) {
-            Poll::Ready(Ok(_)) => (),
-            Poll::Pending => match ready!(inner.poll_flush_unpin(cx)) {
-                Ok(_) => (),
-                Err(e) => return Poll::Ready(Err(e)),
-            },
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-        };
-        let src = if target.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-        let packet = UdpPacket {
-            data: buf.to_vec(),
-            src_addr: src,
-            dst_addr: target.into(),
-            inbound_user: None,
-        };
-        match inner.start_send_unpin(packet) {
-            Ok(_) => (),
-            Err(e) => return Poll::Ready(Err(e)),
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !state.flush_pending {
+            // `start_send` is only allowed after `poll_ready` returned
+            // Ready; channel-backed outbounds (PollSender) panic otherwise.
+            ready!(state.datagram.poll_ready_unpin(cx))?;
+            let src = if target.is_ipv4() {
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            } else {
+                SocketAddr::from(([0u16; 8], 0))
+            };
+            state.datagram.start_send_unpin(UdpPacket {
+                data: buf.to_vec(),
+                src_addr: src.into(),
+                dst_addr: target.into(),
+                inbound_user: None,
+            })?;
+            state.flush_pending = true;
         }
 
-        let ret = match ready!(inner.poll_flush_unpin(cx)) {
-            Ok(_) => Ok(buf.len()),
-            Err(e) => Err(e),
-        };
-        Poll::Ready(ret)
+        let res = ready!(state.datagram.poll_flush_unpin(cx));
+        state.flush_pending = false;
+        Poll::Ready(res.map(|_| buf.len()))
     }
 }

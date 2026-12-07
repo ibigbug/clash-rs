@@ -178,6 +178,11 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     ) -> Result<(), aes_gcm::Error> {
         let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
             .expect("invalid nonce length");
+        // The buffer length comes from the peer; a ciphertext shorter than
+        // the tag must be rejected rather than underflow the subtraction.
+        if buffer.len() < AEAD_TAG_SIZE {
+            return Err(aes_gcm::Error);
+        }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
         let tag =
@@ -215,6 +220,11 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     ) -> Result<(), aes_gcm::Error> {
         let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
             .expect("invalid nonce length");
+        // The buffer length comes from the peer; a ciphertext shorter than
+        // the tag must be rejected rather than underflow the subtraction.
+        if buffer.len() < AEAD_TAG_SIZE {
+            return Err(aes_gcm::Error);
+        }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
         let tag =
@@ -256,6 +266,11 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
         use chacha20poly1305::aead::AeadInOut as _;
         let nonce = chacha20poly1305::aead::Nonce::<Self>::try_from(nonce)
             .expect("invalid nonce length");
+        // The buffer length comes from the peer; a ciphertext shorter than
+        // the tag must be rejected rather than underflow the subtraction.
+        if buffer.len() < AEAD_TAG_SIZE {
+            return Err(aes_gcm::Error);
+        }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
         let tag = chacha20poly1305::aead::Tag::<Self>::try_from(&*tag)
@@ -317,5 +332,29 @@ mod tests {
         let decrypted = aes_gcm_decrypt(key2, nonce, &encrypted, Some(ad));
 
         assert!(decrypted.is_err());
+    }
+
+    #[test]
+    fn decrypt_rejects_buffer_shorter_than_tag() {
+        use super::AeadCipherHelper;
+        let nonce = [0u8; 12];
+        for len in 0..16 {
+            let mut buf = vec![0u8; len];
+            assert!(
+                aes_gcm::Aes128Gcm::new_with_slice(&[0u8; 16])
+                    .decrypt_in_place_with_slice(&nonce, &[], &mut buf)
+                    .is_err()
+            );
+            assert!(
+                aes_gcm::Aes256Gcm::new_with_slice(&[0u8; 32])
+                    .decrypt_in_place_with_slice(&nonce, &[], &mut buf)
+                    .is_err()
+            );
+            assert!(
+                chacha20poly1305::ChaCha20Poly1305::new_with_slice(&[0u8; 32])
+                    .decrypt_in_place_with_slice(&nonce, &[], &mut buf)
+                    .is_err()
+            );
+        }
     }
 }

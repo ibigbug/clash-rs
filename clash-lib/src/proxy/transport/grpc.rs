@@ -174,14 +174,18 @@ impl AsyncRead for GrpcStream {
 
         let recv = self.recv.clone();
 
-        let mut recv = recv.try_lock().unwrap();
-        if recv.is_none() {
+        // The init task fills `recv` before signalling `init_ready` and drops
+        // its guard right away, so the lock is never contended here.
+        let Ok(mut recv) = recv.try_lock() else {
+            return Poll::Ready(Err(Error::other("grpc recv stream is busy")));
+        };
+        let Some(recv) = recv.as_mut() else {
             warn!("grpc initialization error");
             return Poll::Ready(Err(Error::new(
                 ErrorKind::ConnectionReset,
                 "initialization error",
             )));
-        }
+        };
 
         if (self.payload_len > 0 && !self.buffer.is_empty())
             || (self.payload_len == 0 && self.buffer.len() > 6)
@@ -206,52 +210,67 @@ impl AsyncRead for GrpcStream {
             // to_read == 0 (buf.remaining() > 0 per AsyncRead contract):
             // we parsed the gRPC/protobuf header but the payload hasn't
             // arrived in the buffer yet.  Fall through to poll_data below
-            // so the waker gets registered.  Returning Poll::Pending here
-            // without registering a waker would deadlock the task forever.
+            // so the waker gets registered.
         }
 
-        match ready!(Pin::new(&mut recv.as_mut().unwrap()).poll_data(cx)) {
-            Some(Ok(b)) => {
-                self.buffer.reserve(b.len());
-                self.buffer.extend_from_slice(&b[..]);
+        // Keep pulling DATA frames until we hand the caller at least one
+        // byte. Returning Ready(Ok) with nothing filled reads as EOF, which
+        // happens when a frame carries only a header or a few header bytes.
+        loop {
+            match ready!(Pin::new(&mut *recv).poll_data(cx)) {
+                Some(Ok(b)) => {
+                    self.buffer.reserve(b.len());
+                    self.buffer.extend_from_slice(&b[..]);
 
-                while self.payload_len > 0 || self.buffer.len() > 6 {
-                    if self.payload_len == 0 {
-                        self.buffer.advance(6);
-                        let payload_len =
-                            decode_varint(&mut self.buffer).map_err(map_io_error)?;
-                        self.payload_len = payload_len as usize;
-                    }
-                    let to_read = std::cmp::min(self.buffer.len(), self.payload_len);
-                    let to_read = std::cmp::min(buf.remaining(), to_read);
-                    if to_read == 0 {
-                        break;
+                    let filled_before = buf.filled().len();
+                    while self.payload_len > 0 || self.buffer.len() > 6 {
+                        if self.payload_len == 0 {
+                            self.buffer.advance(6);
+                            let payload_len = decode_varint(&mut self.buffer)
+                                .map_err(map_io_error)?;
+                            self.payload_len = payload_len as usize;
+                        }
+                        let to_read =
+                            std::cmp::min(self.buffer.len(), self.payload_len);
+                        let to_read = std::cmp::min(buf.remaining(), to_read);
+                        if to_read == 0 {
+                            break;
+                        }
+
+                        buf.put_slice(
+                            self.buffer.split_to(to_read).freeze().as_ref(),
+                        );
+                        self.payload_len -= to_read;
                     }
 
-                    buf.put_slice(self.buffer.split_to(to_read).freeze().as_ref());
-                    self.payload_len -= to_read;
+                    recv.flow_control()
+                        .release_capacity(b.len())
+                        .map_err(|e| Error::new(ErrorKind::ConnectionReset, e))?;
+
+                    if buf.filled().len() > filled_before {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-
-                recv.as_mut()
-                    .unwrap()
-                    .flow_control()
-                    .release_capacity(b.len())
-                    .map_or_else(
-                        |e| {
-                            Poll::Ready(Err(Error::new(
-                                ErrorKind::ConnectionReset,
-                                e,
-                            )))
+                Some(Err(e)) => {
+                    return Poll::Ready(Err(Error::new(
+                        ErrorKind::ConnectionReset,
+                        e,
+                    )));
+                }
+                None => {
+                    // The peer ended the stream. That is a clean EOF only on
+                    // a message boundary; anything buffered or still owed
+                    // means the message was cut short.
+                    return Poll::Ready(
+                        if self.payload_len == 0 && self.buffer.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "grpc stream ended mid-message",
+                            ))
                         },
-                        |_| Poll::Ready(Ok(())),
-                    )
-            }
-            _ => {
-                assert_eq!(self.payload_len, 0);
-                if recv.as_mut().unwrap().is_end_stream() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
+                    );
                 }
             }
         }

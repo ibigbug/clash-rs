@@ -355,8 +355,9 @@ fn to_socksaddr(bytes: &[u8]) -> std::io::Result<SocksAddr> {
     if let Ok(sock_addr) = std::net::SocketAddr::from_str(addr_str) {
         Ok(SocksAddr::Ip(sock_addr))
     } else {
-        // If not a valid IP address, treat as domain
-        Ok(SocksAddr::Domain(host.to_string(), port))
+        // If not a valid IP address, treat as domain. `try_from` enforces
+        // the 255-byte domain limit that SOCKS-style addresses rely on.
+        SocksAddr::try_from((host.to_string(), port))
     }
 }
 
@@ -617,4 +618,14 @@ fn tcp_resp_encode_decode_roundtrip() {
     let resp = Hy2TcpCodec.decode(&mut buf).unwrap().unwrap();
     assert_eq!(resp.status, 0x00);
     assert!(resp.msg.is_empty());
+}
+
+#[test]
+fn hy2_udp_packet_rejects_overlong_domain() {
+    let host = "a".repeat(300);
+    assert!(to_socksaddr(format!("{host}:443").as_bytes()).is_err());
+    assert_eq!(
+        to_socksaddr(b"example.com:443").unwrap(),
+        SocksAddr::Domain("example.com".into(), 443)
+    );
 }
