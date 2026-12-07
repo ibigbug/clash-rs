@@ -22,10 +22,13 @@ use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
     net::SocketAddr,
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
-use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle};
+use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
 use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn};
 
 use crate::app::dns::ThreadSafeDNSResolver;
@@ -300,62 +303,52 @@ impl Dispatcher {
 
         let reply_session = sess.clone();
         let forward = async move {
+            // Routing runs once per flow; later packets reuse the decision.
+            let mut routes = RouteCache::default();
             while let Some(mut packet) = local_r.next().await {
-                let mut sess = sess.clone();
-
                 // Canonicalize IPv4-mapped IPv6 addresses (e.g. SS2022 on a
                 // dual-stack socket produces ::ffff:x.x.x.x); without this
                 // new_udp_socket picks AF_INET6 with bind_addr 0.0.0.0 →
                 // EINVAL.
                 if let crate::session::SocksAddr::Ip(addr) = &mut packet.dst_addr {
                     *addr = addr.to_canonical();
-                    sess.resolved_ip = Some(addr.ip());
                 }
-
-                let dest = match reverse_lookup(&resolver, &packet.dst_addr).await {
-                    Some(dest) => dest,
-                    None => {
-                        warn!("failed to resolve destination {}", sess);
-                        continue;
-                    }
-                };
-                // IP rules must not match a fake IP: fake IPv6 ranges usually
-                // sit inside the fc00::/7 block that LAN rules cover.
-                if dest.is_domain() && resolver.fake_ip_enabled() {
-                    sess.resolved_ip = None;
-                }
-
-                // Canonicalize IPv4-mapped IPv6 source addresses (e.g. a
-                // client connecting via IPv4 on a dual-stack inbound socket
-                // appears as ::ffff:x.x.x.x).  Without canonicalization,
-                // direct/mod.rs sees sess.source.is_ipv4() == false and picks
-                // bind_addr=:: while family_hint picks AF_INET for the
-                // destination — binding an AF_INET socket to [::]:0 fails with
-                // EAFNOSUPPORT (os error 97), silently dropping all UDP
-                // replies.
-                sess.source = packet
-                    .src_addr
-                    .clone()
-                    .must_into_socket_addr()
-                    .to_canonical();
-                sess.destination = dest.clone();
-                sess.inbound_user = packet.inbound_user.clone();
+                let src_addr = packet.src_addr.clone().must_into_socket_addr();
 
                 let mode = *mode.read().await;
+                let route_key = RouteKey {
+                    src_addr,
+                    dst_addr: packet.dst_addr.clone(),
+                    inbound_user: packet.inbound_user.clone(),
+                };
+                if routes.get(&route_key, mode).is_none() {
+                    let Some(route) = route_udp_flow(
+                        &sess,
+                        &packet,
+                        mode,
+                        &router,
+                        &resolver,
+                        proxy.as_deref(),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    routes.insert(route_key.clone(), route);
+                }
+                let Some(route) = routes.get(&route_key, mode) else {
+                    continue;
+                };
 
-                let Some((outbound_name, handler, rule)) = select_outbound(
-                    &mut sess,
-                    mode,
-                    &router,
+                let Some(handler) = outbound_handler(
                     &outbound_manager,
-                    proxy.as_deref(),
+                    &route.outbound_name,
+                    proxy.is_some(),
                 )
                 .await
                 else {
                     continue;
                 };
-                let remote_receiver_w = remote_receiver_w.clone();
-
                 let active_proxy =
                     if let Some(group) = handler.try_as_group_handler() {
                         group.get_active_proxy().await
@@ -363,73 +356,34 @@ impl Dispatcher {
                         None
                     };
                 let key = OutboundHandleKey {
-                    outbound_name,
-                    src_addr: packet.src_addr.clone().must_into_socket_addr(),
+                    outbound_name: route.outbound_name.clone(),
+                    src_addr,
                 };
                 let handlers =
                     UdpSessionHandlers::new(&handler, active_proxy.as_ref());
+                let dest = route.dest.clone();
 
-                match outbound_handle_guard
-                    .get_outbound_sender_mut(&key, &handlers)
-                    .await
-                {
-                    None => {
-                        debug!("building {} outbound datagram connecting", sess);
-                        let mut outbound_datagram = match handler
-                            .connect_datagram(&sess, resolver.clone())
-                            .await
-                        {
-                            Ok(v) => v,
-                            Err(err) => {
-                                error!("failed to connect outbound: {}", err);
-                                continue;
-                            }
-                        };
-
-                        debug!("{} outbound datagram connected", sess);
-
-                        outbound_datagram
-                            .install_tracking(
+                // Never waits on the outbound: a slow connect or a congested
+                // association must not hold up other flows of this session.
+                outbound_handle_guard
+                    .dispatch(
+                        key,
+                        handlers,
+                        (packet, dest),
+                        |forwarder, activity| {
+                            tokio::spawn(connect_udp_association(
+                                handler.clone(),
+                                route.sess.clone(),
+                                resolver.clone(),
                                 manager.clone(),
-                                sess.clone(),
-                                rule.map(|r| r.matcher()),
-                            )
-                            .await;
-
-                        let (remote_w, remote_r) = outbound_datagram.split();
-                        let (remote_sender, remote_forwarder) =
-                            tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(
-                                256,
-                            );
-
-                        let rw_handle = tokio::spawn(relay_udp_session(
-                            remote_w,
-                            remote_r,
-                            remote_forwarder,
-                            remote_receiver_w,
-                            sess,
-                        ));
-
-                        outbound_handle_guard
-                            .insert(key, handlers, rw_handle, remote_sender.clone())
-                            .await;
-
-                        match remote_sender.send((packet, dest)).await {
-                            Ok(_) => {}
-                            Err(err) => {
-                                error!("failed to send packet to remote: {}", err);
-                            }
-                        };
-                    }
-                    Some(sender) => match sender.send((packet, dest)).await {
-                        Ok(_) => {
-                            debug!("reusing {} sent to remote", sess);
-                        }
-                        Err(err) => {
-                            error!("failed to send packet to remote: {}", err);
-                        }
-                    },
-                };
+                                route.rule.map(|index| (router.clone(), index)),
+                                forwarder,
+                                remote_receiver_w.clone(),
+                                activity,
+                            ))
+                        },
+                    )
+                    .await;
             }
 
             trace!("UDP session local -> remote finished for {}", sess);
@@ -466,6 +420,19 @@ async fn select_outbound<'a>(
     mgr: &ThreadSafeOutboundManager,
     proxy: Option<&str>,
 ) -> Option<(String, AnyOutboundHandler, Option<&'a RuleEntry>)> {
+    let (outbound_name, rule) = route_session(sess, mode, router, proxy).await;
+    let handler = outbound_handler(mgr, &outbound_name, proxy.is_some()).await?;
+    Some((outbound_name, handler, rule))
+}
+
+/// Picks the outbound name (and matching rule) for `sess`, applying the
+/// rule's interface binding.
+async fn route_session<'a>(
+    sess: &mut Session,
+    mode: RunMode,
+    router: &'a ArcRouter,
+    proxy: Option<&str>,
+) -> (String, Option<&'a RuleEntry>) {
     let (outbound_name, rule) = match (proxy, mode) {
         (Some(name), _) => (name, None),
         (None, RunMode::Global) => (PROXY_GLOBAL, None),
@@ -487,19 +454,118 @@ async fn select_outbound<'a>(
 
     debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
-    let handler = match mgr.get_outbound(&outbound_name).await {
-        Some(h) => h,
-        None if proxy.is_some() => {
+    (outbound_name, rule)
+}
+
+/// Looks up the handler for `outbound_name`; an unknown name falls back to
+/// DIRECT unless it is a tunnel's fixed proxy.
+async fn outbound_handler(
+    mgr: &ThreadSafeOutboundManager,
+    outbound_name: &str,
+    tunnel: bool,
+) -> Option<AnyOutboundHandler> {
+    match mgr.get_outbound(outbound_name).await {
+        Some(h) => Some(h),
+        None if tunnel => {
             warn!("tunnel proxy {outbound_name} is unavailable");
-            return None;
+            None
         }
         None => {
             debug!("unknown rule: {}, fallback to direct", outbound_name);
-            mgr.get_outbound(PROXY_DIRECT).await?
+            mgr.get_outbound(PROXY_DIRECT).await
+        }
+    }
+}
+
+/// Builds the session for a new UDP flow and routes it. Returns `None` when
+/// the destination cannot be resolved.
+async fn route_udp_flow(
+    base: &Session,
+    packet: &UdpPacket,
+    mode: RunMode,
+    router: &ArcRouter,
+    resolver: &ThreadSafeDNSResolver,
+    proxy: Option<&str>,
+) -> Option<CachedRoute> {
+    let mut sess = base.clone();
+    if let crate::session::SocksAddr::Ip(addr) = &packet.dst_addr {
+        sess.resolved_ip = Some(addr.ip());
+    }
+
+    let dest = match reverse_lookup(resolver, &packet.dst_addr).await {
+        Some(dest) => dest,
+        None => {
+            warn!("failed to resolve destination {}", sess);
+            return None;
         }
     };
+    // IP rules must not match a fake IP: fake IPv6 ranges usually
+    // sit inside the fc00::/7 block that LAN rules cover.
+    if dest.is_domain() && resolver.fake_ip_enabled() {
+        sess.resolved_ip = None;
+    }
 
-    Some((outbound_name, handler, rule))
+    // Canonicalize IPv4-mapped IPv6 source addresses (e.g. a
+    // client connecting via IPv4 on a dual-stack inbound socket
+    // appears as ::ffff:x.x.x.x).  Without canonicalization,
+    // direct/mod.rs sees sess.source.is_ipv4() == false and picks
+    // bind_addr=:: while family_hint picks AF_INET for the
+    // destination — binding an AF_INET socket to [::]:0 fails with
+    // EAFNOSUPPORT (os error 97), silently dropping all UDP
+    // replies.
+    sess.source = packet
+        .src_addr
+        .clone()
+        .must_into_socket_addr()
+        .to_canonical();
+    sess.destination = dest.clone();
+    sess.inbound_user = packet.inbound_user.clone();
+
+    let (outbound_name, rule) = route_session(&mut sess, mode, router, proxy).await;
+    let rule = rule.and_then(|rule| router.rule_index(rule));
+    Some(CachedRoute {
+        mode,
+        outbound_name,
+        dest,
+        sess,
+        rule,
+        last_used: Instant::now(),
+    })
+}
+
+/// Connects a new UDP association and relays it until it ends. Runs in its
+/// own task so the connect never delays other flows.
+#[allow(clippy::too_many_arguments)]
+async fn connect_udp_association(
+    handler: AnyOutboundHandler,
+    sess: Session,
+    resolver: ThreadSafeDNSResolver,
+    manager: Arc<Manager>,
+    rule: Option<(ArcRouter, usize)>,
+    forwarder: PacketReceiver,
+    replies: tokio::sync::mpsc::Sender<UdpPacket>,
+    activity: Activity,
+) {
+    debug!("building {} outbound datagram connecting", sess);
+    let mut outbound_datagram = match handler.connect_datagram(&sess, resolver).await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            error!("failed to connect outbound: {}", err);
+            return;
+        }
+    };
+    debug!("{} outbound datagram connected", sess);
+
+    let rule = rule
+        .as_ref()
+        .and_then(|(router, index)| router.rule_at(*index));
+    outbound_datagram
+        .install_tracking(manager, sess.clone(), rule.map(|r| r.matcher()))
+        .await;
+
+    let (remote_w, remote_r) = outbound_datagram.split();
+    relay_udp_session(remote_w, remote_r, forwarder, replies, sess, activity).await;
 }
 
 // helper function to resolve the destination address
@@ -515,9 +581,10 @@ async fn select_outbound<'a>(
 async fn relay_udp_session<W, R>(
     mut remote_w: W,
     mut remote_r: R,
-    mut remote_forwarder: tokio::sync::mpsc::Receiver<(UdpPacket, SocksAddr)>,
+    mut remote_forwarder: PacketReceiver,
     remote_receiver_w: tokio::sync::mpsc::Sender<UdpPacket>,
     sess: Session,
+    activity: Activity,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
@@ -534,6 +601,7 @@ async fn relay_udp_session<W, R>(
             // local -> remote
             pkt = remote_forwarder.recv() => {
                 let Some((mut packet, dest)) = pkt else { break };
+                activity.touch();
                 let orig = packet.dst_addr.clone();
                 packet.dst_addr = dest;
                 if orig != packet.dst_addr {
@@ -571,6 +639,9 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
+                // Replies keep the association alive too: a flow that only
+                // receives (server push, a download over QUIC) is not idle.
+                activity.touch();
                 if let Some(orig) =
                     orig_map.get(&packet.src_addr).cloned()
                 {
@@ -583,7 +654,7 @@ async fn relay_udp_session<W, R>(
                     }
                 }
                 packet.dst_addr = sess.source.into();
-                debug!(
+                trace!(
                     "UDP NAT for packet: {:?}, session: {}",
                     packet, sess
                 );
@@ -663,7 +734,97 @@ async fn reverse_lookup(
     Some(dst)
 }
 
+/// How long a UDP association may go without a packet in either direction
+/// before it is closed. Matches mihomo's UDP NAT timeout; QUIC and other UDP
+/// protocols commonly keep alive at 15-30 s, so anything near that range
+/// tears down idle-but-live flows.
+const UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often idle associations are swept.
+const UDP_SESSION_SWEEP: Duration = Duration::from_secs(10);
+/// Packets queued per association, including while it is still connecting.
+/// A full queue drops the packet rather than wait for the outbound.
+const UDP_SESSION_QUEUE: usize = 256;
+/// Routing decisions cached per inbound session.
+const ROUTE_CACHE_MAX: usize = 1024;
+
 type OutboundPacketSender = tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>;
+type PacketReceiver = tokio::sync::mpsc::Receiver<(UdpPacket, SocksAddr)>;
+
+/// Last time a packet crossed an association, in either direction. Shared
+/// between the relay task, which records it, and the idle sweeper.
+#[derive(Clone)]
+struct Activity {
+    since: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            last_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn idle(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.since.elapsed().saturating_sub(last)
+    }
+}
+
+/// Identifies a UDP flow within an inbound session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RouteKey {
+    src_addr: SocketAddr,
+    dst_addr: SocksAddr,
+    inbound_user: Option<String>,
+}
+
+/// Routing decision for a flow. `sess` is only used to connect a new
+/// association.
+struct CachedRoute {
+    mode: RunMode,
+    outbound_name: String,
+    /// Logical destination (fake IPs reversed to their domain).
+    dest: SocksAddr,
+    sess: Session,
+    /// Index of the matched rule in the router.
+    rule: Option<usize>,
+    last_used: Instant,
+}
+
+/// Per-session cache of routing decisions, so the rule pipeline (and its DNS
+/// lookups) runs once per flow rather than once per packet. Entries expire
+/// with the same idle timeout as associations, and on a run-mode change.
+#[derive(Default)]
+struct RouteCache(HashMap<RouteKey, CachedRoute>);
+
+impl RouteCache {
+    fn get(&mut self, key: &RouteKey, mode: RunMode) -> Option<&CachedRoute> {
+        let route = self.0.get_mut(key)?;
+        if route.mode != mode || route.last_used.elapsed() >= UDP_SESSION_TIMEOUT {
+            return None;
+        }
+        route.last_used = Instant::now();
+        Some(route)
+    }
+
+    fn insert(&mut self, key: RouteKey, route: CachedRoute) {
+        if self.0.len() >= ROUTE_CACHE_MAX && !self.0.contains_key(&key) {
+            self.0
+                .retain(|_, r| r.last_used.elapsed() < UDP_SESSION_TIMEOUT);
+            if self.0.len() >= ROUTE_CACHE_MAX {
+                self.0.clear();
+            }
+        }
+        self.0.insert(key, route);
+    }
+}
 
 struct TimeoutUdpSessionManager {
     map: Arc<RwLock<OutboundHandleMap>>,
@@ -683,13 +844,12 @@ impl Drop for TimeoutUdpSessionManager {
 impl TimeoutUdpSessionManager {
     fn new() -> Self {
         let map = Arc::new(RwLock::new(OutboundHandleMap::new()));
-        let timeout = Duration::from_secs(10);
 
         let map_cloned = map.clone();
 
         let cleaner = tokio::spawn(async move {
             trace!("timeout udp session cleaner scanning");
-            let mut interval = tokio::time::interval(timeout);
+            let mut interval = tokio::time::interval(UDP_SESSION_SWEEP);
 
             loop {
                 interval.tick().await;
@@ -699,8 +859,7 @@ impl TimeoutUdpSessionManager {
                 let mut alived = 0;
                 let mut expired = 0;
                 g.0.retain(|k, val| {
-                    let now = Instant::now();
-                    let alive = now.duration_since(val.last_active) < timeout;
+                    let alive = val.activity.idle() < UDP_SESSION_TIMEOUT;
                     if !alive {
                         expired += 1;
                         trace!("udp session expired: {:?}", k);
@@ -724,24 +883,43 @@ impl TimeoutUdpSessionManager {
         }
     }
 
-    async fn insert(
+    /// Queues `item` on the association for `key`, starting one with `start`
+    /// when there is none. Never waits for the outbound: `start` must spawn
+    /// the connect, packets queue while it runs, and a full queue drops the
+    /// packet.
+    async fn dispatch(
         &self,
         key: OutboundHandleKey,
         handlers: UdpSessionHandlers,
-        rw_handle: JoinHandle<()>,
-        sender: OutboundPacketSender,
+        item: (UdpPacket, SocksAddr),
+        start: impl FnOnce(PacketReceiver, Activity) -> JoinHandle<()>,
     ) {
-        let mut map = self.map.write().await;
-        map.insert(key, handlers, rw_handle, sender);
-    }
-
-    async fn get_outbound_sender_mut(
-        &self,
-        key: &OutboundHandleKey,
-        handlers: &UdpSessionHandlers,
-    ) -> Option<OutboundPacketSender> {
-        let mut map = self.map.write().await;
-        map.get_outbound_sender_mut(key, handlers)
+        let sender = {
+            let mut map = self.map.write().await;
+            match map.get_outbound_sender_mut(&key, &handlers) {
+                Some(sender) => sender,
+                None => {
+                    let (sender, forwarder) =
+                        tokio::sync::mpsc::channel(UDP_SESSION_QUEUE);
+                    let activity = Activity::new();
+                    let rw_handle = start(forwarder, activity.clone());
+                    trace!("starting outbound udp session {key:?}");
+                    map.insert(key, handlers, rw_handle, sender.clone(), activity);
+                    sender
+                }
+            }
+        };
+        match sender.try_send(item) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                debug!("outbound udp session queue full, dropping packet");
+            }
+            // The association ended after the lookup; the next packet
+            // reconnects.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                debug!("outbound udp session closed, dropping packet");
+            }
+        }
     }
 }
 
@@ -784,10 +962,11 @@ impl UdpSessionHandlers {
 
 struct OutboundHandleVal {
     handlers: UdpSessionHandlers,
-    /// Handles both local→remote and remote→local, owns orig_map.
+    /// Connects, then handles both local→remote and remote→local; owns
+    /// orig_map.
     rw_handle: JoinHandle<()>,
     sender: OutboundPacketSender,
-    last_active: Instant,
+    activity: Activity,
 }
 
 struct OutboundHandleMap(HashMap<OutboundHandleKey, OutboundHandleVal>);
@@ -803,6 +982,7 @@ impl OutboundHandleMap {
         handlers: UdpSessionHandlers,
         rw_handle: JoinHandle<()>,
         sender: OutboundPacketSender,
+        activity: Activity,
     ) {
         self.0.insert(
             key,
@@ -810,7 +990,7 @@ impl OutboundHandleMap {
                 handlers,
                 rw_handle,
                 sender,
-                last_active: Instant::now(),
+                activity,
             },
         );
     }
@@ -822,8 +1002,6 @@ impl OutboundHandleMap {
     ) -> Option<OutboundPacketSender> {
         let val = self.0.get_mut(key)?;
         if !val.sender.is_closed() && val.handlers.matches(handlers) {
-            trace!("updating last access time for outbound {key:?}");
-            val.last_active = Instant::now();
             return Some(val.sender.clone());
         }
         trace!("evicting stale outbound udp session {key:?}");
@@ -871,7 +1049,7 @@ mod tests {
         let handle = tokio::spawn(async {});
         let handler = outbound("proxy");
         let route = || UdpSessionHandlers::new(&handler, None);
-        map.insert(udp_key(), route(), handle, tx);
+        map.insert(udp_key(), route(), handle, tx, Activity::new());
 
         // Receiver alive: the cached sender is reused.
         assert!(map.get_outbound_sender_mut(&udp_key(), &route()).is_some());
@@ -894,7 +1072,7 @@ mod tests {
         let route = |member: &AnyOutboundHandler| {
             UdpSessionHandlers::new(&group, Some(member))
         };
-        map.insert(udp_key(), route(&member), handle, tx);
+        map.insert(udp_key(), route(&member), handle, tx, Activity::new());
 
         assert!(
             map.get_outbound_sender_mut(&udp_key(), &route(&member))
@@ -988,6 +1166,7 @@ mod tests {
             fwd_rx,
             local_tx,
             sess,
+            Activity::new(),
         ));
         (handle, fwd_tx, closes)
     }
@@ -1029,5 +1208,143 @@ mod tests {
         assert!(!handle.is_finished(), "transient error ended the session");
         assert!(!fwd_tx.is_closed());
         handle.abort();
+    }
+
+    /// Replies count as activity: a flow where only the server talks (push,
+    /// a download over QUIC) must outlive the idle timeout.
+    #[tokio::test(start_paused = true)]
+    async fn reply_only_udp_session_stays_alive() {
+        let mgr = TimeoutUdpSessionManager::new();
+        let handler = outbound("proxy");
+        let route = || UdpSessionHandlers::new(&handler, None);
+        let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
+        let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(8);
+        let sess = Session {
+            source: src(),
+            ..Default::default()
+        };
+        mgr.dispatch(udp_key(), route(), packet(), |forwarder, activity| {
+            let sink = futures::sink::drain().sink_map_err(
+                |e: std::convert::Infallible| -> std::io::Error { match e {} },
+            );
+            tokio::spawn(relay_udp_session(
+                sink, reply_rx, forwarder, local_tx, sess, activity,
+            ))
+        })
+        .await;
+
+        for _ in 0..10 {
+            tokio::time::sleep(UDP_SESSION_TIMEOUT / 3).await;
+            reply_tx.send(packet().0).await.unwrap();
+            local_rx.recv().await.expect("reply relayed");
+        }
+
+        let map = mgr.map.read().await;
+        let val = map.0.get(&udp_key()).expect("reply-only session expired");
+        assert!(!val.rw_handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_udp_session_expires() {
+        let mgr = TimeoutUdpSessionManager::new();
+        let handler = outbound("proxy");
+        mgr.dispatch(
+            udp_key(),
+            UdpSessionHandlers::new(&handler, None),
+            packet(),
+            |forwarder, _| {
+                tokio::spawn(async move {
+                    let _forwarder = forwarder;
+                    std::future::pending::<()>().await
+                })
+            },
+        )
+        .await;
+
+        tokio::time::sleep(UDP_SESSION_TIMEOUT + UDP_SESSION_SWEEP * 2).await;
+        assert!(mgr.map.read().await.0.is_empty());
+    }
+
+    /// A connect that hangs must not hold up packets for other flows, and
+    /// packets for the hanging flow are queued (then dropped), not waited on.
+    #[tokio::test]
+    async fn pending_udp_connect_does_not_block_other_flows() {
+        let mgr = TimeoutUdpSessionManager::new();
+        let handler = outbound("proxy");
+        let route = || UdpSessionHandlers::new(&handler, None);
+        let slow_key = || OutboundHandleKey {
+            outbound_name: "slow".to_owned(),
+            src_addr: src(),
+        };
+
+        for _ in 0..UDP_SESSION_QUEUE * 2 {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                mgr.dispatch(slow_key(), route(), packet(), |forwarder, _| {
+                    tokio::spawn(async move {
+                        let _forwarder = forwarder;
+                        std::future::pending::<()>().await
+                    })
+                }),
+            )
+            .await
+            .expect("dispatch waited on a pending connect");
+        }
+
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::channel(1);
+        mgr.dispatch(udp_key(), route(), packet(), |mut forwarder, _| {
+            tokio::spawn(async move {
+                if let Some(p) = forwarder.recv().await {
+                    let _ = got_tx.send(p).await;
+                }
+            })
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), got_rx.recv())
+            .await
+            .expect("other flow stalled behind the pending connect")
+            .expect("packet delivered");
+    }
+
+    fn cached_route(mode: RunMode) -> CachedRoute {
+        CachedRoute {
+            mode,
+            outbound_name: "proxy".to_owned(),
+            dest: packet().1,
+            sess: Session::default(),
+            rule: None,
+            last_used: Instant::now(),
+        }
+    }
+
+    fn route_key(port: u16) -> RouteKey {
+        RouteKey {
+            src_addr: src(),
+            dst_addr: SocketAddr::new([1, 1, 1, 1].into(), port).into(),
+            inbound_user: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_cache_reuses_until_idle_or_mode_change() {
+        let mut cache = RouteCache::default();
+        cache.insert(route_key(53), cached_route(RunMode::Rule));
+        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
+        assert!(cache.get(&route_key(53), RunMode::Global).is_none());
+        assert!(cache.get(&route_key(54), RunMode::Rule).is_none());
+
+        // Use refreshes the entry.
+        tokio::time::advance(UDP_SESSION_TIMEOUT / 2).await;
+        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
+        tokio::time::advance(UDP_SESSION_TIMEOUT / 2).await;
+        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
+
+        tokio::time::advance(UDP_SESSION_TIMEOUT).await;
+        assert!(cache.get(&route_key(53), RunMode::Rule).is_none());
+
+        for port in 0..(ROUTE_CACHE_MAX as u16 + 10) {
+            cache.insert(route_key(port), cached_route(RunMode::Rule));
+        }
+        assert!(cache.0.len() <= ROUTE_CACHE_MAX);
     }
 }

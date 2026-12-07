@@ -68,6 +68,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["net", "codec", "io", "compat"] }
 futures = "0.3"
 async-trait = "0.1"
+arc-swap = "1"
 hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
 hyper-util = "0.1"
 

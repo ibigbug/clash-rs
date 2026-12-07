@@ -95,25 +95,36 @@ impl Router {
         &self.rule_providers
     }
 
+    /// Position of `rule` in this router, so a caller can refer to it
+    /// without borrowing the router.
+    pub(crate) fn rule_index(&self, rule: &RuleEntry) -> Option<usize> {
+        self.rules.iter().position(|r| std::ptr::eq(r, rule))
+    }
+
+    pub(crate) fn rule_at(&self, index: usize) -> Option<&RuleEntry> {
+        self.rules.get(index)
+    }
+
     /// this mutates the session, attaching resolved IP and ASN
     pub async fn match_route(
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&RuleEntry>) {
-        let mut sess_resolved = false;
+        // Resolve at most once per call: after a failure, later IP rules
+        // must not retry, or a DNS outage costs one timeout per rule.
+        let mut resolve_attempted = false;
 
         for r in self.rules.iter() {
             // Resolve IP when needed
-            if sess.destination.is_domain()
+            if !resolve_attempted
                 && r.matcher.should_resolve_ip()
-                && !sess_resolved
-                && let Ok(Some(ip)) = self
-                    .dns_resolver
-                    .resolve(sess.destination.domain().unwrap(), false)
-                    .await
+                && let Some(domain) = sess.destination.domain()
             {
-                sess.resolved_ip = Some(ip);
-                sess_resolved = true;
+                resolve_attempted = true;
+                if let Ok(Some(ip)) = self.dns_resolver.resolve(domain, false).await
+                {
+                    sess.resolved_ip = Some(ip);
+                }
             }
 
             // Lookup geo information with guard clause
@@ -653,6 +664,45 @@ mod tests {
         assert_eq!(route("RULE-SET,cidr,PROXY,no-resolve", 0).await, "MATCH");
         // domain rule-sets never trigger a lookup
         assert_eq!(route("RULE-SET,domains,PROXY", 0).await, "MATCH");
+    }
+
+    /// With DNS down, a connection must pay for one failed lookup, not one
+    /// per IP rule.
+    #[tokio::test]
+    async fn failed_resolution_is_not_retried_per_ip_rule() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .times(1)
+            .returning(|_, _| Err(anyhow::anyhow!("dns down")));
+
+        let router = super::Router::new(
+            [
+                "IP-CIDR,10.0.0.0/8,A",
+                "IP-CIDR,172.16.0.0/12,B",
+                "GEOIP,CN,C",
+            ]
+            .into_iter()
+            .map(|r| RuleType::try_from(r.to_owned()).unwrap())
+            .collect(),
+            Default::default(),
+            Arc::new(resolver),
+            None,
+            None,
+            None,
+            String::new(),
+        )
+        .await;
+
+        let mut sess = Session {
+            destination: crate::session::SocksAddr::Domain(
+                "internal.example".to_owned(),
+                443,
+            ),
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut sess).await.0, "MATCH");
+        assert_eq!(sess.resolved_ip, None);
     }
 
     #[tokio::test]

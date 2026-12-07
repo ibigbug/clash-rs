@@ -1,5 +1,6 @@
 use std::{collections::HashMap, fmt::Display, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
@@ -168,7 +169,9 @@ type RuleParser =
 pub struct RuleProviderImpl {
     name: String,
     fetcher: Option<Fetcher<RuleUpdater, RuleParser>>,
-    inner: Arc<tokio::sync::RwLock<RuleSet>>,
+    /// Swapped wholesale on refresh, so `search` always sees a complete rule
+    /// set: a lock here made matches fail while a refresh held it.
+    inner: Arc<ArcSwap<RuleSet>>,
     behavior: RuleSetBehavior,
     format: RuleSetFormat,
     inline_rules: Option<Vec<String>>,
@@ -190,7 +193,7 @@ impl RuleProviderImpl {
         geodata: Option<GeoDataLookup>,
         inline_rules: Option<Vec<String>>,
     ) -> Self {
-        let inner = Arc::new(tokio::sync::RwLock::new(RuleSet {
+        let inner = Arc::new(ArcSwap::from_pointee(RuleSet {
             rule_count: 0,
             content: match behavior {
                 RuleSetBehavior::Domain => {
@@ -209,11 +212,10 @@ impl RuleProviderImpl {
         let updater: RuleUpdater =
             Box::new(move |input: RuleSet| -> BoxFuture<'static, ()> {
                 let n = n.clone(); // Clone name for the async block
-                let inner: Arc<tokio::sync::RwLock<RuleSet>> = inner_clone.clone();
+                let inner = inner_clone.clone();
                 Box::pin(async move {
-                    let mut inner = inner.write().await;
+                    inner.store(Arc::new(input));
                     trace!("updated rules for provider: {}", n);
-                    *inner = input;
                 })
             });
 
@@ -330,21 +332,13 @@ impl RuleProviderImpl {
 #[async_trait]
 impl RuleProvider for RuleProviderImpl {
     fn search(&self, sess: &Session) -> bool {
-        let inner = self.inner.try_read();
-
-        match inner {
-            Ok(inner) => match &inner.content {
-                RuleContent::Domain(set) => set.has(&sess.destination.host()),
-                RuleContent::Ipcidr(trie) => sess
-                    .resolved_ip
-                    .or(sess.destination.ip())
-                    .is_some_and(|ip| trie.contains(ip)),
-                RuleContent::Classical(fast) => fast.search(sess),
-            },
-            Err(_) => {
-                debug!("rule provider {} is busy", self.name());
-                false
-            }
+        match &self.inner.load().content {
+            RuleContent::Domain(set) => set.has(&sess.destination.host()),
+            RuleContent::Ipcidr(trie) => sess
+                .resolved_ip
+                .or(sess.destination.ip())
+                .is_some_and(|ip| trie.contains(ip)),
+            RuleContent::Classical(fast) => fast.search(sess),
         }
     }
 
@@ -357,8 +351,7 @@ impl RuleProvider for RuleProviderImpl {
     }
 
     async fn list_rules(&self, limit: usize) -> Vec<String> {
-        let inner = self.inner.read().await;
-        match &inner.content {
+        match &self.inner.load().content {
             RuleContent::Classical(fast) => fast.list_rules(limit),
             _ => vec![],
         }
@@ -414,8 +407,7 @@ impl Provider for RuleProviderImpl {
 
             match rules {
                 Ok(content) => {
-                    let mut inner = self.inner.write().await;
-                    *inner = content;
+                    self.inner.store(Arc::new(content));
                 }
                 Err(e) => {
                     return Err(std::io::Error::new(
@@ -464,7 +456,7 @@ impl Provider for RuleProviderImpl {
         m.insert("format".to_owned(), Box::new(self.format().to_string()));
         m.insert(
             "ruleCount".to_owned(),
-            Box::new(self.inner.read().await.rule_count),
+            Box::new(self.inner.load().rule_count),
         );
 
         m
@@ -684,6 +676,77 @@ mod tests {
             destination: SocksAddr::Domain("test.google.com".to_owned(), 443),
             ..Default::default()
         }));
+    }
+
+    /// A refresh must never make the rule set look empty: traffic would fall
+    /// through to later rules (e.g. DIRECT) while it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn search_matches_while_rule_set_refreshes() {
+        let rules: Vec<String> =
+            (0..2000).map(|i| format!("+.d{i}.example")).collect();
+        let payload = rules.join("\n");
+        let dir = tempfile::tempdir().unwrap();
+        let mut mock_vehicle = MockProviderVehicle::new();
+        mock_vehicle.expect_path().return_const(
+            dir.path().join("rule-set.txt").to_str().unwrap().to_owned(),
+        );
+        mock_vehicle
+            .expect_read()
+            .returning(move || Ok(payload.clone().into()));
+        mock_vehicle
+            .expect_typ()
+            .return_const(ProviderVehicleType::Http);
+
+        let provider = Arc::new(RuleProviderImpl::new(
+            "refresh".to_string(),
+            RuleSetBehavior::Domain,
+            RuleSetFormat::Text,
+            None,
+            Some(Arc::new(mock_vehicle)),
+            None,
+            None,
+            None,
+        ));
+        assert_ok!(provider.initialize().await);
+
+        let updater = provider
+            .fetcher
+            .as_ref()
+            .and_then(|f| f.on_update.clone())
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refresher = {
+            let stop = stop.clone();
+            let rules = rules.clone();
+            tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let set = super::make_rules(
+                        RuleSetBehavior::Domain,
+                        rules.clone(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    updater(set).await;
+                }
+            })
+        };
+
+        let sess = Session {
+            destination: SocksAddr::Domain("www.d1999.example".to_owned(), 443),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let mut misses = 0;
+        while started.elapsed() < Duration::from_millis(500) {
+            if !provider.search(&sess) {
+                misses += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        refresher.await.unwrap();
+        assert_eq!(misses, 0, "search missed while the rule set refreshed");
     }
 
     /// A local `type: file` provider is watched automatically (no config flag)
