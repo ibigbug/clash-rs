@@ -533,14 +533,14 @@ impl DeviceManager {
                                                     }
                                                 };
 
+                                                // Without an IPv6 address we can't send this packet, but
+                                                // the association must stay alive for later IPv4 packets:
+                                                // an unbound socket is removed by the `retain` below.
+                                                let unroutable_v6 = ip.is_ipv6() && self.addr_v6.is_none();
                                                 if !socket.is_open() {
-                                                    let local_addr: Option<IpAddr> = match ip {
-                                                        IpAddr::V4(_) => Some(self.addr.into()),
-                                                        IpAddr::V6(_) => self.addr_v6.map(Into::into),
-                                                    };
-                                                    let Some(local_addr) = local_addr else {
-                                                        warn!("wireguard: no ipv6 address configured, dropping udp packet to {}", ip);
-                                                        continue;
+                                                    let local_addr: IpAddr = match (ip, self.addr_v6) {
+                                                        (IpAddr::V6(_), Some(v6)) => v6.into(),
+                                                        _ => self.addr.into(),
                                                     };
                                                     let local_port = match self.udp_port_pool.next().await {
                                                         Ok(port) => port,
@@ -555,6 +555,10 @@ impl DeviceManager {
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
                                                         continue;
                                                     }
+                                                }
+                                                if unroutable_v6 {
+                                                    warn!("wireguard: no ipv6 address configured, dropping udp packet to {}", ip);
+                                                    continue;
                                                 }
 
                                                 match socket.send_slice(&pkt.data, (ip, pkt.dst_addr.port())) {
