@@ -37,7 +37,10 @@ pub async fn new(
         mmdb,
         outbounds,
         rule_dispatch,
-        Some(DEFAULT_OUTBOUND_INTERFACE.clone()),
+        // A copy of the process default as it is now, like before.
+        Some(std::sync::Arc::new(tokio::sync::RwLock::new(
+            DEFAULT_OUTBOUND_INTERFACE.read().await.clone(),
+        ))),
     )
     .await
 }

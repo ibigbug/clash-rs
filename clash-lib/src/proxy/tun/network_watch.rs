@@ -89,6 +89,8 @@ pub(crate) enum Outcome {
 
 pub(crate) struct NetworkWatch {
     iface: SharedOutboundInterface,
+    /// The process default, published with `iface`.
+    process_default: SharedOutboundInterface,
     selection: InterfaceSelection,
     resolver: ThreadSafeDNSResolver,
     repair_route: Option<RouteRepair>,
@@ -112,6 +114,7 @@ impl NetworkWatch {
         };
         Self {
             iface,
+            process_default: DEFAULT_OUTBOUND_INTERFACE.clone(),
             selection,
             resolver,
             repair_route,
@@ -229,7 +232,7 @@ impl NetworkWatch {
             // the process default.
             let mut iface = self.iface.write().await;
             *iface = Some(next.clone());
-            *DEFAULT_OUTBOUND_INTERFACE.write().await = Some(next.clone());
+            *self.process_default.write().await = Some(next.clone());
             drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
@@ -345,10 +348,11 @@ mod tests {
         let selection =
             InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
         let iface = Arc::new(RwLock::new(Some(current)));
-        (
-            NetworkWatch::new(iface.clone(), selection, Arc::new(resolver), false),
-            iface,
-        )
+        let mut watch =
+            NetworkWatch::new(iface.clone(), selection, Arc::new(resolver), false);
+        // Leave the real process default to the tests that run beside these.
+        watch.process_default = Default::default();
+        (watch, iface)
     }
 
     fn event(index: u32) -> LinkEvent {
@@ -425,6 +429,8 @@ mod tests {
         watch.until_rebound(&mut events).await.unwrap();
         assert!(started.elapsed() >= QUIET);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+        let published = watch.process_default.read().await.clone();
+        assert!(published.unwrap().same_binding(&local));
     }
 
     #[tokio::test(start_paused = true)]
