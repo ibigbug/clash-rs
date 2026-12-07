@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{Read, Write},
+    net::TcpListener,
     os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command},
@@ -35,53 +36,84 @@ fn wait_for_api(child: &mut Child, socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The binary stops cleanly on `signal`, rather than being killed by it.
-fn stops_cleanly_on(signal: &str) -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    fs::write(temp.path().join("config.yaml"), "mode: direct")?;
-    // Present so that startup does not download them.
-    fs::write(
-        temp.path().join("Country.mmdb"),
-        include_bytes!("../../clash-lib/tests/data/geo-update.mmdb"),
-    )?;
-    fs::write(temp.path().join("geosite.dat"), "")?;
-    let socket = temp.path().join("api.sock");
-    // Shown when the test fails.
-    let output = temp.path().join("output.log");
+/// clash-rs started in a temporary directory with `config`, its output going
+/// to a log there.
+struct Instance {
+    temp: tempfile::TempDir,
+    child: Child,
+}
 
-    let log = fs::File::create(&output)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_clash-rs"))
-        .args(["--compatibility", "-d"])
-        .arg(temp.path())
-        .arg("--ext-ctl-unix")
-        .arg(&socket)
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
+impl Instance {
+    fn start(config: &str) -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("config.yaml"), config)?;
+        // Present so that startup does not download them.
+        fs::write(
+            temp.path().join("Country.mmdb"),
+            include_bytes!("../../clash-lib/tests/data/geo-update.mmdb"),
+        )?;
+        fs::write(temp.path().join("geosite.dat"), "")?;
+        let log = fs::File::create(temp.path().join("output.log"))?;
+        let child = Command::new(env!("CARGO_BIN_EXE_clash-rs"))
+            .args(["--compatibility", "-d"])
+            .arg(temp.path())
+            .arg("--ext-ctl-unix")
+            .arg(temp.path().join("api.sock"))
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?;
+        Ok(Self { temp, child })
+    }
 
-    let result = (|| -> anyhow::Result<()> {
-        wait_for_api(&mut child, &socket)?;
+    fn socket(&self) -> std::path::PathBuf {
+        self.temp.path().join("api.sock")
+    }
+
+    fn signal(&self, signal: &str) -> anyhow::Result<()> {
         let sent = Command::new("kill")
-            .args(["-s", signal, &child.id().to_string()])
+            .args(["-s", signal, &self.child.id().to_string()])
             .status()?;
         anyhow::ensure!(sent.success(), "kill -s {signal} failed");
+        Ok(())
+    }
+
+    fn wait(&mut self) -> anyhow::Result<std::process::ExitStatus> {
         let deadline = Instant::now() + TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
             }
             anyhow::ensure!(Instant::now() < deadline, "still running");
             std::thread::sleep(Duration::from_millis(100));
-        };
+        }
+    }
+
+    /// Run `test`, adding the output of clash-rs to its error.
+    fn check(
+        mut self,
+        test: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let result = test(&mut self);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        result.map_err(|e| {
+            let output = fs::read_to_string(self.temp.path().join("output.log"))
+                .unwrap_or_default();
+            e.context(format!("output of clash-rs:\n{output}"))
+        })
+    }
+}
+
+/// The binary stops cleanly on `signal`, rather than being killed by it.
+fn stops_cleanly_on(signal: &str) -> anyhow::Result<()> {
+    Instance::start("mode: direct")?.check(|instance| {
+        let socket = instance.socket();
+        wait_for_api(&mut instance.child, &socket)?;
+        instance.signal(signal)?;
+        let status = instance.wait()?;
         // Killed by the signal, the process would have no exit code.
         anyhow::ensure!(status.code() == Some(0), "exited with {status}");
         Ok(())
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result.map_err(|e| {
-        let output = fs::read_to_string(&output).unwrap_or_default();
-        e.context(format!("output of clash-rs:\n{output}"))
     })
 }
 
@@ -93,4 +125,28 @@ fn stops_cleanly_on_sigterm() -> anyhow::Result<()> {
 #[test]
 fn stops_cleanly_on_sigint() -> anyhow::Result<()> {
     stops_cleanly_on("INT")
+}
+
+/// A second signal exits right away, even while starting up is stuck.
+#[test]
+fn second_signal_exits_right_away() -> anyhow::Result<()> {
+    // Accepts the dashboard download and never answers it.
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let config = format!(
+        "mode: direct\nexternal-ui: ui\nexternal-ui-url: http://{}/ui.zip\n",
+        server.local_addr()?
+    );
+    Instance::start(&config)?.check(|instance| {
+        let (_download, _) = server.accept()?;
+        instance.signal("TERM")?;
+        std::thread::sleep(Duration::from_millis(500));
+        anyhow::ensure!(
+            instance.child.try_wait()?.is_none(),
+            "did not wait for startup"
+        );
+        instance.signal("TERM")?;
+        let status = instance.wait()?;
+        anyhow::ensure!(status.code() == Some(130), "exited with {status}");
+        Ok(())
+    })
 }

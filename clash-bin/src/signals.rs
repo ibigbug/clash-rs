@@ -1,13 +1,14 @@
 //! Shutting down on signals. The library leaves them to the binary, since a
 //! signal handler applies to the whole process.
 
-/// Shut the instance down cleanly on Ctrl-C, and on SIGTERM and SIGHUP on
-/// Unix. A further signal, or one before the instance started, exits right
-/// away.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Shut down cleanly on Ctrl-C, and on SIGTERM and SIGHUP on Unix. Starting up
+/// finishes first. A second signal exits right away, without cleaning up.
 pub fn handle() -> Result<(), ctrlc::Error> {
+    static SIGNALLED: AtomicBool = AtomicBool::new(false);
     ctrlc::set_handler(|| {
-        // Without an instance to stop, nothing needs cleaning up.
-        if !clash::shutdown() {
+        if SIGNALLED.swap(true, Ordering::SeqCst) || !clash::shutdown() {
             tracing::warn!("exiting without cleaning up");
             std::process::exit(130);
         }

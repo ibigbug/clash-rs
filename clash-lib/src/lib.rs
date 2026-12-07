@@ -420,6 +420,10 @@ async fn start_with_overrides(
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
 
+    // Stops the API server and the reload loop, on shutdown and on restart.
+    // `shutdown_token` itself is only cancelled from outside.
+    let stop_token = shutdown_token.child_token();
+
     let mut api_runner = Arc::new(app::api::ApiRunner::new(
         controller_cfg.clone(),
         log_tx.clone(),
@@ -427,7 +431,7 @@ async fn start_with_overrides(
         global_state.clone(),
         process.clone(),
         cwd.to_string_lossy().to_string(),
-        Some(shutdown_token.child_token()),
+        Some(stop_token.child_token()),
     ));
 
     // api_runner is not part of components because it requires components to be
@@ -439,7 +443,7 @@ async fn start_with_overrides(
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
 
-    let reload_token = shutdown_token.child_token();
+    let reload_token = stop_token.child_token();
     let reload_process = process.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
@@ -599,8 +603,7 @@ async fn start_with_overrides(
     };
 
     info!("shutting down");
-    // Stops the API server and the reload loop.
-    shutdown_token.cancel();
+    stop_token.cancel();
     // Owns all that is left to stop: a reload under way stops what it built
     // once it sees the shutdown, then the components in use are stopped.
     let mut stop = Box::pin(async move {
@@ -622,7 +625,8 @@ async fn start_with_overrides(
         tokio::spawn(stop);
         return Err(Error::Operation(msg));
     }
-    if restarting {
+    // A shutdown asked for while cleaning up for a restart wins over it.
+    if restarting && !shutdown_token.is_cancelled() {
         let e = process.exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
