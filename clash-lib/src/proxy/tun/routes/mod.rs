@@ -7,6 +7,8 @@ pub use windows::maybe_routes_clean_up;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod scoped_default;
 #[cfg(target_os = "macos")]
 use macos::add_route;
 #[cfg(target_os = "macos")]

@@ -19,7 +19,10 @@
 use std::{
     future::Future,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -45,10 +48,12 @@ const REPAIR_RETRY_MAX: Duration = Duration::from_secs(60);
 /// Points the scoped default route at the given interface.
 type RouteRepair = Arc<dyn Fn(&OutboundInterface) -> io::Result<()> + Send + Sync>;
 
-/// A route repair that failed, and when to try it again.
+/// A route repair that failed, and when to try it again. Interface events
+/// in the meantime don't move the retry.
 struct PendingRepair {
     iface: OutboundInterface,
     delay: Duration,
+    due: Instant,
 }
 
 pub(crate) trait LinkEvents: Send {
@@ -95,6 +100,17 @@ pub(crate) struct NetworkWatch {
     resolver: ThreadSafeDNSResolver,
     repair_route: Option<RouteRepair>,
     pending_repair: Mutex<Option<PendingRepair>>,
+    /// Cleared when the watch ends, so a route repair still running on the
+    /// blocking pool does nothing after the TUN cleaned up its routes.
+    active: Arc<AtomicBool>,
+    /// The latest DNS reset, which runs beside the watch.
+    dns_reset: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for NetworkWatch {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
 }
 
 impl NetworkWatch {
@@ -104,9 +120,14 @@ impl NetworkWatch {
         resolver: ThreadSafeDNSResolver,
         route_all: bool,
     ) -> Self {
+        let active = Arc::new(AtomicBool::new(true));
         #[cfg(target_os = "macos")]
-        let repair_route = route_all
-            .then(|| Arc::new(super::routes::repair_default_route) as RouteRepair);
+        let repair_route = route_all.then(|| {
+            let active = active.clone();
+            Arc::new(move |iface: &OutboundInterface| {
+                super::routes::repair_default_route(iface, &active)
+            }) as RouteRepair
+        });
         #[cfg(not(target_os = "macos"))]
         let repair_route = {
             let _ = route_all;
@@ -119,6 +140,8 @@ impl NetworkWatch {
             resolver,
             repair_route,
             pending_repair: Mutex::new(None),
+            active,
+            dns_reset: Mutex::new(None),
         }
     }
 
@@ -142,10 +165,14 @@ impl NetworkWatch {
                 true
             }
         };
-        *self.pending_repair.lock().unwrap() = failed.then(|| PendingRepair {
-            iface,
-            delay: delay
-                .map_or(REPAIR_RETRY_FIRST, |d| (d * 2).min(REPAIR_RETRY_MAX)),
+        *self.pending_repair.lock().unwrap() = failed.then(|| {
+            let delay =
+                delay.map_or(REPAIR_RETRY_FIRST, |d| (d * 2).min(REPAIR_RETRY_MAX));
+            PendingRepair {
+                iface,
+                delay,
+                due: Instant::now() + delay,
+            }
         });
     }
 
@@ -156,17 +183,12 @@ impl NetworkWatch {
         events: &mut impl LinkEvents,
     ) -> io::Result<LinkEvent> {
         loop {
-            let delay = self
-                .pending_repair
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|p| p.delay);
+            let due = self.pending_repair.lock().unwrap().as_ref().map(|p| p.due);
             tokio::select! {
                 event = events.next() => return event,
-                () = sleep(delay.unwrap_or_default()), if delay.is_some() => {
+                () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                     let pending = self.pending_repair.lock().unwrap().take();
-                    if let Some(PendingRepair { iface, delay }) = pending {
+                    if let Some(PendingRepair { iface, delay, .. }) = pending {
                         info!("retrying the default route repair for {}", iface.name);
                         self.repair(iface, Some(delay)).await;
                     }
@@ -240,7 +262,12 @@ impl NetworkWatch {
 
         self.repair(next.clone(), None).await;
 
-        self.resolver.reset_connections().await;
+        // A DNS client in the middle of reconnecting holds its lock for
+        // seconds; that must not hold up the rebind.
+        let resolver = self.resolver.clone();
+        *self.dns_reset.lock().unwrap() = Some(tokio::spawn(async move {
+            resolver.reset_connections().await;
+        }));
 
         if rebound {
             Outcome::Rebound
@@ -355,6 +382,12 @@ mod tests {
         (watch, iface)
     }
 
+    /// Waits for the DNS reset `refresh` started in the background.
+    async fn dns_reset_done(watch: &NetworkWatch) {
+        let reset = watch.dns_reset.lock().unwrap().take();
+        reset.expect("a DNS reset").await.unwrap();
+    }
+
     fn event(index: u32) -> LinkEvent {
         LinkEvent {
             index,
@@ -377,6 +410,7 @@ mod tests {
         let (watch, _) = watch(&local, local.clone(), 1);
         assert!(watch.affects_outbound(event(local.index)).await);
         assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+        dns_reset_done(&watch).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -397,6 +431,7 @@ mod tests {
         let mut events = Channel(rx);
 
         assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+        dns_reset_done(&watch).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
         let started = Instant::now();
@@ -410,6 +445,50 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert!(watch.pending_repair.lock().unwrap().is_none());
         assert!(started.elapsed() >= REPAIR_RETRY_FIRST * 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interface_events_do_not_postpone_a_route_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let local = local_interface();
+        let (mut watch, _) = watch(&local, local.clone(), 1);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("route add failed"))
+        }));
+        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+        dns_reset_done(&watch).await;
+
+        // An unrelated event every 400ms, each one handled as it arrives.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+        let sender = tokio::spawn(async move {
+            while tx.send(event(u32::MAX)).is_ok() {
+                sleep(Duration::from_millis(400)).await;
+            }
+        });
+        let started = Instant::now();
+        while started.elapsed() < REPAIR_RETRY_FIRST + QUIET / 2 {
+            watch.next_event(&mut events).await.unwrap();
+        }
+        sender.abort();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "retried after 1s");
+    }
+
+    #[test]
+    fn ending_the_watch_stops_route_repairs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let local = local_interface();
+        let (watch, _) = watch(&local, local.clone(), 0);
+        let active = watch.active.clone();
+        assert!(active.load(Ordering::SeqCst));
+        drop(watch);
+        assert!(!active.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -427,6 +506,7 @@ mod tests {
         }
         let started = Instant::now();
         watch.until_rebound(&mut events).await.unwrap();
+        dns_reset_done(&watch).await;
         assert!(started.elapsed() >= QUIET);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
         let published = watch.process_default.read().await.clone();
@@ -453,6 +533,7 @@ mod tests {
         });
         let started = Instant::now();
         watch.until_rebound(&mut events).await.unwrap();
+        dns_reset_done(&watch).await;
         assert!(started.elapsed() <= SETTLE_LIMIT + QUIET);
         sender.abort();
     }

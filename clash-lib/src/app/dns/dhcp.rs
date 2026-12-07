@@ -33,6 +33,8 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Inner {
     clients: Vec<ThreadSafeDNSClient>,
+    /// Bumped by `reset`: servers discovered before it are not kept.
+    generation: u64,
     iface_expires_at: std::time::Instant,
     dns_expires_at: std::time::Instant,
     iface_addr: ipnet::IpNet,
@@ -80,7 +82,11 @@ impl Client for DhcpClient {
     /// Forget the discovered servers, so the next exchange asks DHCP again:
     /// the network may have changed.
     async fn reset(&self) {
-        let clients = std::mem::take(&mut self.inner.lock().await.clients);
+        let clients = {
+            let mut inner = self.inner.lock().await;
+            inner.generation += 1;
+            std::mem::take(&mut inner.clients)
+        };
         futures::future::join_all(clients.iter().map(|c| c.reset())).await;
     }
 }
@@ -100,6 +106,7 @@ impl DhcpClient {
             default_iface,
             inner: Mutex::new(Inner {
                 clients: vec![],
+                generation: 0,
                 iface_expires_at: Instant::now(),
                 dns_expires_at: Instant::now(),
                 iface_addr: ipnet::IpNet::default(),
@@ -109,12 +116,11 @@ impl DhcpClient {
     }
 
     async fn resolve(&self) -> io::Result<Vec<ThreadSafeDNSClient>> {
+        let generation = self.inner.lock().await.generation;
         let expired = self.update_if_lease_expired().await?;
         if expired {
             let dns = probe_dns_server(&self.iface).await?;
-            let mut inner = self.inner.lock().await;
-
-            inner.clients = make_clients(
+            let clients = make_clients(
                 dns.into_iter()
                     .map(|s| NameServer {
                         net: DNSNetMode::Udp,
@@ -132,9 +138,28 @@ impl DhcpClient {
                 self.default_iface.clone(),
             )
             .await;
+            // Servers discovered across a reset may belong to the previous
+            // network: use them this once, but ask DHCP again next time.
+            if !self.store_discovered(generation, clients.clone()).await {
+                return Ok(clients);
+            }
         }
 
         Ok(self.inner.lock().await.clients.clone())
+    }
+
+    /// Keeps `clients` unless a reset happened since `generation`.
+    async fn store_discovered(
+        &self,
+        generation: u64,
+        clients: Vec<ThreadSafeDNSClient>,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        let current = inner.generation == generation;
+        if current {
+            inner.clients = clients;
+        }
+        current
     }
 
     /// Check if interface updated or DHCP changed
@@ -354,6 +379,31 @@ mod test {
 
         assert!(upstream.0.load(Ordering::Relaxed));
         assert!(client.inner.lock().await.clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discoveries_from_before_a_reset_are_not_kept() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+
+        let before = client.inner.lock().await.generation;
+        client.reset().await;
+        assert!(
+            !client
+                .store_discovered(before, vec![upstream.clone()])
+                .await
+        );
+        assert!(client.inner.lock().await.clients.is_empty());
+
+        let after = client.inner.lock().await.generation;
+        assert!(client.store_discovered(after, vec![upstream]).await);
+        assert_eq!(client.inner.lock().await.clients.len(), 1);
     }
 
     #[tokio::test]
