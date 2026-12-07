@@ -510,6 +510,15 @@ pub async fn copy_bidirectional(
     }
 }
 
+/// Safety-net application-layer idle timeout for bidirectional TCP copies.
+///
+/// Long-lived streams (LLM SSE prefill/thinking, interactive SSH, gRPC, HTTP/2
+/// connection pools) can legitimately stay quiet at the application layer for
+/// minutes while TCP keep-alive probes keep the transport alive and detect dead
+/// peers. A 60-second cutoff terminates live streams and even undercuts common
+/// HTTP pool defaults (e.g. Go's 90s `IdleConnTimeout`).
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+
 pub async fn copy_buf_bidirectional_with_timeout<A, B>(
     a: &mut A,
     b: &mut B,
@@ -521,7 +530,29 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let idle_timeout_duration = Duration::from_secs(60);
+    copy_buf_bidirectional_with_idle_timeout(
+        a,
+        b,
+        size,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        DEFAULT_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn copy_buf_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    size: usize,
+    a_to_b_timeout_duration: Duration,
+    b_to_a_timeout_duration: Duration,
+    idle_timeout_duration: Duration,
+) -> Result<(u64, u64), CopyBidirectionalError>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     CopyBidirectional {
         a,
         b,
@@ -663,5 +694,70 @@ mod tests {
         assert_eq!(a_to_b, data.len() as u64);
         assert_eq!(b_to_a, 0);
         assert_eq!(received, data);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_copy_buf_bidirectional_survives_multi_minute_idle_pause() {
+        let (mut client_io, mut server_io) = duplex(16 * 1024);
+        let (mut proxy_client, mut proxy_server) = duplex(16 * 1024);
+
+        let copy_task = tokio::spawn(async move {
+            copy_buf_bidirectional_with_timeout(
+                &mut server_io,
+                &mut proxy_client,
+                4 * 1024,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .await
+        });
+
+        client_io.write_all(b"POST /stream").await.unwrap();
+        let mut req = [0u8; 12];
+        proxy_server.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"POST /stream");
+
+        // Simulate a 3-minute quiet pause (e.g. LLM prefill/thinking or SSH idle)
+        // well beyond the old 60-second cutoff.
+        tokio::time::advance(Duration::from_secs(180)).await;
+        tokio::task::yield_now().await;
+
+        proxy_server.write_all(b"data: ok\n").await.unwrap();
+        let mut resp = [0u8; 9];
+        client_io.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"data: ok\n");
+
+        client_io.shutdown().await.unwrap();
+        proxy_server.shutdown().await.unwrap();
+
+        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        assert_eq!(a_to_b, 12);
+        assert_eq!(b_to_a, 9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_copy_buf_bidirectional_closes_after_idle_timeout() {
+        let (mut client_io, mut server_io) = duplex(16 * 1024);
+        let (mut proxy_client, mut proxy_server) = duplex(16 * 1024);
+
+        let copy_task = tokio::spawn(async move {
+            copy_buf_bidirectional_with_idle_timeout(
+                &mut server_io,
+                &mut proxy_client,
+                4 * 1024,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                Duration::from_secs(300),
+            )
+            .await
+        });
+
+        tokio::time::advance(Duration::from_secs(301)).await;
+
+        let mut buf = [0u8; 16];
+        assert_eq!(client_io.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(proxy_server.read(&mut buf).await.unwrap(), 0);
+        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        assert_eq!((a_to_b, b_to_a), (0, 0));
     }
 }

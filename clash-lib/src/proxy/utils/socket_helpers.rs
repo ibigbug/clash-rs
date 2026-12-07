@@ -39,6 +39,20 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     s.set_nodelay(true)
 }
 
+const OUTBOUND_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const OUTBOUND_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "windows"))]
+const OUTBOUND_TCP_KEEPALIVE_RETRIES: u32 = 6;
+
+fn outbound_tcp_keepalive() -> TcpKeepalive {
+    let keepalive = TcpKeepalive::new()
+        .with_time(OUTBOUND_TCP_KEEPALIVE_IDLE)
+        .with_interval(OUTBOUND_TCP_KEEPALIVE_INTERVAL);
+    #[cfg(not(target_os = "windows"))]
+    let keepalive = keepalive.with_retries(OUTBOUND_TCP_KEEPALIVE_RETRIES);
+    keepalive
+}
+
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
@@ -78,6 +92,12 @@ pub async fn new_tcp_stream(
     }
 
     socket.set_keepalive(true)?;
+    // OS default keepalive idle is 2 hours on macOS/Windows, leaving quiet
+    // long-lived streams (SSE, SSH, WebSocket) exposed to NAT/middlebox idle
+    // eviction while delaying detection of genuinely dead peers.
+    if let Err(err) = socket.set_tcp_keepalive(&outbound_tcp_keepalive()) {
+        trace!("failed to configure outbound tcp keepalive: {err}");
+    }
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
@@ -725,6 +745,24 @@ mod tests {
         assert!(
             stream.is_ok(),
             "Happy Eyeballs should connect to the working address"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_new_tcp_stream_enables_outbound_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let stream = super::new_tcp_stream(addr, None, None).await.unwrap();
+        let _peer = accept.await.unwrap().unwrap();
+
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert!(sock_ref.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+        assert_eq!(
+            sock_ref.tcp_keepalive_time().unwrap(),
+            super::OUTBOUND_TCP_KEEPALIVE_IDLE
         );
     }
 }
