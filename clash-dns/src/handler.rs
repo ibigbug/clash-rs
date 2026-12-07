@@ -458,26 +458,20 @@ mod tests {
             .boxed()
         });
 
-        // Bind to port 0 to get OS-assigned available ports
+        // Bind to port 0 to get OS-assigned available ports. Keep every
+        // socket open until all ports are chosen: one closed early can hand
+        // its port to the next bind, and two listeners would then collide.
         let udp_sock = UdpSocket::bind("127.0.0.1:0").await?;
-        let udp_addr = udp_sock.local_addr()?;
-        drop(udp_sock);
-
         let tcp_sock = TcpListener::bind("127.0.0.1:0").await?;
-        let tcp_addr = tcp_sock.local_addr()?;
-        drop(tcp_sock);
-
         let dot_sock = TcpListener::bind("127.0.0.1:0").await?;
-        let dot_addr = dot_sock.local_addr()?;
-        drop(dot_sock);
-
         let doh_sock = TcpListener::bind("127.0.0.1:0").await?;
-        let doh_addr = doh_sock.local_addr()?;
-        drop(doh_sock);
-
         let doh3_sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_addr = udp_sock.local_addr()?;
+        let tcp_addr = tcp_sock.local_addr()?;
+        let dot_addr = dot_sock.local_addr()?;
+        let doh_addr = doh_sock.local_addr()?;
         let doh3_addr = doh3_sock.local_addr()?;
-        drop(doh3_sock);
+        drop((udp_sock, tcp_sock, dot_sock, doh_sock, doh3_sock));
 
         eprintln!(
             "Test using ports - UDP:{}, TCP:{}, DoT:{}, DoH:{}, DoH3:{}",
