@@ -116,9 +116,11 @@ impl DhcpClient {
     }
 
     async fn resolve(&self) -> io::Result<Vec<ThreadSafeDNSClient>> {
-        let generation = self.inner.lock().await.generation;
-        let expired = self.update_if_lease_expired().await?;
-        if expired {
+        let generation = match self.check_lease().await? {
+            Lease::Valid(clients) => return Ok(clients),
+            Lease::Expired { generation } => generation,
+        };
+        {
             let dns = probe_dns_server(&self.iface).await?;
             let clients = make_clients(
                 dns.into_iter()
@@ -140,12 +142,9 @@ impl DhcpClient {
             .await;
             // Servers discovered across a reset may belong to the previous
             // network: use them this once, but ask DHCP again next time.
-            if !self.store_discovered(generation, clients.clone()).await {
-                return Ok(clients);
-            }
+            self.store_discovered(generation, clients.clone()).await;
+            Ok(clients)
         }
-
-        Ok(self.inner.lock().await.clients.clone())
     }
 
     /// Keeps `clients` unless a reset happened since `generation`.
@@ -162,16 +161,20 @@ impl DhcpClient {
         current
     }
 
-    /// Check if interface updated or DHCP changed
-    /// and update if necessary
-    async fn update_if_lease_expired(&self) -> io::Result<bool> {
+    /// Check if interface updated or DHCP changed and update if necessary.
+    /// The cached servers are taken with the decision, so a reset in between
+    /// cannot leave a valid lease without servers.
+    async fn check_lease(&self) -> io::Result<Lease> {
         let mut inner = self.inner.lock().await;
+        let expired = Lease::Expired {
+            generation: inner.generation,
+        };
         if inner.clients.is_empty() {
-            return Ok(true);
+            return Ok(expired);
         }
 
         if Instant::now() < inner.iface_expires_at {
-            return Ok(false);
+            return Ok(Lease::Valid(inner.clients.clone()));
         }
 
         inner.iface_expires_at = Instant::now().add(IFACE_TTL);
@@ -191,7 +194,7 @@ impl DhcpClient {
                     self.iface
                 )))?
         {
-            Ok(false)
+            Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
             inner.iface_addr = ipnet::IpNet::new(
@@ -205,9 +208,16 @@ impl DhcpClient {
                     iface.netmask_v4.expect("expect netmask parse error")
                 ))
             })?;
-            Ok(true)
+            Ok(expired)
         }
     }
+}
+
+enum Lease {
+    /// The servers discovered before, still current.
+    Valid(Vec<ThreadSafeDNSClient>),
+    /// Ask DHCP again; `generation` is the reset count when this was decided.
+    Expired { generation: u64 },
 }
 
 async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> {
@@ -379,6 +389,29 @@ mod test {
 
         assert!(upstream.0.load(Ordering::Relaxed));
         assert!(client.inner.lock().await.clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_valid_lease_comes_with_its_servers() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        {
+            let mut inner = client.inner.lock().await;
+            inner.clients = vec![Arc::new(Upstream::default())];
+            inner.iface_expires_at = std::time::Instant::now() + super::IFACE_TTL;
+        }
+        // Reset after the decision: the servers taken with it stay usable.
+        let lease = client.check_lease().await.unwrap();
+        client.reset().await;
+        assert!(matches!(lease, super::Lease::Valid(clients) if clients.len() == 1));
+        assert!(matches!(
+            client.check_lease().await.unwrap(),
+            super::Lease::Expired { generation: 1 }
+        ));
     }
 
     #[tokio::test]

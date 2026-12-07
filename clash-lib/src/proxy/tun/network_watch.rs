@@ -26,14 +26,14 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 use tracing::{error, info, warn};
 
 use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
         DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
-        SharedOutboundInterface, link_monitor::LinkEvent,
+        SharedOutboundInterface, get_interface_by_name, link_monitor::LinkEvent,
     },
 };
 
@@ -176,6 +176,27 @@ impl NetworkWatch {
         });
     }
 
+    /// Completes when a failed route repair is due to be retried; never if
+    /// there is none.
+    async fn retry_due(&self) {
+        let due = self.pending_repair.lock().unwrap().as_ref().map(|p| p.due);
+        match due {
+            Some(due) => sleep_until(due).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Retries the failed route repair, with the interface's current
+    /// addresses: they decide which routes it needs.
+    async fn retry_repair(&self) {
+        let pending = self.pending_repair.lock().unwrap().take();
+        if let Some(PendingRepair { iface, delay, .. }) = pending {
+            info!("retrying the default route repair for {}", iface.name);
+            let iface = get_interface_by_name(&iface.name).unwrap_or(iface);
+            self.repair(iface, Some(delay)).await;
+        }
+    }
+
     /// Waits for the next interface event, retrying a failed route repair
     /// in the meantime.
     async fn next_event(
@@ -183,16 +204,9 @@ impl NetworkWatch {
         events: &mut impl LinkEvents,
     ) -> io::Result<LinkEvent> {
         loop {
-            let due = self.pending_repair.lock().unwrap().as_ref().map(|p| p.due);
             tokio::select! {
                 event = events.next() => return event,
-                () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
-                    let pending = self.pending_repair.lock().unwrap().take();
-                    if let Some(PendingRepair { iface, delay, .. }) = pending {
-                        info!("retrying the default route repair for {}", iface.name);
-                        self.repair(iface, Some(delay)).await;
-                    }
-                }
+                () = self.retry_due() => self.retry_repair().await,
             }
         }
     }
@@ -216,13 +230,16 @@ impl NetworkWatch {
             let mut affected =
                 self.affects_outbound(self.next_event(events).await?).await;
             let limit = Instant::now() + SETTLE_LIMIT;
+            let mut quiet = Instant::now() + QUIET;
             loop {
                 tokio::select! {
                     event = events.next() => {
                         affected |= self.affects_outbound(event?).await;
+                        quiet = Instant::now() + QUIET;
                     }
-                    () = sleep(QUIET) => break,
-                    () = sleep_until(limit) => break,
+                    () = sleep_until(quiet.min(limit)) => break,
+                    // A retry doesn't restart the quiet period.
+                    () = self.retry_due() => self.retry_repair().await,
                 }
             }
             if self.refresh(affected).await == Outcome::Rebound {
@@ -332,7 +349,10 @@ impl NetworkWatcher {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::{RwLock, mpsc};
+    use tokio::{
+        sync::{RwLock, mpsc},
+        time::sleep,
+    };
 
     use super::*;
     use crate::app::{
@@ -469,12 +489,38 @@ mod tests {
                 sleep(Duration::from_millis(400)).await;
             }
         });
-        let started = Instant::now();
-        while started.elapsed() < REPAIR_RETRY_FIRST + QUIET / 2 {
-            watch.next_event(&mut events).await.unwrap();
-        }
+        // The events keep the watch settling, which must not hold up the
+        // retry either.
+        let waited = tokio::time::timeout(
+            REPAIR_RETRY_FIRST + QUIET / 2,
+            watch.until_rebound(&mut events),
+        )
+        .await;
         sender.abort();
+        assert!(waited.is_err(), "still settling");
         assert_eq!(attempts.load(Ordering::SeqCst), 2, "retried after 1s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_route_retry_uses_the_current_addresses() {
+        let local = local_interface();
+        let (mut watch, _) = watch(&local, local.clone(), 0);
+        let (tx, mut seen) = mpsc::unbounded_channel();
+        watch.repair_route = Some(Arc::new(move |iface: &OutboundInterface| {
+            tx.send(iface.clone()).unwrap();
+            Ok(())
+        }));
+        let stale = OutboundInterface {
+            addr_v4: Some("203.0.113.9".parse().unwrap()),
+            ..local.clone()
+        };
+        *watch.pending_repair.lock().unwrap() = Some(PendingRepair {
+            iface: stale,
+            delay: REPAIR_RETRY_FIRST,
+            due: Instant::now(),
+        });
+        watch.retry_repair().await;
+        assert_eq!(seen.recv().await.unwrap().addr_v4, local.addr_v4);
     }
 
     #[test]

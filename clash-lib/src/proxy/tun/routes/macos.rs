@@ -52,11 +52,11 @@ struct Route;
 impl RouteCommand for Route {
     fn run(&self, args: &[&str]) -> std::io::Result<RouteOutput> {
         let output = std::process::Command::new("route").args(args).output()?;
-        Ok(RouteOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        Ok(RouteOutput::new(
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
     }
 }
 

@@ -11,9 +11,36 @@ use tracing::warn;
 use crate::{app::net::OutboundInterface, common::errors::new_io_error};
 
 pub(crate) struct RouteOutput {
-    pub success: bool,
-    pub stdout: String,
-    pub stderr: String,
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl RouteOutput {
+    /// `route` can report a routing socket error, such as `File exists` or
+    /// `Network is unreachable`, and still exit with 0: such output is a
+    /// failure too.
+    pub fn new(exit_success: bool, stdout: String, stderr: String) -> Self {
+        let reported = |text: &str| text.contains("routing socket");
+        Self {
+            success: exit_success && !reported(&stdout) && !reported(&stderr),
+            stdout,
+            stderr,
+        }
+    }
+
+    fn mentions(&self, text: &str) -> bool {
+        self.stderr.contains(text) || self.stdout.contains(text)
+    }
+
+    fn error(&self) -> String {
+        let stderr = self.stderr.trim();
+        if stderr.is_empty() {
+            self.stdout.trim().to_owned()
+        } else {
+            stderr.to_owned()
+        }
+    }
 }
 
 /// Runs `route` with the given arguments.
@@ -62,6 +89,20 @@ fn is_gateway(gateway: &str, v6: bool) -> bool {
     } else {
         address.parse::<std::net::Ipv4Addr>().is_ok()
     }
+}
+
+/// The `route` arguments of the scoped default route through `gateway`.
+fn route_args(iface: &str, v6: bool, gateway: &str) -> Vec<String> {
+    let args: &[&str] = if v6 {
+        &["-inet6", "-ifscope", iface, "::/0", gateway]
+    } else {
+        &["-ifscope", iface, "0/0", gateway]
+    };
+    args.iter().map(|&arg| arg.to_owned()).collect()
+}
+
+fn is_v6_route(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| arg == "-inet6")
 }
 
 impl ScopedDefaults {
@@ -120,28 +161,28 @@ impl ScopedDefaults {
         ]
         .concat();
         let output = cmd.run(&add)?;
-        // `route` can report a routing socket error and still exit with 0.
-        let exists = output.stderr.contains("File exists")
-            || output.stdout.contains("File exists");
-        if output.success && !exists {
-            self.added.push(args);
+        if output.success {
+            if !self.added.contains(&args) {
+                self.added.push(args);
+            }
             return Ok(());
         }
-        if !exists {
+        if !output.mentions("File exists") {
             return Err(new_io_error(format!(
                 "route add {line} failed: {}",
-                output.stderr.trim()
+                output.error()
             )));
         }
-        // Present already, left by a run that crashed or added by the system
-        // or another program. It may point at a gateway that is gone: make it
-        // use the current one, and leave it there on clean-up.
+        // Present already: ours from an earlier attempt, left by a run that
+        // crashed, or added by the system or another program. It may point at
+        // a gateway that is gone: make it use the current one. One that was
+        // not ours is left there on clean-up.
         warn!("route already present, executing: route change {line}");
         let mut change = add;
         change[0] = "change";
         let failure = match cmd.run(&change) {
             Ok(o) if o.success => return Ok(()),
-            Ok(o) => o.stderr.trim().to_owned(),
+            Ok(o) => o.error(),
             Err(e) => e.to_string(),
         };
         let message = format!("route change {line} failed: {failure}");
@@ -164,22 +205,28 @@ impl ScopedDefaults {
     ) -> io::Result<(bool, bool)> {
         let gateway_v4 = Self::gateway(cmd, iface, false, mode)?;
         if let Some(gateway) = &gateway_v4 {
-            let args = ["-ifscope", iface, "0/0", gateway];
-            self.add(cmd, args.map(str::to_owned).to_vec(), mode)?;
+            self.add(cmd, route_args(iface, false, gateway), mode)?;
         }
         let gateway_v6 = Self::gateway(cmd, iface, true, mode)?;
         if let Some(gateway) = &gateway_v6 {
-            let args = ["-inet6", "-ifscope", iface, "::/0", gateway];
-            self.add(cmd, args.map(str::to_owned).to_vec(), mode)?;
+            self.add(cmd, route_args(iface, true, gateway), mode)?;
         }
         Ok((gateway_v4.is_some(), gateway_v6.is_some()))
     }
 
-    /// Deletes the routes added before. One that cannot be deleted, other
-    /// than because it is gone, stays recorded for clean-up.
-    fn remove_added(&mut self, cmd: &impl RouteCommand) -> io::Result<()> {
+    /// Deletes the added routes `which` selects. One that cannot be deleted,
+    /// other than because it is gone, stays recorded for clean-up.
+    fn remove(
+        &mut self,
+        cmd: &impl RouteCommand,
+        which: impl Fn(&[String]) -> bool,
+    ) -> io::Result<()> {
         let mut result = Ok(());
-        for args in std::mem::take(&mut self.added) {
+        let (selected, kept) = std::mem::take(&mut self.added)
+            .into_iter()
+            .partition(|a| which(a));
+        self.added = kept;
+        for args in selected {
             warn!("executing: route delete {}", args.join(" "));
             let delete = [
                 &["delete"][..],
@@ -187,9 +234,8 @@ impl ScopedDefaults {
             ]
             .concat();
             let failure = match cmd.run(&delete) {
-                Ok(o) if o.success => continue,
-                Ok(o) if o.stderr.contains("not in table") => continue,
-                Ok(o) => o.stderr.trim().to_owned(),
+                Ok(o) if o.success || o.mentions("not in table") => continue,
+                Ok(o) => o.error(),
                 Err(e) => e.to_string(),
             };
             result = Err(new_io_error(format!(
@@ -201,31 +247,69 @@ impl ScopedDefaults {
         result
     }
 
+    /// Points the family's scoped default route at the current gateway of
+    /// `iface`, and returns whether it has one. A route that is still
+    /// correct is kept rather than deleted and added again.
+    fn repair_family(
+        &mut self,
+        cmd: &impl RouteCommand,
+        iface: &str,
+        v6: bool,
+    ) -> io::Result<bool> {
+        let gateway = Self::gateway(cmd, iface, v6, Install::Repair)?;
+        let wanted = gateway.map(|gateway| route_args(iface, v6, &gateway));
+        // The kernel may already have dropped the old routes with the address
+        // they used.
+        let stale = |args: &[String]| {
+            is_v6_route(args) == v6 && wanted.as_deref() != Some(args)
+        };
+        if let Err(e) = self.remove(cmd, stale) {
+            warn!("{e}");
+        }
+        match wanted {
+            Some(args) => self.add(cmd, args, Install::Repair).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     /// Points the scoped default routes at `iface` and its current gateways
-    /// again, after the network changed. Fails, so the caller retries, unless
-    /// every family `iface` has an address for got a correct route.
+    /// again, after the network changed. Each family is repaired on its own.
+    /// Fails, so the caller retries, unless every family `iface` needs got a
+    /// correct route: IPv4 when it has an IPv4 address or nothing else works,
+    /// IPv6 when it has a global IPv6 address. A unique-local address alone
+    /// may well have no router.
     pub(crate) fn repair(
         &mut self,
         cmd: &impl RouteCommand,
         iface: &OutboundInterface,
     ) -> io::Result<()> {
-        // The kernel may already have dropped the old routes with the address
-        // they used.
-        if let Err(e) = self.remove_added(cmd) {
-            warn!("{e}");
+        let v4 = self.repair_family(cmd, &iface.name, false);
+        let v6 = self.repair_family(cmd, &iface.name, true);
+        let has_v6 = matches!(v6, Ok(true));
+        let needs_v6 = iface.addr_v6.is_some_and(|addr| !addr.is_unique_local());
+        let mut failures = Vec::new();
+        match v4 {
+            Ok(true) => {}
+            Ok(false) if iface.addr_v4.is_some() || !has_v6 => failures
+                .push(format!("no IPv4 default gateway on {} yet", iface.name)),
+            Ok(false) => {}
+            Err(e) => failures.push(e.to_string()),
         }
-        let (v4, v6) = self.install(cmd, &iface.name, Install::Repair)?;
-        if !v4 && (iface.addr_v4.is_some() || !v6) {
-            return Err(new_io_error(format!(
-                "no IPv4 default gateway on {} yet",
-                iface.name
-            )));
+        match v6 {
+            Ok(false) if needs_v6 => failures
+                .push(format!("no IPv6 default gateway on {} yet", iface.name)),
+            Ok(_) => {}
+            Err(e) => failures.push(e.to_string()),
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(new_io_error(failures.join("; ")))
+        }
     }
 
     pub(crate) fn clean_up(&mut self, cmd: &impl RouteCommand) -> io::Result<()> {
-        self.remove_added(cmd)
+        self.remove(cmd, |_| true)
     }
 }
 
@@ -253,11 +337,7 @@ mod tests {
         ) -> Self {
             self.replies.borrow_mut().push_back((
                 prefix,
-                RouteOutput {
-                    success,
-                    stdout: stdout.into(),
-                    stderr: stderr.into(),
-                },
+                RouteOutput::new(success, stdout.into(), stderr.into()),
             ));
             self
         }
@@ -321,8 +401,8 @@ mod tests {
             ],
         };
         let cmd = Script::default()
-            .ok("delete -ifscope en0 0/0 10.0.0.1")
             .get("192.168.1.1", "en0")
+            .ok("delete -ifscope en0 0/0 10.0.0.1")
             .ok("add -ifscope en0 0/0 192.168.1.1")
             .missing()
             .missing();
@@ -380,16 +460,122 @@ mod tests {
                     "",
                     "route: writing to routing socket: not in table",
                 )
+                .missing()
+                .missing()
         };
         let mut routes = ScopedDefaults::new();
         assert!(routes.repair(&cmd(), &en0(true)).is_err());
         assert!(routes.added.is_empty());
 
-        let cmd = cmd().missing().missing();
         assert_eq!(
-            routes.install(&cmd, "en0", Install::Startup).unwrap(),
+            routes.install(&cmd(), "en0", Install::Startup).unwrap(),
             (true, false)
         );
+    }
+
+    #[test]
+    fn route_errors_count_even_when_route_exits_with_0() {
+        let error = "route: writing to routing socket: Network is unreachable";
+        let cmd = Script::default()
+            .get("192.168.1.1", "en0")
+            .reply(
+                "add -ifscope en0",
+                true,
+                "add net default: gateway 192.168.1.1: Network is unreachable",
+                error,
+            )
+            .missing()
+            .missing();
+        let mut routes = ScopedDefaults::new();
+        assert!(routes.repair(&cmd, &en0(true)).is_err());
+        assert!(routes.added.is_empty(), "a rejected route is not recorded");
+
+        let cmd = Script::default()
+            .get("192.168.1.1", "en0")
+            .reply(
+                "add -ifscope en0",
+                true,
+                "",
+                "route: writing to routing socket: File exists",
+            )
+            .reply("change -ifscope en0", true, "", error)
+            .missing()
+            .missing();
+        assert!(routes.repair(&cmd, &en0(true)).is_err());
+
+        let old = ["-ifscope", "en1", "0/0", "10.0.0.1"]
+            .map(String::from)
+            .to_vec();
+        let mut routes = ScopedDefaults {
+            added: vec![old.clone()],
+        };
+        let cmd = Script::default().reply("delete -ifscope en1", true, "", error);
+        assert!(routes.clean_up(&cmd).is_err());
+        assert_eq!(routes.added, [old]);
+    }
+
+    #[test]
+    fn each_family_is_repaired_on_its_own() {
+        let v4 = ["-ifscope", "en0", "0/0", "10.0.0.1"]
+            .map(String::from)
+            .to_vec();
+        let v6 = ["-inet6", "-ifscope", "en0", "::/0", "fe80::1%en0"]
+            .map(String::from)
+            .to_vec();
+        let mut routes = ScopedDefaults {
+            added: vec![v4, v6.clone()],
+        };
+        // No IPv4 gateway yet: the IPv4 route goes, the IPv6 one is still
+        // correct and is not deleted.
+        let cmd = Script::default()
+            .missing()
+            .missing()
+            .ok("delete -ifscope en0 0/0 10.0.0.1")
+            .get("fe80::1%en0", "en0")
+            .reply(
+                "add -inet6 -ifscope en0 ::/0 fe80::1%en0",
+                false,
+                "",
+                "route: writing to routing socket: File exists",
+            )
+            .ok("change -inet6 -ifscope en0 ::/0 fe80::1%en0");
+        assert!(routes.repair(&cmd, &en0(true)).is_err());
+        assert_eq!(routes.added, std::slice::from_ref(&v6));
+
+        // A failed IPv4 add doesn't keep the IPv6 route from being added.
+        let mut routes = ScopedDefaults::new();
+        let cmd = Script::default()
+            .get("192.168.1.1", "en0")
+            .reply(
+                "add -ifscope en0",
+                false,
+                "",
+                "route: writing to routing socket: Network is unreachable",
+            )
+            .get("fe80::1%en0", "en0")
+            .ok("add -inet6 -ifscope en0 ::/0 fe80::1%en0");
+        assert!(routes.repair(&cmd, &en0(true)).is_err());
+        assert_eq!(routes.added, [v6]);
+    }
+
+    #[test]
+    fn ipv6_needs_a_gateway_when_the_interface_has_a_global_ipv6_address() {
+        let cmd = || {
+            Script::default()
+                .get("192.168.1.1", "en0")
+                .ok("add -ifscope en0 0/0 192.168.1.1")
+                .missing()
+                .missing()
+        };
+        let with_v6 = |addr: &str| OutboundInterface {
+            addr_v6: Some(addr.parse().unwrap()),
+            ..en0(true)
+        };
+        let mut routes = ScopedDefaults::new();
+        assert!(routes.repair(&cmd(), &with_v6("2001:db8::20")).is_err());
+        // A unique-local address may have no router.
+        let mut routes = ScopedDefaults::new();
+        routes.repair(&cmd(), &with_v6("fd00::20")).unwrap();
     }
 
     #[test]
