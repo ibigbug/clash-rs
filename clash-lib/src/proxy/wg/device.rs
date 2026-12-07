@@ -288,9 +288,6 @@ impl DeviceManager {
             tokio::select! {
                 Some(socket) = socket_notifier_receiver.recv() => {
                     trace!("got new socket, notifying to poll sockets");
-                    // Poll right away even if the new socket is rejected
-                    // below, so a stream of rejected connections can't keep
-                    // pushing back timers for the existing ones.
                     next_poll = None;
 
                     match socket {
@@ -409,8 +406,11 @@ impl DeviceManager {
                     (None, _) => {
                         tokio::time::sleep(Duration::ZERO)
                     },
-                    (Some(dur), _) => {
-                        tokio::time::sleep(dur)
+                    // An absolute deadline: rebuilding a relative sleep on
+                    // every loop pass let a stream of incoming events keep
+                    // pushing back retransmit timers.
+                    (Some(deadline), _) => {
+                        tokio::time::sleep_until(deadline)
                     }
                 } => {
                     let _ = trace_span!("poll_sockets").enter();
@@ -638,7 +638,7 @@ impl DeviceManager {
                         Some(smoltcp::time::Duration::ZERO) => None,
                         Some(delay) => {
                             trace!("device poll delay: {:?}", delay);
-                            Some(delay.into())
+                            Some(tokio::time::Instant::now() + Duration::from(delay))
                         }
                         None => None,
                     };
