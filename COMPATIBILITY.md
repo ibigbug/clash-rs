@@ -61,9 +61,10 @@ includes all IPv6 addresses when `gateway-v6` is set. ClashRS adds any native
 
 With empty lists, `auto-route: true` uses full routing. On Linux, the bypass
 mark comes from `tun.so-mark`, then `routing-mark`, and finally the
-`tun.route-table` number (default `2468`). On Windows, when `dns-hijack` is
-enabled and the selected routes cover all IPv4 addresses, ClashRS sets DNS on
-the TUN adapter.
+`tun.route-table` number (default `2468`). On Windows, when the selected routes cover all IPv4 addresses,
+ClashRS sets the TUN adapter DNS to a matching UDP port 53 server only if
+Windows routes that address through the TUN. A more specific LAN route can
+bypass interception for an on-link DNS server.
 
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
 

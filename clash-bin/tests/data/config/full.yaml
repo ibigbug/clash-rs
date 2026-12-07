@@ -250,8 +250,8 @@ tun:
   route-table: 2468                 # Policy routing table (Linux only)
 
   # Intercept DNS queries and redirect them to the Clash DNS server.
-  # true = hijack all DNS, false = no hijack
-  # List form = hijack only specific addresses:
+  # true hijacks UDP/53, false disables hijacking.
+  # A list matches TCP and UDP DNS destinations, including any:<port>.
   dns-hijack: true
   # dns-hijack:
   #   - 1.1.1.1:53

@@ -6,6 +6,7 @@
 //! * `dev://NAME`, or a bare `NAME` — a named interface. It is reused when it
 //!   already exists; otherwise it is created and set up (addresses, routes).
 
+use std::sync::Arc;
 use url::Url;
 
 use crate::{Error, config::config::TunConfig};
@@ -90,14 +91,68 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
-/// Open (or create and set up) the TUN device configured in `cfg`.
+/// Open (or create and set up) the TUN device configured in `cfg`. The flag
+/// is set when the device was created here, so closing it removes it.
 pub(super) async fn open_device(
     cfg: &TunConfig,
-) -> Result<tun_rs::AsyncDevice, Error> {
+    #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
+    #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
+) -> Result<(Arc<tun_rs::AsyncDevice>, bool), Error> {
     match DeviceSource::parse(&cfg.device_id)? {
-        DeviceSource::Fd(fd) => open_fd(fd),
-        DeviceSource::Named(dev) => open_named(cfg, &dev).await,
+        #[cfg(unix)]
+        DeviceSource::Fd(fd) => {
+            use std::os::fd::AsRawFd;
+            if let Some(device) = retained_fd.get() {
+                return Ok((device.clone(), false));
+            }
+            let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
+            {
+                Some(device) => device.clone(),
+                None => Arc::new(open_fd(fd)?),
+            };
+            Ok((retained_fd.get_or_init(|| device).clone(), false))
+        }
+        #[cfg(not(unix))]
+        DeviceSource::Fd(fd) => open_fd(fd).map(|d| (Arc::new(d), false)),
+        DeviceSource::Named(dev) => open_named(cfg, &dev)
+            .await
+            .map(|(d, created)| (Arc::new(d), created)),
     }
+}
+
+#[cfg(windows)]
+pub(super) async fn close_device(
+    device: &tun_rs::AsyncDevice,
+) -> std::io::Result<()> {
+    // The framed I/O workers hold device references beyond the forwarding
+    // future's lifetime. Disable the Wintun session to wake them, then reap
+    // both operations before dropping the adapter and its routes.
+    device.enabled(false)?;
+    let _ = std::future::poll_fn(|cx| device.poll_recv(cx, &mut [])).await;
+    let _ = std::future::poll_fn(|cx| device.poll_send(cx, &[])).await;
+    Ok(())
+}
+
+/// Wait (a bounded time) until the interface `cfg` names is gone. Returns
+/// whether it is.
+#[cfg(windows)]
+pub(super) fn wait_until_removed(cfg: &TunConfig) -> bool {
+    const ATTEMPTS: u32 = 50;
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
+        return true;
+    };
+    for _ in 0..ATTEMPTS {
+        // A failed listing proves nothing: it can fail while the adapter is
+        // being removed.
+        if desktop::interface_exists(&dev.name) == Ok(false) {
+            return true;
+        }
+        std::thread::sleep(INTERVAL);
+    }
+    tracing::warn!("tun device {} still present after closing it", dev.name);
+    false
 }
 
 #[cfg(unix)]
@@ -119,7 +174,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
 async fn open_named(
     _cfg: &TunConfig,
     _dev: &NamedDevice,
-) -> Result<tun_rs::AsyncDevice, Error> {
+) -> Result<(tun_rs::AsyncDevice, bool), Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -146,14 +201,37 @@ mod desktop {
     pub(super) async fn open_named(
         cfg: &TunConfig,
         dev: &NamedDevice,
-    ) -> Result<tun_rs::AsyncDevice, Error> {
+    ) -> Result<(tun_rs::AsyncDevice, bool), Error> {
         let name = dev.name.as_str();
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
-            let device = builder(cfg, dev, false).build_async()?;
-            info!("skipping route setup for existing tun {}", name);
-            return Ok(device);
+            match builder(cfg, dev, false).build_async() {
+                Ok(device) => {
+                    info!("skipping route setup for existing tun {}", name);
+                    return Ok((device, false));
+                }
+                // It may be the adapter of a previous process, which Wintun
+                // is still removing: create a new one once it is gone.
+                #[cfg(windows)]
+                Err(e) => {
+                    tracing::warn!(
+                        "cannot open tun device {name} ({e}), recreating"
+                    );
+                    let cfg = cfg.clone();
+                    let removed = tokio::task::spawn_blocking(move || {
+                        super::wait_until_removed(&cfg)
+                    })
+                    .await;
+                    // Still there: it is not ours to set addresses and
+                    // routes on.
+                    if !matches!(removed, Ok(true)) {
+                        return Err(e.into());
+                    }
+                }
+                #[cfg(not(windows))]
+                Err(e) => return Err(e.into()),
+            }
         }
 
         info!("tun device {} does not exist, creating.", name);
@@ -163,9 +241,16 @@ mod desktop {
         let device = build_new(cfg, dev)?;
         wait_until_visible(name).await?;
         info!("setting up routes for tun {}", name);
-        maybe_add_routes(cfg, name)?;
+        if let Err(e) = maybe_add_routes(cfg, name) {
+            // Linux and FreeBSD undo a partial setup themselves.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = crate::proxy::tun::routes::maybe_routes_clean_up(cfg) {
+                tracing::warn!("failed to remove routes: {e}");
+            }
+            return Err(e.into());
+        }
         created.keep();
-        Ok(device)
+        Ok((device, true))
     }
 
     /// Linux: create the interface with TUN offload (IFF_VNET_HDR,
@@ -241,7 +326,7 @@ mod desktop {
         builder
     }
 
-    fn interface_exists(name: &str) -> Result<bool, String> {
+    pub(super) fn interface_exists(name: &str) -> Result<bool, String> {
         NetworkInterface::show()
             .map(|ifs| ifs.iter().any(|i| i.name == name))
             .map_err(|e| e.to_string())

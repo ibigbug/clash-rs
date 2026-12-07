@@ -1,8 +1,10 @@
 mod datagram;
 mod device;
+mod dns;
 pub(crate) use device::validate_device_id;
 mod routes;
 pub mod runner;
+pub(crate) use runner::TunReload;
 pub use runner::TunRunner;
 mod stream;
 

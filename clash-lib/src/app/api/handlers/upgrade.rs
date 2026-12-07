@@ -60,7 +60,8 @@ struct Asset {
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UpgradeQuery>,
-) -> impl IntoResponse {
+    restart: Arc<tokio::sync::Notify>,
+) -> axum::response::Response {
     if let Some(response) = restart::embedded() {
         return response;
     }
@@ -96,7 +97,7 @@ pub async fn handle(
     let client = state.components.read().unwrap().geo_client.clone();
     // A separate task, so that closing the page does not abort the upgrade.
     let task = tokio::spawn(async move {
-        let result = upgrade(&client, force).await;
+        let result = upgrade(&client, force, restart).await;
         drop(guard);
         result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
     });
@@ -130,6 +131,7 @@ fn conflict(message: &str) -> axum::response::Response {
 async fn upgrade(
     client: &HttpClient,
     force: bool,
+    restart: Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<Option<String>> {
     let metadata = tokio::time::timeout(
         CHECK_TIMEOUT,
@@ -190,7 +192,7 @@ async fn upgrade(
 
     replace(&exe, new)?;
     INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
-    restart::schedule(exe);
+    restart::schedule(restart);
     Ok(Some(version.to_owned()))
 }
 
