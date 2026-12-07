@@ -71,6 +71,7 @@ impl InboundSetProvider {
         if let Some(updater) = self.fetcher.on_update.as_ref() {
             updater(items.clone()).await;
         }
+        self.fetcher.start_polling().await;
         Ok(items)
     }
 }

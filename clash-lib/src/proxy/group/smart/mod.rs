@@ -140,17 +140,30 @@ impl Handler {
         // Set up periodic persistence for smart_stats
         let cache_store_clone = cache_store;
         let group_name_clone = group_name;
-        let state_clone = Arc::clone(&handler.smart_state);
+        // Weak + cancellation: stop when the handler is dropped or when a
+        // reload stops this configuration. Otherwise the old group's loop
+        // would keep running and overwrite the new group's stats under the
+        // same name.
+        let state_weak = Arc::downgrade(&handler.smart_state);
+        let cancel = handler.proxy_manager.shutdown_token().child_token();
 
         tokio::spawn(async move {
             let mut interval =
                 tokio::time::interval(tokio::time::Duration::from_secs(30));
             loop {
-                interval.tick().await;
-                let state_guard = state_clone.lock().await;
-                let data_to_save = state_guard.export_data();
-                drop(state_guard);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                let Some(state) = state_weak.upgrade() else {
+                    break;
+                };
+                let data_to_save = state.lock().await.export_data();
+                drop(state);
 
+                if cancel.is_cancelled() {
+                    break;
+                }
                 cache_store_clone
                     .set_smart_stats(&group_name_clone, data_to_save)
                     .await;
@@ -192,7 +205,7 @@ impl Handler {
         sess: &Session,
         excluded: &HashSet<String>,
     ) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(false).await;
+        let proxies = self.get_proxies(true).await;
         if proxies.is_empty() {
             debug!("{} no proxies available", self.name());
             return None;

@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -227,7 +227,10 @@ pub struct Handler {
     base_tolerance: u16,
     providers: Vec<ArcProxyProvider>,
     proxy_manager: ProxyManager,
-    fastest_proxy_index: AtomicU16,
+    /// Name of the proxy currently in use; `None` until the first selection.
+    /// Stored by name so a provider refresh that reorders its proxies keeps
+    /// the current node.
+    current: Mutex<Option<String>>,
     /// Adaptive tolerance runtime state.
     /// On PoisonError lock() returns Err; if let Ok silently falls back to
     /// base_tolerance (very rare, critical section is only arithmetic,
@@ -265,7 +268,7 @@ impl Handler {
             base_tolerance: tolerance,
             providers,
             proxy_manager,
-            fastest_proxy_index: AtomicU16::new(0),
+            current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
             manual_lock: Mutex::new(None),
@@ -306,6 +309,21 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
+    fn current_name(&self) -> Option<String> {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_current(&self, name: &str) {
+        let mut current =
+            self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_deref() != Some(name) {
+            *current = Some(name.to_owned());
+        }
+    }
+
     /// Select fastest node, including adaptive tolerance + traffic skip + force
     /// switch logic.
     ///
@@ -336,13 +354,8 @@ impl Handler {
         if let Ok(mut lock) = self.manual_lock.lock()
             && let Some(locked_name) = lock.clone()
         {
-            if let Some((idx, proxy)) = proxies
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.name() == locked_name)
-            {
-                self.fastest_proxy_index
-                    .store(idx as u16, Ordering::Relaxed);
+            if let Some(proxy) = proxies.iter().find(|p| p.name() == locked_name) {
+                self.set_current(&locked_name);
                 self.force_switch.swap(false, Ordering::Relaxed);
                 return Some(proxy.clone());
             } else {
@@ -354,11 +367,15 @@ impl Handler {
             }
         }
 
-        let current_fastest_index = std::cmp::min(
-            self.fastest_proxy_index
-                .load(std::sync::atomic::Ordering::Relaxed),
-            proxies.len() as u16 - 1,
-        ) as usize;
+        // Look the current node up by name. If it was removed (e.g. by a
+        // provider refresh), treat it as dead so the fastest node takes over.
+        let (current_fastest_index, current_missing) = match self.current_name() {
+            None => (0, false),
+            Some(name) => match proxies.iter().position(|p| p.name() == name) {
+                Some(index) => (index, false),
+                None => (0, true),
+            },
+        };
 
         let now = Instant::now();
         let mut fastest_untripped = None;
@@ -418,8 +435,7 @@ impl Handler {
                     from = %proxies[current_fastest_index].name(),
                     "force_switch: manual test triggered, selecting fastest"
                 );
-                self.fastest_proxy_index
-                    .store(fastest_index as u16, Ordering::Relaxed);
+                self.set_current(proxies[fastest_index].name());
                 // Reset adaptive state
                 if let Ok(mut state) = self.adaptive_state.lock() {
                     state.rounds_since_switch = 0;
@@ -480,7 +496,8 @@ impl Handler {
 
         // Whether we should switch to fastest node (based on tolerance or node
         // dead/tripped)
-        let current_effective_alive = current_alive && !current_tripped;
+        let current_effective_alive =
+            current_alive && !current_tripped && !current_missing;
         let should_switch_by_tolerance =
             !current_effective_alive || current_delay > switch_threshold;
 
@@ -499,7 +516,7 @@ impl Handler {
         };
 
         // --- Detect if switch occurred ---
-        let switched = selected_index != current_fastest_index;
+        let switched = selected_index != current_fastest_index || current_missing;
 
         // --- Reset adaptive state on switch (regardless of traffic_skip) ---
         // Emergency switch when traffic_skip + current dead/tripped also needs
@@ -528,10 +545,8 @@ impl Handler {
             }
         }
 
-        self.fastest_proxy_index
-            .store(selected_index as u16, Ordering::Relaxed);
-
         let selected = &proxies[selected_index];
+        self.set_current(selected.name());
         let selected_delay = if selected_index == fastest_index {
             fastest_delay
         } else {
@@ -611,7 +626,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let fastest = self.fastest(false).await.ok_or_else(|| {
+        let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         match fastest.connect_stream(sess, resolver).await {
@@ -632,7 +647,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let fastest = self.fastest(false).await.ok_or_else(|| {
+        let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         match fastest.connect_datagram(sess, resolver).await {
@@ -759,13 +774,10 @@ impl SelectorControl for Handler {
             }
         }
 
-        if let Some((idx, proxy)) =
-            proxies.iter().enumerate().find(|(_, p)| p.name() == name)
-        {
+        if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
             if let Ok(mut lock) = self.manual_lock.lock() {
                 *lock = Some(proxy.name().to_string());
-                self.fastest_proxy_index
-                    .store(idx as u16, Ordering::Relaxed);
+                self.set_current(proxy.name());
                 warn!(node = name, "manual_lock: locked to node");
                 Ok(())
             } else {
@@ -779,10 +791,9 @@ impl SelectorControl for Handler {
     #[cfg(test)]
     async fn current(&self) -> String {
         let proxies = self.get_proxies(false).await;
-        let idx = self.fastest_proxy_index.load(Ordering::Relaxed) as usize;
-        proxies
-            .get(idx)
-            .map(|p| p.name().to_string())
+        self.current_name()
+            .filter(|name| proxies.iter().any(|p| p.name() == name))
+            .or_else(|| proxies.first().map(|p| p.name().to_owned()))
             .unwrap_or_default()
     }
 }
@@ -871,6 +882,64 @@ mod tests {
         proxy_manager
             .report_delay("b", false, Duration::from_millis(50))
             .await;
+        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+    }
+
+    /// A provider refresh that reorders proxies must keep the current node
+    /// while it is within tolerance.
+    #[tokio::test]
+    async fn test_current_node_survives_reorder() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let proxies: Vec<AnyOutboundHandler> = vec![
+            Arc::new(NoopOutboundHandler { name: "a".into() }),
+            Arc::new(NoopOutboundHandler { name: "b".into() }),
+            Arc::new(NoopOutboundHandler { name: "c".into() }),
+        ];
+        let reversed = Arc::new(AtomicBool::new(false));
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning({
+            let proxies = proxies.clone();
+            let reversed = reversed.clone();
+            move || {
+                let mut proxies = proxies.clone();
+                if reversed.load(Ordering::Relaxed) {
+                    proxies.reverse();
+                }
+                proxies
+            }
+        });
+
+        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        proxy_manager
+            .report_delay("a", true, Duration::from_millis(50))
+            .await;
+        proxy_manager
+            .report_delay("b", true, Duration::from_millis(60))
+            .await;
+        proxy_manager
+            .report_delay("c", true, Duration::from_millis(100))
+            .await;
+        let handler = super::Handler::new(
+            super::HandlerOptions {
+                name: "url-test".to_owned(),
+                ..Default::default()
+            },
+            30,
+            vec![Arc::new(provider)],
+            proxy_manager.clone(),
+        );
+        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+
+        // b becomes faster, but not by more than the tolerance: keep a.
+        proxy_manager
+            .report_delay("b", true, Duration::from_millis(40))
+            .await;
+        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+
+        // A refresh reorders the proxies to c, b, a. The current node is still
+        // a; an index-based selection would now point at c and switch to b.
+        reversed.store(true, Ordering::Relaxed);
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
     }
 

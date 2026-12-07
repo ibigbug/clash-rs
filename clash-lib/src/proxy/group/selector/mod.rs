@@ -1,6 +1,6 @@
 use std::{
     io,
-    sync::{Arc, atomic::AtomicU16},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
@@ -42,7 +42,9 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     providers: Vec<ArcProxyProvider>,
-    current_selected_index: Arc<AtomicU16>,
+    /// Name of the selected proxy; `None` means the first one. Stored by name
+    /// so a provider refresh that reorders its proxies keeps the selection.
+    selected: Arc<RwLock<Option<String>>>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -59,40 +61,36 @@ impl Handler {
         providers: Vec<ArcProxyProvider>,
         selected: Option<String>,
     ) -> Self {
-        let proxies = match providers.first() {
-            Some(provider) => provider.proxies().await,
-            None => Vec::new(),
-        };
+        let proxies = get_proxies_from_providers(&providers, false).await;
+        // A stored selection that no longer exists falls back to the first
+        // proxy.
+        let selected = selected.filter(|s| proxies.iter().any(|p| p.name() == s));
 
         Self {
             opts,
             providers,
-            current_selected_index: AtomicU16::new(
-                selected
-                    .and_then(|s| proxies.iter().position(|p| p.name() == s))
-                    .unwrap_or(0) as u16,
-            )
-            .into(),
+            selected: Arc::new(RwLock::new(selected)),
         }
+    }
+
+    fn selected_name(&self) -> Option<String> {
+        self.selected
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     async fn selected_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxies = get_proxies_from_providers(&self.providers, touch).await;
-        let current_fastest_index = self
-            .current_selected_index
-            .load(std::sync::atomic::Ordering::Relaxed);
-        for (idx, proxy) in proxies.iter().enumerate() {
-            if idx == current_fastest_index as usize {
-                return Some(proxy.clone());
-            }
+        let Some(name) = self.selected_name() else {
+            return proxies.first().cloned();
+        };
+        if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
+            return Some(proxy.clone());
         }
-        let proxy_name = proxies
-            .get(current_fastest_index as usize)
-            .map(|p| p.name())
-            .unwrap_or("<unknown>");
-        warn!("selected proxy `{}` not found", proxy_name);
-        // in the case the selected proxy is not found(stale cache), return the
-        // first one
+        warn!("selected proxy `{}` not found", name);
+        // The selected proxy is gone (e.g. removed by a provider refresh):
+        // use the first one.
         proxies.first().cloned()
     }
 }
@@ -102,10 +100,10 @@ impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
         let proxies = get_proxies_from_providers(&self.providers, false).await;
         if proxies.iter().any(|x| x.name() == name) {
-            self.current_selected_index.store(
-                proxies.iter().position(|p| p.name() == name).unwrap() as u16,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            *self
+                .selected
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
             Ok(())
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))
@@ -114,14 +112,8 @@ impl SelectorControl for Handler {
 
     #[cfg(test)]
     async fn current(&self) -> String {
-        let proxies = get_proxies_from_providers(&self.providers, false).await;
-
-        proxies
-            .get(
-                self.current_selected_index
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    as usize,
-            )
+        self.selected_proxy(false)
+            .await
             .map(|p| p.name().to_owned())
             .unwrap_or_else(|| "<none>".to_owned())
     }
@@ -296,6 +288,53 @@ mod tests {
 
         let fail = selector_control.select("provider3").await;
         assert!(fail.is_err());
+    }
+
+    /// A provider refresh that reorders proxies must not change the selection.
+    #[tokio::test]
+    async fn test_selection_survives_reorder() {
+        use super::SelectorControl;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reversed = Arc::new(AtomicBool::new(false));
+        let reversed_in_provider = reversed.clone();
+        let mut mock_provider = MockDummyProxyProvider::new();
+        mock_provider
+            .expect_name()
+            .return_const("provider1".to_owned());
+        mock_provider.expect_proxies().returning(move || {
+            let mut names = vec!["a", "b", "c"];
+            if reversed_in_provider.load(Ordering::Relaxed) {
+                names.reverse();
+            }
+            names
+                .into_iter()
+                .map(|n| {
+                    let mut p = MockDummyOutboundHandler::new();
+                    p.expect_name().return_const(n.to_owned());
+                    Arc::new(p) as _
+                })
+                .collect()
+        });
+
+        let handler = super::Handler::new(
+            super::HandlerOptions {
+                name: "test".to_owned(),
+                ..Default::default()
+            },
+            vec![Arc::new(mock_provider)],
+            Some("b".to_owned()),
+        )
+        .await;
+        assert_eq!(handler.current().await, "b");
+
+        handler.select("a").await.unwrap();
+        assert_eq!(handler.current().await, "a");
+
+        // The refresh moves "a" from first to last place.
+        reversed.store(true, Ordering::Relaxed);
+        assert_eq!(handler.current().await, "a");
+        assert_eq!(handler.selected_proxy(false).await.unwrap().name(), "a");
     }
 
     #[tokio::test]

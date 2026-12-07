@@ -392,6 +392,9 @@ impl Provider for RuleProviderImpl {
             if let Some(updater) = fetcher.on_update.as_ref() {
                 updater(ele).await; // Directly pass RuleContent
             }
+            // Only after the initial rules are installed, so an immediate
+            // refresh of a stale cache isn't overwritten by them.
+            fetcher.start_polling().await;
             // Auto-watch local file providers. Best-effort: watcher setup can
             // fail (inotify limits, unsupported filesystems), so log and keep
             // serving the loaded rules instead of failing init.

@@ -2,8 +2,7 @@ mod helpers;
 
 use async_trait::async_trait;
 use helpers::strategy_sticky_session;
-use std::{io, sync::Arc};
-use tokio::sync::Mutex;
+use std::io;
 use tracing::debug;
 
 use self::helpers::{StrategyFn, strategy_consistent_hashring, strategy_rr};
@@ -33,16 +32,14 @@ pub struct HandlerOptions {
     pub strategy: LoadBalanceStrategy,
 }
 
-struct HandlerInner {
-    strategy_fn: StrategyFn,
-}
-
 pub struct Handler {
     opts: HandlerOptions,
 
     providers: Vec<ArcProxyProvider>,
 
-    inner: Arc<Mutex<HandlerInner>>,
+    /// Keeps its own state, so concurrent connections don't serialize on a
+    /// lock while a strategy waits on proxy liveness.
+    strategy_fn: StrategyFn,
 }
 
 impl std::fmt::Debug for Handler {
@@ -60,8 +57,10 @@ impl Handler {
         proxy_manager: ProxyManager,
     ) -> Self {
         let strategy_fn = match opts.strategy {
-            LoadBalanceStrategy::ConsistentHashing => strategy_consistent_hashring(),
-            LoadBalanceStrategy::RoundRobin => strategy_rr(),
+            LoadBalanceStrategy::ConsistentHashing => {
+                strategy_consistent_hashring(proxy_manager)
+            }
+            LoadBalanceStrategy::RoundRobin => strategy_rr(proxy_manager),
             LoadBalanceStrategy::StickySession => {
                 strategy_sticky_session(proxy_manager)
             }
@@ -70,7 +69,7 @@ impl Handler {
         Self {
             opts,
             providers,
-            inner: Arc::new(Mutex::new(HandlerInner { strategy_fn })),
+            strategy_fn,
         }
     }
 
@@ -105,8 +104,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let proxies = self.get_proxies(false).await;
-        let proxy = (self.inner.lock().await.strategy_fn)(proxies, sess).await?;
+        let proxies = self.get_proxies(true).await;
+        let proxy = (self.strategy_fn)(proxies, sess).await?;
         debug!("{} use proxy {}", self.name(), proxy.name());
 
         let s = proxy.connect_stream(sess, resolver).await?;
@@ -122,8 +121,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let proxies = self.get_proxies(false).await;
-        let proxy = (self.inner.lock().await.strategy_fn)(proxies, sess).await?;
+        let proxies = self.get_proxies(true).await;
+        let proxy = (self.strategy_fn)(proxies, sess).await?;
         debug!("{} use proxy {}", self.name(), proxy.name());
 
         let s = proxy.connect_datagram(sess, resolver).await?;
@@ -143,8 +142,8 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let proxies = self.get_proxies(false).await;
-        let proxy = (self.inner.lock().await.strategy_fn)(proxies, sess).await?;
+        let proxies = self.get_proxies(true).await;
+        let proxy = (self.strategy_fn)(proxies, sess).await?;
         debug!("{} use proxy {}", self.name(), proxy.name());
         proxy
             .connect_stream_with_connector(sess, resolver, connector)

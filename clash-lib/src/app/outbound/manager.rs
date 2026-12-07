@@ -35,7 +35,6 @@ use crate::{
         OutboundGroupProtocol, OutboundProxyProtocol, OutboundProxyProviderDef,
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
-    print_and_exit,
     proxy::{
         AnyOutboundHandler, anytls,
         direct::{self},
@@ -324,6 +323,14 @@ impl OutboundManager {
         proxy_manager
             .check(outbounds, url, Some(timeout), force)
             .await
+    }
+
+    /// Stop the background tasks of this configuration: health checks,
+    /// provider refreshes and group persistence. Called when the
+    /// configuration is replaced or shut down; handlers keep working for
+    /// connections still in flight.
+    pub fn stop(&self) {
+        self.proxy_manager.stop();
     }
 
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
@@ -693,11 +700,16 @@ impl OutboundManager {
 
             if let Some(provider_names) = use_provider {
                 for provider_name in provider_names {
+                    // Missing when undefined or when it failed to initialize.
+                    // Fail this load (startup or reload) instead of exiting.
                     let provider = provider_registry
                         .get(provider_name)
-                        .unwrap_or_else(|| {
-                            print_and_exit!("provider {} not found", provider_name);
-                        })
+                        .ok_or_else(|| {
+                            Error::InvalidConfig(format!(
+                                "proxy group {name}: provider {provider_name} not \
+                                 found or failed to initialize"
+                            ))
+                        })?
                         .clone();
                     providers.push(provider);
                 }
@@ -1037,9 +1049,12 @@ impl OutboundManager {
             let (vehicle, interval_secs, health_check) = match provider {
                 OutboundProxyProviderDef::Http(mut http) => {
                     let vehicle = http_vehicle::Vehicle::new(
-                        http.url.parse::<Uri>().unwrap_or_else(|_| {
-                            print_and_exit!("invalid provider url: {}", http.url);
-                        }),
+                        http.url.parse::<Uri>().map_err(|e| {
+                            Error::InvalidConfig(format!(
+                                "proxy provider {name}: invalid url {}: {e}",
+                                http.url
+                            ))
+                        })?,
                         http.cache_path().as_str(),
                         Some(cwd.as_str()),
                         resolver.clone(),

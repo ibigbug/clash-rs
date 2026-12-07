@@ -38,7 +38,11 @@ use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tracing::{debug, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -101,6 +105,10 @@ impl ProxySetProvider {
 
         let n = name.clone();
         let hc_updater = hc.clone();
+        // Weak: the registry holds the groups that hold this provider, so a
+        // strong reference would keep the whole old config alive after a
+        // reload.
+        let registry = registry.as_ref().map(Arc::downgrade);
         let updater: ProxyUpdater = Box::new(
             move |input: Vec<AnyOutboundHandler>| -> BoxFuture<'static, ()> {
                 let hc = hc_updater.clone();
@@ -108,7 +116,8 @@ impl ProxySetProvider {
                 let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
                 let registry = registry.clone();
                 Box::pin(async move {
-                    if let Some(ref registry) = registry {
+                    if let Some(registry) = registry.as_ref().and_then(Weak::upgrade)
+                    {
                         let reg = registry.read().await;
                         let mut connectors: HashMap<
                             String,
@@ -281,7 +290,10 @@ impl ProxySetProvider {
             },
         );
 
-        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater));
+        // Polling stops with the health check's token, i.e. also when a reload
+        // stops this configuration's ProxyManager.
+        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
+            .with_cancel_token(hc.cancel_token());
         Ok(Self { fetcher, hc, inner })
     }
 }
@@ -306,6 +318,9 @@ impl Provider for ProxySetProvider {
         if let Some(updater) = self.fetcher.on_update.as_ref() {
             updater(ele).await;
         }
+        // Only after the initial proxies are installed, so an immediate
+        // refresh of a stale cache isn't overwritten by them.
+        self.fetcher.start_polling().await;
         // Auto-watch local file providers. Best-effort: watcher setup can fail
         // (inotify limits, unsupported filesystems), so log and keep serving
         // the loaded proxies instead of failing init. No-op for

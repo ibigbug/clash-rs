@@ -771,6 +771,9 @@ impl RuntimeComponents {
         self.inbound_manager.shutdown();
         let _ = self.inbound_manager.join().await;
         self.statistics_manager.stop().await;
+        // Health checks, provider refreshes and group persistence of a
+        // replaced configuration would otherwise keep running.
+        self.outbound_manager.stop();
     }
 }
 

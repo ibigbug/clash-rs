@@ -1,6 +1,9 @@
 use std::{
     io::Cursor,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,14 +17,24 @@ use crate::{
     session::Session,
 };
 
+/// Picks a proxy for a session. Strategies prefer alive proxies and fall back
+/// to the whole list when none is alive. The returned future borrows nothing,
+/// so no lock is held while it runs.
 pub type StrategyFn = Box<
-    dyn FnMut(
+    dyn Fn(
             Vec<AnyOutboundHandler>,
             &Session,
         ) -> BoxFuture<'static, std::io::Result<AnyOutboundHandler>>
         + Send
         + Sync,
 >;
+
+/// How many alternative hash slots to try before scanning for any alive proxy.
+const MAX_RETRY: u64 = 5;
+
+fn no_proxy() -> std::io::Error {
+    std::io::Error::other("no proxy found")
+}
 
 fn get_key(sess: &Session) -> String {
     match &sess.destination {
@@ -42,6 +55,11 @@ fn get_key_src_and_dst(sess: &Session) -> String {
     format!("{src}-{dst}")
 }
 
+fn hash_key(key: &str) -> u64 {
+    // Reading from an in-memory cursor cannot fail.
+    murmur3_32(&mut Cursor::new(key), 0).unwrap_or_default() as u64
+}
+
 fn jump_hash(key: u64, buckets: i32) -> i32 {
     let mut key = key;
     let mut b = -1i64;
@@ -54,39 +72,76 @@ fn jump_hash(key: u64, buckets: i32) -> i32 {
     b as i32
 }
 
-pub fn strategy_rr() -> StrategyFn {
-    let mut index = 0;
-    Box::new(move |proxies: Vec<AnyOutboundHandler>, _: &Session| {
-        let len = proxies.len();
-        if len == 0 {
-            return Box::pin(futures::future::err(std::io::Error::other(
-                "no proxy found",
-            )));
+/// Index of the first alive proxy, if any.
+async fn first_alive(
+    proxy_manager: &ProxyManager,
+    proxies: &[AnyOutboundHandler],
+) -> Option<usize> {
+    for (index, proxy) in proxies.iter().enumerate() {
+        if proxy_manager.alive(proxy.name()).await {
+            return Some(index);
         }
-        index = (index + 1) % len;
-        Box::pin(futures::future::ok(proxies[index].clone()))
+    }
+    None
+}
+
+pub fn strategy_rr(proxy_manager: ProxyManager) -> StrategyFn {
+    let next = Arc::new(AtomicUsize::new(1));
+    Box::new(move |proxies: Vec<AnyOutboundHandler>, _: &Session| {
+        let next = next.clone();
+        let proxy_manager = proxy_manager.clone();
+        Box::pin(async move {
+            let len = proxies.len();
+            if len == 0 {
+                return Err(no_proxy());
+            }
+            let start = next.fetch_add(1, Ordering::Relaxed);
+            for offset in 0..len {
+                let index = start.wrapping_add(offset) % len;
+                if proxy_manager.alive(proxies[index].name()).await {
+                    if offset > 0 {
+                        // Continue after the proxy we skipped to.
+                        next.store(
+                            start.wrapping_add(offset).wrapping_add(1),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    return Ok(proxies[index].clone());
+                }
+            }
+            // None alive: plain round robin over all of them.
+            Ok(proxies[start % len].clone())
+        })
     })
 }
 
-pub fn strategy_consistent_hashring() -> StrategyFn {
+pub fn strategy_consistent_hashring(proxy_manager: ProxyManager) -> StrategyFn {
     Box::new(move |proxies, sess| {
-        if proxies.is_empty() {
-            return Box::pin(futures::future::err(std::io::Error::other(
-                "no proxy found",
-            )));
-        }
-        let key = murmur3_32(&mut Cursor::new(get_key(sess)), 0).unwrap() as u64;
-        let buckets = proxies.len() as i32;
-        // jump_hash with buckets > 0 always returns a valid index in [0,
-        // buckets) so a single call suffices; no retry needed.
-        let index = jump_hash(key, buckets);
-        if let Some(proxy) = proxies.get(index as usize) {
-            Box::pin(futures::future::ok(proxy.clone()))
-        } else {
-            Box::pin(futures::future::err(std::io::Error::other(
-                "no proxy found",
-            )))
-        }
+        let key = hash_key(&get_key(sess));
+        let proxy_manager = proxy_manager.clone();
+        Box::pin(async move {
+            if proxies.is_empty() {
+                return Err(no_proxy());
+            }
+            let buckets = proxies.len() as i32;
+            // jump_hash with buckets > 0 returns an index in [0, buckets).
+            // Try a few slots derived from the key, so a dead proxy only
+            // moves its own keys.
+            for attempt in 0..MAX_RETRY {
+                let index = jump_hash(key.wrapping_add(attempt), buckets) as usize;
+                if let Some(proxy) = proxies.get(index)
+                    && proxy_manager.alive(proxy.name()).await
+                {
+                    return Ok(proxy.clone());
+                }
+            }
+            let index = match first_alive(&proxy_manager, &proxies).await {
+                Some(index) => index,
+                // None alive: use the hashed proxy anyway.
+                None => jump_hash(key, buckets) as usize,
+            };
+            proxies.get(index).cloned().ok_or_else(no_proxy)
+        })
     })
 }
 
@@ -101,7 +156,6 @@ const CACHE_HIT: usize = 1;
 const CACHE_UPDATE: usize = 2;
 
 pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
-    let max_retry = 5;
     // 10 minutes, 1024 entries
     let lru_cache: lru_time_cache::LruCache<u64, usize> =
         lru_time_cache::LruCache::with_expiry_duration_and_capacity(
@@ -110,21 +164,24 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
         );
     let lru_cache = Arc::new(Mutex::new(lru_cache));
     Box::new(move |proxies, sess| {
-        let key_str = get_key_src_and_dst(sess);
-        let key = murmur3_32(&mut Cursor::new(&key_str), 0).unwrap() as u64;
+        let key = hash_key(&get_key_src_and_dst(sess));
         let proxy_manager_clone = proxy_manager.clone();
         let lru_cache_clone = lru_cache.clone();
         let timestamp = || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or_default()
         };
 
         Box::pin(async move {
+            if proxies.is_empty() {
+                return Err(no_proxy());
+            }
             let buckets = proxies.len() as i32;
-            let (start_index, hit) = match lru_cache_clone.lock().await.get(&key) {
-                Some(&index) => {
+            let cached = lru_cache_clone.lock().await.get(&key).copied();
+            let (start_index, hit) = match cached {
+                Some(index) => {
                     #[cfg(test)]
                     {
                         TEST_LRU_STATE
@@ -132,12 +189,15 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
                     }
                     (index, true)
                 }
-                None => (jump_hash(key + timestamp(), buckets) as usize, false),
+                None => (
+                    jump_hash(key.wrapping_add(timestamp()), buckets) as usize,
+                    false,
+                ),
             };
 
             // use `do - while` since we have the cached result
             let mut index = start_index;
-            for _ in 0..max_retry {
+            for _ in 0..MAX_RETRY {
                 if let Some(proxy) = proxies.get(index)
                     && proxy_manager_clone.alive(proxy.name()).await
                 {
@@ -160,16 +220,30 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
                 }
                 // the cached proxy is dead, change the key by a new timestamp
                 // and try again
-                index = jump_hash(key + timestamp(), buckets) as usize;
+                index = jump_hash(key.wrapping_add(timestamp()), buckets) as usize;
             }
-            // TODO: if we should just remove the key from the cache?
-            lru_cache_clone.lock().await.insert(key, 0);
+
+            if let Some(index) = first_alive(&proxy_manager_clone, &proxies).await {
+                lru_cache_clone.lock().await.insert(key, index);
+                #[cfg(test)]
+                {
+                    TEST_LRU_STATE
+                        .store(CACHE_UPDATE, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(proxies[index].clone());
+            }
+
+            // None alive: don't pin the session to a dead proxy; pick by hash.
+            lru_cache_clone.lock().await.remove(&key);
             #[cfg(test)]
             {
                 TEST_LRU_STATE
                     .store(CACHE_MISS, std::sync::atomic::Ordering::Relaxed);
             }
-            Err(std::io::Error::other("no proxy found"))
+            proxies
+                .get(jump_hash(key, buckets) as usize)
+                .cloned()
+                .ok_or_else(no_proxy)
         })
     })
 }
@@ -197,20 +271,83 @@ mod tests {
         };
     }
 
+    fn proxies(names: &[&str]) -> Vec<AnyOutboundHandler> {
+        names
+            .iter()
+            .map(|n| {
+                Arc::new(NoopOutboundHandler {
+                    name: n.to_string(),
+                }) as _
+            })
+            .collect()
+    }
+
+    fn session_to(dst: Ipv4Addr) -> Session {
+        Session {
+            destination: SocksAddr::Ip(SocketAddr::V4(SocketAddrV4::new(dst, 80))),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn round_robin_skips_dead_proxies() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxies = proxies(&["a", "b", "c"]);
+        manager.report_alive("b", false, None).await;
+
+        let strategy_fn = strategy_rr(manager.clone());
+        for _ in 0..10 {
+            let p = strategy_fn(proxies.clone(), &Session::default())
+                .await
+                .unwrap();
+            assert_ne!(p.name(), "b");
+        }
+
+        // None alive: still hands out proxies instead of failing.
+        manager.report_alive("a", false, None).await;
+        manager.report_alive("c", false, None).await;
+        assert!(
+            strategy_fn(proxies.clone(), &Session::default())
+                .await
+                .is_ok()
+        );
+        assert!(strategy_fn(vec![], &Session::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn consistent_hashing_skips_dead_proxies() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxies = proxies(&["a", "b", "c", "d"]);
+        let strategy_fn = strategy_consistent_hashring(manager.clone());
+
+        for i in 1..50 {
+            let sess = session_to(Ipv4Addr::new(10, 0, 0, i));
+            for p in &proxies {
+                manager.report_alive(p.name(), true, None).await;
+            }
+            let first = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            // Stable while alive.
+            let again = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            assert_eq!(first.name(), again.name());
+
+            manager.report_alive(first.name(), false, None).await;
+            let moved = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            assert_ne!(moved.name(), first.name());
+            assert!(manager.alive(moved.name()).await);
+        }
+
+        // None alive: falls back to the hashed proxy.
+        for p in &proxies {
+            manager.report_alive(p.name(), false, None).await;
+        }
+        let sess = session_to(Ipv4Addr::new(1, 1, 1, 1));
+        assert!(strategy_fn(proxies.clone(), &sess).await.is_ok());
+    }
+
     #[tokio::test]
     async fn test_sticky_session() {
         let resolver = Arc::new(NoopResolver);
-        let proxies = vec![
-            Arc::new(NoopOutboundHandler {
-                name: "a".to_string(),
-            }) as _,
-            Arc::new(NoopOutboundHandler {
-                name: "b".to_string(),
-            }) as _,
-            Arc::new(NoopOutboundHandler {
-                name: "c".to_string(),
-            }) as _,
-        ];
+        let proxies = proxies(&["a", "b", "c"]);
         let manager = ProxyManager::new(resolver, None);
         // if the proxy alive state isn't set, will return true by default
         // so we need to clear the alive states first
@@ -218,15 +355,20 @@ mod tests {
         manager.report_alive("b", false, None).await;
         manager.report_alive("c", false, None).await;
 
-        let mut strategy_fn = strategy_sticky_session(manager.clone());
+        let strategy_fn = strategy_sticky_session(manager.clone());
 
-        // all proxies is not alive since we have not setup the proxy manager
+        // No proxy is alive: fall back to one of them without caching it.
         let res = strategy_fn(proxies.clone(), &Session::default()).await;
-        assert!(res.is_err());
+        assert!(res.is_ok());
         assert_cache_state!(CACHE_MISS);
 
-        manager.report_alive("a", true, None).await;
+        // Only "b" alive: retries end on the alive one.
         manager.report_alive("b", true, None).await;
+        let res = strategy_fn(proxies.clone(), &Session::default()).await;
+        assert_eq!(res.unwrap().name(), "b");
+        assert_cache_state!(CACHE_UPDATE);
+
+        manager.report_alive("a", true, None).await;
         manager.report_alive("c", true, None).await;
 
         let mut session1 = Session::default();

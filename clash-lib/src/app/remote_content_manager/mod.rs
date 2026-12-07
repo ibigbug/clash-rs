@@ -28,6 +28,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, trace, warn};
 
 pub mod healthcheck;
@@ -111,9 +112,12 @@ struct ProxyState {
     /// This minimizes the impact of permanently-dead nodes (e.g. AnyTLS
     /// servers that are down) while still detecting when they come back.
     consecutive_failures: u32,
-    /// Last healthcheck round this proxy was tested in.
-    /// Used together with `consecutive_failures` to implement backoff.
+    /// Last healthcheck round (global `check_round`) this proxy was tested
+    /// in. Lets url-test groups notice a new round of results.
     last_test_round: u64,
+    /// Automatic checks that included this proxy but skipped it since it was
+    /// last tested. Drives the backoff together with `consecutive_failures`.
+    rounds_since_test: u64,
 }
 
 /// ProxyManager is the latency registry.
@@ -125,8 +129,10 @@ pub struct ProxyManager {
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
     fw_mark: Option<SocketMark>,
-    /// Monotonically increasing round counter for healthcheck backoff.
-    /// Incremented each time `check()` is called.
+    /// Monotonically increasing counter, incremented each time `check()` is
+    /// called. The backoff itself is counted per proxy
+    /// (`ProxyState::rounds_since_test`), so checks of other groups don't
+    /// shorten it.
     check_round: Arc<AtomicU64>,
     /// Rounds to wait before re-testing a consistently-failing proxy (cf>=3).
     /// Configurable via `CLASH_RS_BACKOFF_ROUNDS` env var (default 12 rounds).
@@ -138,6 +144,8 @@ pub struct ProxyManager {
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
     check_semaphore: Arc<Semaphore>,
+    /// See [`ProxyManager::shutdown_token`].
+    shutdown: CancellationToken,
 }
 
 #[derive(Clone, Default)]
@@ -186,7 +194,21 @@ impl ProxyManager {
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Parent token of the background tasks (health checks, provider
+    /// refreshes, group persistence) built for this configuration.
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    /// Stop the background tasks built for this configuration. Called when a
+    /// reload replaces it, since reference cycles between handlers, providers
+    /// and the outbound registry can keep the old ones from being dropped.
+    pub fn stop(&self) {
+        self.shutdown.cancel();
     }
 
     /// Handy wrapper of `url_test` that checks multiple proxies
@@ -222,48 +244,38 @@ impl ProxyManager {
         > = HashMap::new();
 
         {
-            let state = self.proxy_state.read().await;
+            let mut state = self.proxy_state.write().await;
             for outbound in outbounds {
                 let name = outbound.name();
-                if !force && let Some(s) = state.get(name) {
-                    let cf = s.consecutive_failures;
-                    if cf >= 3 {
-                        // Fixed-interval backoff: test every
-                        // `backoff_rounds` rounds
-                        // (default 12 = ~60min at 5min/round, configurable
-                        // via
-                        // CLASH_RS_BACKOFF_ROUNDS env var). A
-                        // consistently-failing
-                        // proxy is re-tested once every N rounds; on
-                        // success it
-                        // is reactivated (consecutive_failures reset to 0).
-                        let backoff = self.backoff_rounds;
-                        let elapsed = round.saturating_sub(s.last_test_round);
-                        if elapsed < backoff {
-                            // Skip this proxy — it's in backoff
-                            skip_results.insert(
-                                name.to_owned(),
-                                Err(new_io_error(format!(
-                                    "healthcheck skipped (backoff: {} consecutive \
-                                     failures, next test in {} round(s))",
-                                    cf,
-                                    backoff.saturating_sub(elapsed)
-                                ))),
-                            );
-                            continue;
-                        }
+                let entry = state.entry(name.to_owned()).or_default();
+                let cf = entry.consecutive_failures;
+                if !force && cf >= 3 {
+                    // Fixed-interval backoff: a consistently-failing proxy is
+                    // re-tested once every `backoff_rounds` automatic checks
+                    // that include it (default 12 = ~60min at 5min/round,
+                    // configurable via CLASH_RS_BACKOFF_ROUNDS). Rounds are
+                    // counted per proxy, so other groups' checks don't
+                    // shorten the backoff. On success the proxy is
+                    // reactivated (consecutive_failures reset to 0).
+                    let backoff = self.backoff_rounds;
+                    let elapsed = entry.rounds_since_test.saturating_add(1);
+                    if elapsed < backoff {
+                        entry.rounds_since_test = elapsed;
+                        skip_results.insert(
+                            name.to_owned(),
+                            Err(new_io_error(format!(
+                                "healthcheck skipped (backoff: {} consecutive \
+                                 failures, next test in {} round(s))",
+                                cf,
+                                backoff - elapsed
+                            ))),
+                        );
+                        continue;
                     }
                 }
-                to_test.push(outbound.clone());
-            }
-        }
-        // Update last_test_round for proxies being tested this round
-        {
-            let mut state = self.proxy_state.write().await;
-            for outbound in &to_test {
-                let name = outbound.name();
-                let entry = state.entry(name.to_owned()).or_default();
+                entry.rounds_since_test = 0;
                 entry.last_test_round = round;
+                to_test.push(outbound.clone());
             }
         }
 
@@ -1398,5 +1410,46 @@ mod tests {
         assert!(!manager.alive(PROXY_DIRECT).await);
         assert_eq!(manager.last_delay(PROXY_DIRECT).await, None);
         assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+    }
+
+    /// Backoff for a dead proxy is counted in checks that include it, not in
+    /// checks of any group.
+    #[tokio::test]
+    async fn backoff_is_not_shortened_by_other_groups() {
+        use crate::proxy::{
+            AnyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        };
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        let backoff = manager.backoff_rounds;
+        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
+            name: "dead".into(),
+        })];
+        let other: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
+            name: "other".into(),
+        })];
+        let url = "http://www.gstatic.com/generate_204";
+        let skipped = |r: &std::io::Result<_>| {
+            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
+        };
+
+        // Three failures put "dead" into backoff.
+        for _ in 0..3 {
+            let r = manager.check(&dead, url, None, false).await;
+            assert!(!skipped(&r[0]));
+        }
+        // Another group's checks must not advance the backoff of "dead".
+        for _ in 0..backoff * 2 {
+            manager.check(&other, url, None, false).await;
+        }
+        for _ in 1..backoff {
+            let r = manager.check(&dead, url, None, false).await;
+            assert!(skipped(&r[0]), "dead proxy should still be in backoff");
+        }
+        // The `backoff_rounds`-th check that includes it tests it again.
+        let r = manager.check(&dead, url, None, false).await;
+        assert!(!skipped(&r[0]));
     }
 }
