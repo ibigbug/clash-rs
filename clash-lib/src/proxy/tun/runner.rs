@@ -34,7 +34,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
     },
-    config::config::TunConfig,
+    config::config::{TunConfig, TunDnsHijack},
     proxy::tun::{
         datagram::handle_inbound_datagram, device::open_device, routes,
         stream::handle_inbound_stream,
@@ -269,14 +269,16 @@ async fn run(
             dispatcher.clone(),
             default_interface.clone(),
             cfg.so_mark,
+            &resolver,
+            &cfg.dns_interception,
         ) => Err(e),
         () = handle_inbound_datagram(
             udp_socket,
             dispatcher,
-            resolver,
+            resolver.clone(),
             default_interface,
             cfg.so_mark,
-            cfg.dns_hijack,
+            cfg.dns_interception.clone(),
         ) => Err(stopped("UDP handler")),
         () = cancellation_token.cancelled() => {
             info!("tun stop signal received");
@@ -407,19 +409,39 @@ async fn tun_to_stack(
     stopped("tun -> netstack")
 }
 
-/// Hands every TCP connection the netstack accepts to the dispatcher.
+/// Resolves matched DNS connections and dispatches the remaining streams.
 async fn accept_tcp(
     mut listener: watfaq_netstack::TcpListener,
     dispatcher: Arc<Dispatcher>,
     default_interface: Option<OutboundInterface>,
     so_mark: Option<crate::app::net::SocketMark>,
+    resolver: &ThreadSafeDNSResolver,
+    dns_hijack: &TunDnsHijack,
 ) -> Error {
-    while let Some(stream) = listener.next().await {
+    let mut dns_sessions = futures::stream::FuturesUnordered::new();
+    loop {
+        let stream = tokio::select! {
+            next = listener.next() => match next {
+                Some(stream) => stream,
+                None => return stopped("TCP listener"),
+            },
+            _ = dns_sessions.next(), if !dns_sessions.is_empty() => continue,
+        };
         debug!(
             "new tun TCP connection: {} -> {}",
             stream.local_addr(),
             stream.remote_addr()
         );
+        if dns_hijack.matches(stream.remote_addr(), crate::session::Network::Tcp) {
+            if dns_sessions.len() < super::dns::MAX_TCP_SESSIONS {
+                dns_sessions.push(async move {
+                    if let Err(e) = super::dns::serve_tcp(stream, resolver).await {
+                        debug!("TUN TCP DNS session ended: {e}");
+                    }
+                });
+            }
+            continue;
+        }
         tokio::spawn(handle_inbound_stream(
             stream,
             dispatcher.clone(),
@@ -427,7 +449,6 @@ async fn accept_tcp(
             so_mark,
         ));
     }
-    stopped("TCP listener")
 }
 
 /// Drive a sink operation (readiness or flush) past TUN backpressure.

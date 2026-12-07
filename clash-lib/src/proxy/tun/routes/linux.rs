@@ -1,9 +1,12 @@
+use std::{collections::BTreeSet, net::IpAddr};
+
 use ipnet::IpNet;
 use tracing::warn;
 
 use crate::{
-    app::net::OutboundInterface, common::errors::new_io_error,
-    config::internal::config::TunConfig,
+    app::net::OutboundInterface,
+    common::errors::new_io_error,
+    config::internal::config::{TunConfig, TunDnsHijack},
 };
 
 /// TODO: get rid of command execution
@@ -41,7 +44,7 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
 struct PolicyEntry<'a> {
     family: &'static str,
     kind: &'static str,
-    args: &'a [&'a str],
+    args: Vec<&'a str>,
 }
 
 /// Protocol id our rules are tagged with, so that they can be told apart from
@@ -73,11 +76,11 @@ impl PolicyEntry<'_> {
         } else {
             &[]
         };
-        let shown = [self.args, tag].concat().join(" ");
+        let shown = [self.args.as_slice(), tag].concat().join(" ");
         warn!("executing: ip {} {}", args.join(" "), shown);
         let output = std::process::Command::new("ip")
             .args(args)
-            .args(self.args)
+            .args(&self.args)
             .args(tag)
             .output()?;
         if !output.status.success() {
@@ -110,13 +113,30 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         &table,
     ];
     let main = ["table", "main", "suppress_prefixlength", "0"];
-    let dns = ["dport", "53", "table", &table];
+    let dns_targets: BTreeSet<_> = match &cfg.dns_interception {
+        TunDnsHijack::Destinations(targets) => targets
+            .iter()
+            .filter(|target| target.port() == 53)
+            .filter_map(|target| {
+                let ip = target.ip();
+                // Netstack addresses contain only the IP and port.
+                (ip.is_unspecified() || *target == (ip, 53).into()).then_some(ip)
+            })
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    let dns_wildcard = dns_targets.iter().any(IpAddr::is_unspecified);
+    let dns_addresses: Vec<_> = dns_targets
+        .into_iter()
+        .filter(|ip| !dns_wildcard && (ip.is_ipv4() || cfg.gateway_v6.is_some()))
+        .map(|ip| (if ip.is_ipv4() { "-4" } else { "-6" }, ip.to_string()))
+        .collect();
     let mut entries = Vec::new();
-    let mut add = |kind, args| {
+    let mut add = |kind, args: Vec<_>| {
         entries.push(PolicyEntry {
             family: "-4",
             kind,
-            args,
+            args: args.clone(),
         });
         if cfg.gateway_v6.is_some() {
             entries.push(PolicyEntry {
@@ -127,15 +147,26 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         }
     };
     if device.is_some() {
-        add("route", &default_route[..]);
+        add("route", default_route.to_vec());
     }
     if mark.is_some() {
-        add("rule", &bypass[..]);
+        add("rule", bypass.to_vec());
     }
-    add("rule", &main[..]);
-    if cfg.dns_hijack {
-        add("rule", &dns[..]);
+    add("rule", main.to_vec());
+    // Only override the main table for port-53 traffic we can intercept.
+    if matches!(cfg.dns_interception, TunDnsHijack::Udp53) {
+        add(
+            "rule",
+            vec!["ipproto", "udp", "dport", "53", "table", &table],
+        );
+    } else if dns_wildcard {
+        add("rule", vec!["dport", "53", "table", &table]);
     }
+    entries.extend(dns_addresses.iter().map(|(family, ip)| PolicyEntry {
+        family,
+        kind: "rule",
+        args: vec!["to", ip, "dport", "53", "table", &table],
+    }));
 
     if device.is_some() {
         for family in ["-4", "-6"] {
@@ -274,6 +305,75 @@ pub fn maybe_routes_clean_up(cfg: &TunConfig) -> std::io::Result<()> {
 #[cfg(test)]
 #[test]
 #[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn dns_policy_only_overrides_main_for_intercepted_queries() {
+    let ip = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    ip(&["link", "add", "uplink", "type", "dummy"]);
+    crate::defer! {
+        ip(&["link", "del", "uplink"]);
+    }
+    ip(&["link", "set", "uplink", "up"]);
+    ip(&["addr", "add", "192.0.2.1/24", "dev", "uplink"]);
+    ip(&["route", "add", "default", "dev", "uplink"]);
+    let before = ip(&["rule", "show"]);
+    let iface = crate::app::net::get_interface_by_name("lo").unwrap();
+    for (hijack, listed_udp, listed_tcp, unlisted_udp) in [
+        ("['192.0.2.53:53', '192.0.2.54:5353']", "lo", "lo", "uplink"),
+        ("['any:5353']", "uplink", "uplink", "uplink"),
+        ("['any:53']", "lo", "lo", "lo"),
+        ("true", "lo", "uplink", "lo"),
+        ("false", "uplink", "uplink", "uplink"),
+    ] {
+        let cfg = crate::Config::Str(format!(
+            "tun: {{enable: true, auto-route: false, route-all: true, \
+             auto-detect-interface: false, route-table: 23458, dns-hijack: \
+             {hijack}}}"
+        ))
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        assert!(cfg.so_mark.is_none());
+        setup_policy_routing(&cfg, &iface).unwrap();
+        for (destination, protocol, device) in [
+            ("192.0.2.53", "udp", listed_udp),
+            ("192.0.2.53", "tcp", listed_tcp),
+            ("192.0.2.54", "udp", unlisted_udp),
+            ("203.0.113.53", "udp", unlisted_udp),
+        ] {
+            let route = ip(&[
+                "route",
+                "get",
+                destination,
+                "ipproto",
+                protocol,
+                "dport",
+                "53",
+            ]);
+            assert!(
+                route.contains(&format!(" dev {device} ")),
+                "{hijack}: {route}"
+            );
+        }
+        maybe_routes_clean_up(&cfg).unwrap();
+        assert_eq!(ip(&["rule", "show"]), before);
+        // A real TUN device would remove this route when it closes.
+        ip(&["route", "del", "default", "dev", "lo", "table", "23458"]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
 fn partial_policy_setup_preserves_existing_route() {
     let ip = |args: &[&str]| {
         std::process::Command::new("ip")
@@ -337,6 +437,8 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
     ]);
     ip_rule(&[
         "add",
+        "ipproto",
+        "udp",
         "dport",
         "53",
         "table",
@@ -351,7 +453,7 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         route_all: true,
         route_table: 23457,
         so_mark: Some(1234.into()),
-        dns_hijack: true,
+        dns_interception: TunDnsHijack::Udp53,
         ..Default::default()
     };
     assert!(maybe_routes_clean_up(&cfg).is_err());
