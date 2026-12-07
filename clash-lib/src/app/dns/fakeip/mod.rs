@@ -30,9 +30,9 @@ pub struct FakeDns {
 
 impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
-        // Entries are stored in lowercase; clients may randomize the case.
+        // Entries are stored normalized; clients may randomize the case.
         self.skipped_hostnames
-            .search(&domain.to_ascii_lowercase())
+            .search(&crate::app::dns::normalize_domain(domain))
             .is_some()
     }
 

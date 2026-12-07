@@ -23,7 +23,7 @@ use hickory_proto::{
 };
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{sync::RwLock, task::JoinHandle};
-use tracing::{info, instrument, trace, warn};
+use tracing::{info, instrument, warn};
 
 use crate::{
     Error,
@@ -74,6 +74,7 @@ mod tests {
                 c: None,
                 bg_handle: None,
             })),
+            rebuild_lock: Default::default(),
             cfg: DnsConfig::Udp(addr, None, proxy.clone(), None),
             proxy,
             host: url::Host::Domain("example.org".to_string()),
@@ -318,6 +319,9 @@ struct Inner {
 /// DnsClient
 pub struct DnsClient {
     inner: Arc<RwLock<Inner>>,
+    /// Serializes (re)connects so concurrent queries don't each rebuild the
+    /// stream, without holding `inner` across the connect and its retries.
+    rebuild_lock: tokio::sync::Mutex<()>,
 
     cfg: DnsConfig,
     proxy: Arc<dyn OutboundHandler>,
@@ -338,6 +342,15 @@ impl DnsClient {
             (Some(iface), _) => Some(iface.clone()),
             (None, Some(default)) => default.read().await.clone(),
             (None, None) => None,
+        }
+    }
+
+    /// The current client handle, if its background task is still running.
+    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
+        let inner = self.inner.read().await;
+        match (&inner.c, &inner.bg_handle) {
+            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
+            _ => None,
         }
     }
 
@@ -459,6 +472,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                     })),
+                    rebuild_lock: Default::default(),
                     cfg,
                     proxy: opts.proxy,
                     host: opts.host,
@@ -482,6 +496,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                     })),
+                    rebuild_lock: Default::default(),
 
                     cfg,
                     proxy: opts.proxy,
@@ -507,6 +522,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                     })),
+                    rebuild_lock: Default::default(),
                     cfg,
                     proxy: opts.proxy,
                     host: opts.host,
@@ -531,6 +547,7 @@ impl DnsClient {
                         c: None,
                         bg_handle: None,
                     })),
+                    rebuild_lock: Default::default(),
 
                     cfg,
                     proxy: opts.proxy,
@@ -629,40 +646,33 @@ impl Client for DnsClient {
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
-        let need_initialize = {
-            let inner = self.inner.read().await;
-            inner.c.is_none()
-                || inner.bg_handle.as_ref().is_none_or(|bg| bg.is_finished())
-        };
-        if need_initialize {
-            let mut inner = self.inner.write().await;
-
-            match &inner.bg_handle {
-                Some(bg) => {
-                    if bg.is_finished() {
-                        warn!(
-                            "dns client background task is finished, likely \
-                             connection closed, restarting a new one"
-                        );
+        // Neither lock is held across the upstream query: the client handle
+        // is cloned out, and (re)connects run under `rebuild_lock` only.
+        let client = match self.live_client().await {
+            Some(client) => client,
+            None => {
+                let _rebuild = self.rebuild_lock.lock().await;
+                // Another query may have rebuilt the stream while we waited.
+                match self.live_client().await {
+                    Some(client) => client,
+                    None => {
+                        if self.inner.read().await.bg_handle.is_some() {
+                            warn!(
+                                "dns client background task is finished, likely \
+                                 connection closed, restarting a new one"
+                            );
+                        } else {
+                            info!("initializing dns client: {}", &self.cfg);
+                        }
                         let (client, bg) = self.rebuild_with_retries().await?;
-                        inner.c.replace(client);
-                        inner.bg_handle.replace(bg);
-                    } else {
-                        trace!(
-                            "dns client background task is still running, reusing \
-                             existing connection"
-                        );
+                        let mut inner = self.inner.write().await;
+                        inner.c = Some(client.clone());
+                        inner.bg_handle = Some(bg);
+                        client
                     }
                 }
-                _ => {
-                    // initializing client
-                    info!("initializing dns client: {}", &self.cfg);
-                    let (client, bg) = self.rebuild_with_retries().await?;
-                    inner.c.replace(client);
-                    inner.bg_handle.replace(bg);
-                }
             }
-        }
+        };
 
         let mut outbound = msg.clone();
         self.apply_edns_client_subnet(&mut outbound);
@@ -671,10 +681,6 @@ impl Client for DnsClient {
         if req.metadata.id == 0 {
             req.metadata.id = rand::random::<u16>();
         }
-        let client = self.inner.read().await.c.clone();
-        let Some(client) = client else {
-            return Err(anyhow!("{}: connection was reset", self.id()));
-        };
         client
             .send(req)
             .first_answer()

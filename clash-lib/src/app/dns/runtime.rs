@@ -108,7 +108,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
         server_addr: SocketAddr,
         // ignored: self.iface is used
         _bind_addr: Option<SocketAddr>,
-        _timeout: Option<Duration>,
+        timeout: Option<Duration>,
     ) -> std::pin::Pin<Box<dyn Send + Future<Output = std::io::Result<Self::Tcp>>>>
     {
         let src: SocketAddr = if server_addr.is_ipv4() {
@@ -128,10 +128,25 @@ impl RuntimeProvider for DnsRuntimeProvider {
             iface: self.iface.clone(),
             ..Default::default()
         };
-        Box::pin(async move {
+        let connect = async move {
             let outbound = provider.pick_outbound(&mut sess).await;
             let stream = outbound.connect_stream(&sess, dns);
             stream.await.map(AsyncIoTokioAsStd)
+        };
+        Box::pin(async move {
+            // The timeout covers the outbound pick and the (possibly proxied)
+            // connect, like hickory's own TCP connect timeout.
+            match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, connect)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("dns tcp connect to {server_addr} timed out"),
+                        ))
+                    }),
+                None => connect.await,
+            }
         })
     }
 

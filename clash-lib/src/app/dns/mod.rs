@@ -153,3 +153,26 @@ pub trait ClashResolver: Sync + Send {
 pub(crate) fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     host.parse().ok()
 }
+
+/// Canonical form for every domain key the DNS module matches on (hosts,
+/// nameserver-policy, fallback-filter domains, fake-ip filters): ASCII
+/// lowercase with one trailing root dot removed. DNS names are
+/// case-insensitive and clients may randomize case (0x20 encoding).
+pub(crate) fn normalize_domain(domain: &str) -> String {
+    domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod normalize_domain_tests {
+    use super::normalize_domain;
+
+    #[test]
+    fn lowercases_and_strips_root_dot() {
+        assert_eq!(normalize_domain("WwW.Example.COM."), "www.example.com");
+        assert_eq!(normalize_domain("+.Example.com"), "+.example.com");
+        assert_eq!(normalize_domain("example.com"), "example.com");
+    }
+}
