@@ -17,23 +17,19 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::restart;
+use super::restart::refuse_if_embedded;
 use crate::{
-    app::api::AppState,
+    app::{
+        api::AppState,
+        process::{self, ProcessControl},
+    },
     common::{http::HttpClient, utils::download_to_temp},
 };
 
 const LATEST_RELEASE: &str =
-    "https://api.github.com/repos/ibigbug/clash-rs/releases/latest";
+    "https://api.github.com/repos/Watfaq/clash-rs/releases/latest";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub(super) static IN_PROGRESS: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-/// The new binary is in place and only a restart is missing. Upgrading again
-/// would replace the backup of the version that is still running.
-static INSTALLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Deserialize)]
 pub struct UpgradeQuery {
@@ -60,9 +56,9 @@ struct Asset {
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UpgradeQuery>,
-    restart: Arc<tokio::sync::Notify>,
 ) -> axum::response::Response {
-    if let Some(response) = restart::embedded() {
+    let control = state.process.clone();
+    if let Some(response) = refuse_if_embedded(&control) {
         return response;
     }
     match query
@@ -82,14 +78,14 @@ pub async fn handle(
     }
     // Reinstalls the latest release even when it is not newer.
     let force = query.force.as_deref() == Some("true");
-    let Ok(guard) = IN_PROGRESS.try_lock() else {
+    let Some(guard) = control.try_lock_executable() else {
         return conflict("an upgrade is already in progress");
     };
     // The binary on disk may already be the new one.
-    if restart::pending() {
+    if control.restart_pending() {
         return conflict("a restart is pending");
     }
-    if INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+    if control.upgrade_installed() {
         return conflict("the upgrade is installed; restart to finish it");
     }
     // This client follows the routing rules, so GitHub is reached through a
@@ -97,7 +93,7 @@ pub async fn handle(
     let client = state.components.read().unwrap().geo_client.clone();
     // A separate task, so that closing the page does not abort the upgrade.
     let task = tokio::spawn(async move {
-        let result = upgrade(&client, force, restart).await;
+        let result = upgrade(&client, force, &control).await;
         drop(guard);
         result.inspect_err(|e| warn!("upgrade failed: {e:#}"))
     });
@@ -131,7 +127,7 @@ fn conflict(message: &str) -> axum::response::Response {
 async fn upgrade(
     client: &HttpClient,
     force: bool,
-    restart: Arc<tokio::sync::Notify>,
+    control: &Arc<ProcessControl>,
 ) -> anyhow::Result<Option<String>> {
     let metadata = tokio::time::timeout(
         CHECK_TIMEOUT,
@@ -164,7 +160,7 @@ async fn upgrade(
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .with_context(|| format!("{name} has no SHA-256 digest"))?;
 
-    let exe = restart::executable()?;
+    let exe = process::executable()?;
     let dir = exe.parent().context("executable has no parent directory")?;
     info!("downloading {name} {version}");
     let download = tokio::time::timeout(
@@ -191,8 +187,8 @@ async fn upgrade(
     check_binary(&new, version).await?;
 
     replace(&exe, new)?;
-    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
-    restart::schedule(restart);
+    control.mark_upgrade_installed();
+    control.schedule_restart();
     Ok(Some(version.to_owned()))
 }
 

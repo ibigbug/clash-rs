@@ -28,7 +28,7 @@ use crate::{
 
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, OnceLock, RwLock},
 };
 use thiserror::Error;
@@ -100,24 +100,10 @@ pub struct StartupOverrides {
     /// that embeds the library. Only then may `/restart` and `/upgrade`
     /// re-run or replace the executable.
     pub standalone: bool,
-}
-
-static STANDALONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn is_standalone() -> bool {
-    STANDALONE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static HANDLE_SIGTERM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Make instances started from now on also shut down cleanly on SIGTERM
-/// (Unix), as on Ctrl-C. Off by default: a host process embedding the library
-/// may rely on the default action of SIGTERM, which handling it replaces for
-/// the whole process.
-pub fn handle_sigterm() {
-    HANDLE_SIGTERM.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Also shut down cleanly on SIGTERM (Unix), as on Ctrl-C. Off by
+    /// default: a host process embedding the library may rely on the default
+    /// action of SIGTERM, which handling it replaces for the whole process.
+    pub handle_sigterm: bool,
 }
 
 impl StartupOverrides {
@@ -212,23 +198,9 @@ pub struct GlobalState {
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
-    /// Asks the main loop to shut down and start the process again.
-    restart: Arc<tokio::sync::Notify>,
 }
 
-/// Directory the process was launched from, if it has since moved elsewhere.
-static LAUNCH_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// Change the working directory of the process. A restart returns to the
-/// original one, as relative command-line arguments refer to it.
-pub fn change_working_dir(dir: &Path) -> std::io::Result<()> {
-    let launch_dir = std::env::current_dir();
-    std::env::set_current_dir(dir)?;
-    if let Ok(launch_dir) = launch_dir {
-        LAUNCH_DIR.get_or_init(|| launch_dir);
-    }
-    Ok(())
-}
+pub use app::process::change_working_dir;
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
     start_scaffold_with_overrides(opts, StartupOverrides::default())
@@ -239,8 +211,9 @@ pub fn start_scaffold_with_overrides(
     overrides: StartupOverrides,
 ) -> Result<()> {
     #[cfg(windows)]
-    app::api::handlers::restart::wait_for_previous_process();
-    STANDALONE.store(overrides.standalone, std::sync::atomic::Ordering::Relaxed);
+    if overrides.standalone {
+        app::process::wait_for_previous_process();
+    }
 
     let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
         TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
@@ -436,14 +409,13 @@ async fn start_with_overrides(
     components.apply_runtime_settings().await;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
-    let restart = Arc::new(tokio::sync::Notify::new());
-    let handle_sigterm = HANDLE_SIGTERM.load(std::sync::atomic::Ordering::Relaxed);
+    let process = app::process::ProcessControl::new(overrides.standalone);
+    let handle_sigterm = overrides.handle_sigterm;
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
-        restart: restart.clone(),
     }));
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
@@ -453,6 +425,7 @@ async fn start_with_overrides(
         log_tx.clone(),
         shared_components.clone(),
         global_state.clone(),
+        process.clone(),
         cwd.to_string_lossy().to_string(),
         Some(shutdown_token.child_token()),
     ));
@@ -467,6 +440,7 @@ async fn start_with_overrides(
     let final_components = shared_components.clone();
 
     let reload_token = shutdown_token.child_token();
+    let reload_process = process.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config. A reload under
@@ -599,6 +573,7 @@ async fn start_with_overrides(
                     log_tx.clone(),
                     shared_components.clone(),
                     global_state.clone(),
+                    reload_process.clone(),
                     cwd_clone.to_string_lossy().to_string(),
                     Some(reload_token.child_token()),
                 ));
@@ -621,7 +596,7 @@ async fn start_with_overrides(
         result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
         () = terminate_signal(handle_sigterm) => Ok(()),
         () = shutdown_token.cancelled() => Ok(()),
-        () = restart.notified() => {
+        () = process.restart_requested() => {
             restarting = true;
             Ok(())
         }
@@ -668,7 +643,7 @@ async fn start_with_overrides(
         };
     }
     if restarting {
-        let e = app::api::exec_self();
+        let e = app::process::exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
     }
@@ -1353,6 +1328,7 @@ mod tests {
             controller_pipe_sddl: None,
             compatibility: true,
             standalone: false,
+            handle_sigterm: false,
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");

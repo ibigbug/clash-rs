@@ -5,6 +5,7 @@ pub mod inbound;
 pub mod logging;
 pub mod net;
 pub mod outbound;
+pub(crate) mod process;
 pub mod profile;
 pub mod remote_content_manager;
 pub mod router;
