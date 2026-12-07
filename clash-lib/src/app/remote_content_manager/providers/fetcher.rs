@@ -139,13 +139,7 @@ where
         if !self.ticker_interval.is_zero() {
             self.pull_loop(
                 immediately_update,
-                // The first tick of `interval` fires immediately, which
-                // would refresh right away and race the caller installing
-                // the items we return. Start one interval from now.
-                tokio::time::interval_at(
-                    tokio::time::Instant::now() + self.ticker_interval,
-                    self.ticker_interval,
-                ),
+                tokio::time::interval(self.ticker_interval),
             )
             .await;
         }

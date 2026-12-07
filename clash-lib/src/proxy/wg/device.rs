@@ -272,6 +272,9 @@ impl DeviceManager {
             HashMap::new();
         let mut udp_queue: HashMap<SocketHandle, VecDeque<(UdpPacket, bool)>> =
             HashMap::new();
+        // Ports we allocated, by socket. smoltcp clears a socket's endpoint
+        // when it closes, so the port must be remembered here to be released.
+        let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
         let mut next_poll = None;
 
         loop {
@@ -317,6 +320,7 @@ impl DeviceManager {
                             }
 
                             let handle = sockets.add(socket);
+                            bound_ports.insert(handle, local_port);
 
                             let device_sender = device_sender.clone();
                             tokio::spawn(async move {
@@ -551,10 +555,12 @@ impl DeviceManager {
                                                     };
                                                     if let Err(e) = socket.bind((local_addr, local_port)) {
                                                         // The unbound socket is cleaned up by the
-                                                        // `retain` below, which releases its port.
+                                                        // `retain` below.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
+                                                        self.release_ephemeral_udp_port(local_port).await;
                                                         continue;
                                                     }
+                                                    bound_ports.insert(*handle, local_port);
                                                 }
                                                 if unroutable_v6 {
                                                     warn!("wireguard: no ipv6 address configured, dropping udp packet to {}", ip);
@@ -591,10 +597,8 @@ impl DeviceManager {
                                 if socket.is_active() {
                                     true
                                 } else {
-                                    if let Some(port) = socket.local_endpoint().map(|x| x.port) {
+                                    if let Some(port) = bound_ports.remove(handle) {
                                         tcp_port_to_release.push(port);
-                                    } else {
-                                        warn!("tcp socket {} was never connected, cannot release port", handle);
                                     }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
@@ -609,8 +613,9 @@ impl DeviceManager {
                                 if socket.is_open() {
                                     true
                                 } else {
-                                    let port = socket.endpoint().port;
-                                    udp_port_to_release.push(port);
+                                    if let Some(port) = bound_ports.remove(handle) {
+                                        udp_port_to_release.push(port);
+                                    }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
                                     sockets.remove(*handle);
