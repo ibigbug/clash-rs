@@ -98,18 +98,29 @@ where
 
         let mut inner = self.inner.write().await;
 
-        let content = match metadata(&vehicle_path) {
+        // Whether `content` came from the network rather than the cache.
+        let mut downloaded = false;
+        let mut content = match metadata(&vehicle_path) {
             Ok(meta) => {
                 let content = fs::read(&vehicle_path)?;
                 is_local = true;
-                inner.updated_at = meta.modified()?;
+                // Clamp future mtimes: `updated_at()` converts to chrono,
+                // which panics on far-future times (possible on tmpfs).
+                inner.updated_at = meta.modified()?.min(SystemTime::now());
+                // A cache file dated in the future (no RTC before NTP sync,
+                // or a file copied from another machine) makes
+                // `duration_since` fail. Treat it as fresh: the regular
+                // update interval refreshes it, and we avoid racing an
+                // immediate refresh against the caller installing the cache.
                 immediately_update = SystemTime::now()
                     .duration_since(inner.updated_at)
-                    .expect("wrong system clock")
-                    > self.interval;
+                    .is_ok_and(|age| age > self.interval);
                 content
             }
-            Err(_) => self.vehicle.read().await?,
+            Err(_) => {
+                downloaded = true;
+                self.vehicle.read().await?
+            }
         };
 
         let parser_guard = &self.parser;
@@ -120,19 +131,28 @@ where
                 if !is_local {
                     return Err(e);
                 }
-                let content = self.vehicle.read().await?;
+                // The cache is unreadable: replace it with a fresh copy.
+                content = self.vehicle.read().await?;
+                downloaded = true;
                 (parser_guard)(&content)?
             }
         };
 
-        if self.vehicle_type() != ProviderVehicleType::File && !is_local {
-            let p = self.vehicle.path().to_owned();
-            let path = Path::new(p.as_str());
-            let prefix = path.parent().unwrap();
-            if !prefix.exists() {
-                fs::create_dir_all(prefix)?;
+        if downloaded {
+            // Fresh content: record when we got it and skip the immediate
+            // refresh meant for a stale cache.
+            inner.updated_at = SystemTime::now();
+            immediately_update = false;
+            if self.vehicle_type() != ProviderVehicleType::File {
+                let p = self.vehicle.path().to_owned();
+                let path = Path::new(p.as_str());
+                if let Some(prefix) = path.parent()
+                    && !prefix.exists()
+                {
+                    fs::create_dir_all(prefix)?;
+                }
+                fs::write(self.vehicle.path(), &content)?;
             }
-            fs::write(self.vehicle.path(), &content)?;
         }
 
         inner.hash = utils::md5(&content)[..16]
@@ -458,6 +478,62 @@ mod tests {
         assert!(parsed.len() > 5);
         assert_eq!(parsed[0], vec![1, 2, 3]);
         assert_eq!(parsed[1], vec![4, 5, 6]);
+    }
+
+    fn http_vehicle(path: &Path, body: &'static [u8]) -> MockProviderVehicle {
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(path.to_str().unwrap().to_owned());
+        vehicle.expect_read().returning(move || Ok(body.to_vec()));
+        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+        vehicle
+    }
+
+    /// A download at startup (no cache, or a cache that fails to parse) is
+    /// saved to the cache and timestamped now, not left at the epoch or at
+    /// the bad file's age until the first poll.
+    #[tokio::test]
+    async fn initial_download_is_timestamped_and_cached() {
+        let parser = |i: &[u8]| -> anyhow::Result<String> {
+            anyhow::ensure!(i != b"bad", "bad cache");
+            Ok(String::from_utf8_lossy(i).into_owned())
+        };
+        let recent = chrono::Utc::now() - chrono::Duration::seconds(60);
+
+        // No cache yet.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("sub").join("cache.yaml");
+        let f = Fetcher::<_, _>::new(
+            "fresh".to_string(),
+            Duration::from_secs(60),
+            Arc::new(http_vehicle(&cache, b"good")),
+            parser,
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+        assert_eq!(f.initial().await.unwrap(), "good");
+        assert_eq!(std::fs::read(&cache).unwrap(), b"good");
+        assert!(f.updated_at().await > recent);
+
+        // An old cache that no longer parses.
+        std::fs::write(&cache, "bad").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let f = Fetcher::<_, _>::new(
+            "recovered".to_string(),
+            Duration::from_secs(60),
+            Arc::new(http_vehicle(&cache, b"good")),
+            parser,
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+        assert_eq!(f.initial().await.unwrap(), "good");
+        assert_eq!(std::fs::read(&cache).unwrap(), b"good");
+        assert!(f.updated_at().await > recent);
+        assert!(!f.inner.read().await.stale);
     }
 
     /// With a stale cache, the immediate refresh must not run before the
