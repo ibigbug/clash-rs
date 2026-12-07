@@ -397,12 +397,10 @@ impl DnsClient {
 
         if matches!(opts.net, DNSNetMode::Dhcp) {
             let host = opts.host.to_string();
-            let iface = match (opts.iface, &opts.default_iface) {
-                (Some(iface), _) => Some(iface),
-                (None, Some(default)) => default.read().await.clone(),
-                (None, None) => None,
-            };
-            return Ok(Arc::new(DhcpClient::new(&host, iface, opts.fw_mark).await));
+            return Ok(Arc::new(
+                DhcpClient::new(&host, opts.iface, opts.default_iface, opts.fw_mark)
+                    .await,
+            ));
         }
 
         let mut ip: Option<IpAddr> = None;

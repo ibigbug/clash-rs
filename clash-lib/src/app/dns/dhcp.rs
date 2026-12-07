@@ -21,7 +21,9 @@ use std::{
 use tokio::{net::UdpSocket, sync::Mutex, task::yield_now};
 
 use super::config::NameServer;
-use crate::app::net::{OutboundInterface, get_interface_by_name};
+use crate::app::net::{
+    OutboundInterface, SharedOutboundInterface, get_interface_by_name,
+};
 use hickory_proto::op::Message;
 use tracing::debug;
 
@@ -38,7 +40,10 @@ struct Inner {
 
 pub struct DhcpClient {
     iface: OutboundInterface,
+    /// Interface the nameserver config pins the discovered servers to.
     outbound_interface: Option<OutboundInterface>,
+    /// Interface the discovered servers follow when none is pinned.
+    default_iface: Option<SharedOutboundInterface>,
     fw_mark: Option<SocketMark>,
 
     inner: Mutex<Inner>,
@@ -71,12 +76,20 @@ impl Client for DhcpClient {
         )
         .await?
     }
+
+    /// Forget the discovered servers, so the next exchange asks DHCP again:
+    /// the network may have changed.
+    async fn reset(&self) {
+        let clients = std::mem::take(&mut self.inner.lock().await.clients);
+        futures::future::join_all(clients.iter().map(|c| c.reset())).await;
+    }
 }
 
 impl DhcpClient {
     pub async fn new(
         iface: &str,
         outbound_interface: Option<OutboundInterface>,
+        default_iface: Option<SharedOutboundInterface>,
         fw_mark: Option<SocketMark>,
     ) -> Self {
         let iface = get_interface_by_name(iface)
@@ -84,6 +97,7 @@ impl DhcpClient {
         Self {
             iface,
             outbound_interface,
+            default_iface,
             inner: Mutex::new(Inner {
                 clients: vec![],
                 iface_expires_at: Instant::now(),
@@ -115,7 +129,7 @@ impl DhcpClient {
                 None,
                 self.fw_mark,
                 None,
-                None,
+                self.default_iface.clone(),
             )
             .await;
         }
@@ -293,7 +307,54 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
 #[cfg(test)]
 mod test {
-    use crate::{app::net::get_outbound_interface, dns::dhcp::probe_dns_server};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use hickory_proto::op::Message;
+
+    use super::DhcpClient;
+    use crate::{
+        app::net::get_outbound_interface,
+        dns::{Client, dhcp::probe_dns_server},
+    };
+
+    #[derive(Debug, Default)]
+    struct Upstream(AtomicBool);
+
+    #[async_trait]
+    impl Client for Upstream {
+        fn id(&self) -> String {
+            "upstream".into()
+        }
+
+        async fn exchange(&self, _: &Message) -> anyhow::Result<Message> {
+            unreachable!()
+        }
+
+        async fn reset(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_reaches_discovered_servers_and_forgets_them() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream = Arc::new(Upstream::default());
+        client.inner.lock().await.clients = vec![upstream.clone()];
+
+        client.reset().await;
+
+        assert!(upstream.0.load(Ordering::Relaxed));
+        assert!(client.inner.lock().await.clients.is_empty());
+    }
 
     #[tokio::test]
     #[ignore = "requires DHCP server on CI"]

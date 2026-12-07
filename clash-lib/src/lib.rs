@@ -758,8 +758,10 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        let interface = self.default_interface.read().await.clone();
-        set_net_config(interface, self.tun_mark).await;
+        // Hold the handle while publishing, so a network watcher replacing the
+        // interface meanwhile publishes after this, not before.
+        let interface = self.default_interface.read().await;
+        set_net_config(interface.clone(), self.tun_mark).await;
     }
 
     fn start_listeners(&self) {

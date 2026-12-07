@@ -10,11 +10,18 @@
 //!   it;
 //! - if the outbound interface went down or changed address, the scoped default
 //!   route is repaired and DNS connections are reset;
+//! - a failed route repair is retried with backoff until it succeeds or the
+//!   network changes again;
 //! - otherwise (other interfaces) nothing happens.
 //!
 //! Only macOS has an event source so far.
 
-use std::{future::Future, io, time::Duration};
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{error, info, warn};
@@ -22,8 +29,8 @@ use tracing::{error, info, warn};
 use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
-        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, SharedOutboundInterface,
-        link_monitor::LinkEvent,
+        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
+        SharedOutboundInterface, link_monitor::LinkEvent,
     },
 };
 
@@ -31,6 +38,18 @@ use crate::app::{
 const QUIET: Duration = Duration::from_secs(1);
 /// The longest a burst of events can delay the inspection.
 const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+/// Delays between attempts to repair the scoped default route.
+const REPAIR_RETRY_FIRST: Duration = Duration::from_secs(1);
+const REPAIR_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Points the scoped default route at the given interface.
+type RouteRepair = Arc<dyn Fn(&OutboundInterface) -> io::Result<()> + Send + Sync>;
+
+/// A route repair that failed, and when to try it again.
+struct PendingRepair {
+    iface: OutboundInterface,
+    delay: Duration,
+}
 
 pub(crate) trait LinkEvents: Send {
     fn next(&mut self) -> impl Future<Output = io::Result<LinkEvent>> + Send;
@@ -72,7 +91,8 @@ pub(crate) struct NetworkWatch {
     iface: SharedOutboundInterface,
     selection: InterfaceSelection,
     resolver: ThreadSafeDNSResolver,
-    route_all: bool,
+    repair_route: Option<RouteRepair>,
+    pending_repair: Mutex<Option<PendingRepair>>,
 }
 
 impl NetworkWatch {
@@ -82,11 +102,73 @@ impl NetworkWatch {
         resolver: ThreadSafeDNSResolver,
         route_all: bool,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        let repair_route = route_all
+            .then(|| Arc::new(super::routes::repair_default_route) as RouteRepair);
+        #[cfg(not(target_os = "macos"))]
+        let repair_route = {
+            let _ = route_all;
+            None
+        };
         Self {
             iface,
             selection,
             resolver,
-            route_all,
+            repair_route,
+            pending_repair: Mutex::new(None),
+        }
+    }
+
+    /// Repairs the scoped default route for `iface`, or schedules a retry.
+    /// `delay` is how long the previous attempt waited, if any.
+    async fn repair(&self, iface: OutboundInterface, delay: Option<Duration>) {
+        let Some(repair_route) = self.repair_route.clone() else {
+            return;
+        };
+        let target = iface.clone();
+        let result =
+            tokio::task::spawn_blocking(move || repair_route(&target)).await;
+        let failed = match result {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) => {
+                warn!("failed to repair the default route: {e}");
+                true
+            }
+            Err(e) => {
+                error!("default route repair panicked: {e}");
+                true
+            }
+        };
+        *self.pending_repair.lock().unwrap() = failed.then(|| PendingRepair {
+            iface,
+            delay: delay
+                .map_or(REPAIR_RETRY_FIRST, |d| (d * 2).min(REPAIR_RETRY_MAX)),
+        });
+    }
+
+    /// Waits for the next interface event, retrying a failed route repair
+    /// in the meantime.
+    async fn next_event(
+        &self,
+        events: &mut impl LinkEvents,
+    ) -> io::Result<LinkEvent> {
+        loop {
+            let delay = self
+                .pending_repair
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|p| p.delay);
+            tokio::select! {
+                event = events.next() => return event,
+                () = sleep(delay.unwrap_or_default()), if delay.is_some() => {
+                    let pending = self.pending_repair.lock().unwrap().take();
+                    if let Some(PendingRepair { iface, delay }) = pending {
+                        info!("retrying the default route repair for {}", iface.name);
+                        self.repair(iface, Some(delay)).await;
+                    }
+                }
+            }
         }
     }
 
@@ -106,7 +188,8 @@ impl NetworkWatch {
         events: &mut impl LinkEvents,
     ) -> io::Result<()> {
         loop {
-            let mut affected = self.affects_outbound(events.next().await?).await;
+            let mut affected =
+                self.affects_outbound(self.next_event(events).await?).await;
             let limit = Instant::now() + SETTLE_LIMIT;
             loop {
                 tokio::select! {
@@ -142,27 +225,17 @@ impl NetworkWatch {
 
         if rebound {
             info!("network changed, outbound interface is now {next}");
-            *self.iface.write().await = Some(next.clone());
+            // Same lock order as publishing at activation: the handle, then
+            // the process default.
+            let mut iface = self.iface.write().await;
+            *iface = Some(next.clone());
             *DEFAULT_OUTBOUND_INTERFACE.write().await = Some(next.clone());
+            drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
         }
 
-        #[cfg(target_os = "macos")]
-        if self.route_all {
-            let iface = next.clone();
-            match tokio::task::spawn_blocking(move || {
-                super::routes::repair_default_route(&iface)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!("failed to repair the default route: {e}"),
-                Err(e) => error!("default route repair panicked: {e}"),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = self.route_all;
+        self.repair(next.clone(), None).await;
 
         self.resolver.reset_connections().await;
 
@@ -300,6 +373,39 @@ mod tests {
         let (watch, _) = watch(&local, local.clone(), 1);
         assert!(watch.affects_outbound(event(local.index)).await);
         assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_route_repair_is_retried_with_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let local = local_interface();
+        let (mut watch, _) = watch(&local, local.clone(), 1);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
+            if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(io::Error::other("route add failed"))
+            } else {
+                Ok(())
+            }
+        }));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+
+        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let started = Instant::now();
+        let waited = tokio::time::timeout(
+            REPAIR_RETRY_FIRST * 3 + QUIET,
+            watch.next_event(&mut events),
+        )
+        .await;
+        assert!(waited.is_err(), "no event was sent");
+        // Retried after 1s and then 2s, and the second retry succeeded.
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(watch.pending_repair.lock().unwrap().is_none());
+        assert!(started.elapsed() >= REPAIR_RETRY_FIRST * 3);
     }
 
     #[tokio::test(start_paused = true)]
