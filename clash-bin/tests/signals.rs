@@ -36,6 +36,22 @@ fn wait_for_api(child: &mut Child, socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A command that runs the clash-rs binary. Under `cross`, the binary is for
+/// another architecture and runs through the same emulator as the tests.
+fn clash_rs() -> Command {
+    let exe = env!("CARGO_BIN_EXE_clash-rs");
+    let runner = std::env::var("CROSS_TARGET_RUNNER").unwrap_or_default();
+    let mut runner = runner.split_whitespace();
+    match runner.next() {
+        Some(program) => {
+            let mut command = Command::new(program);
+            command.args(runner).arg(exe);
+            command
+        }
+        None => Command::new(exe),
+    }
+}
+
 /// clash-rs started in a temporary directory with `config`, its output going
 /// to a log there.
 struct Instance {
@@ -54,7 +70,7 @@ impl Instance {
         )?;
         fs::write(temp.path().join("geosite.dat"), "")?;
         let log = fs::File::create(temp.path().join("output.log"))?;
-        let child = Command::new(env!("CARGO_BIN_EXE_clash-rs"))
+        let child = clash_rs()
             .args(["--compatibility", "-d"])
             .arg(temp.path())
             .arg("--ext-ctl-unix")
