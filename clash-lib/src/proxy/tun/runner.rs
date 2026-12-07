@@ -32,11 +32,16 @@ use tracing::{debug, error, info, warn};
 use crate::{
     Error,
     app::{
-        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
+        dispatcher::Dispatcher,
+        dns::ThreadSafeDNSResolver,
+        net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
     },
     config::config::TunConfig,
     proxy::tun::{
-        datagram::handle_inbound_datagram, device::open_device, routes,
+        datagram::handle_inbound_datagram,
+        device::open_device,
+        network_watch::{NetworkWatch, NetworkWatcher},
+        routes,
         stream::handle_inbound_stream,
     },
 };
@@ -76,7 +81,8 @@ impl TunState {
 
 pub struct TunRunner {
     cfg: TunConfig,
-    default_interface: Option<OutboundInterface>,
+    default_interface: SharedOutboundInterface,
+    selection: InterfaceSelection,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     state: tokio::sync::Mutex<TunState>,
@@ -87,7 +93,8 @@ pub struct TunRunner {
 impl TunRunner {
     pub fn new(
         cfg: TunConfig,
-        default_interface: Option<OutboundInterface>,
+        default_interface: SharedOutboundInterface,
+        selection: InterfaceSelection,
         dispatcher: Arc<Dispatcher>,
         resolver: ThreadSafeDNSResolver,
     ) -> Self {
@@ -99,6 +106,7 @@ impl TunRunner {
         Self {
             cfg,
             default_interface,
+            selection,
             dispatcher,
             resolver,
             state: tokio::sync::Mutex::new(state),
@@ -141,10 +149,17 @@ impl TunRunner {
             );
         }
         let cancel = CancellationToken::new();
+        let network = NetworkWatcher::start(NetworkWatch::new(
+            self.default_interface.clone(),
+            self.selection.clone(),
+            self.resolver.clone(),
+            self.cfg.route_all,
+        ));
         let runner = run(
             device,
             self.cfg.clone(),
             self.default_interface.clone(),
+            network,
             self.dispatcher.clone(),
             self.resolver.clone(),
             cancel.clone(),
@@ -222,42 +237,53 @@ impl SuspendedTun<'_> {
 async fn run(
     device: Arc<tun_rs::AsyncDevice>,
     cfg: TunConfig,
-    default_interface: Option<OutboundInterface>,
+    default_interface: SharedOutboundInterface,
+    mut network: NetworkWatcher,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
-
     #[cfg(windows)]
     let closing_device = device.clone();
-    let framed = tun_rs::async_framed::DeviceFramed::new(
-        device,
-        tun_rs::async_framed::BytesCodec::new(),
-    );
-    let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
-    let (stack_sink, stack_stream) = stack.split();
 
-    let res = tokio::select! {
-        e = stack_to_tun(stack_stream, tun_sink) => Err(e),
-        e = tun_to_stack(tun_stream, stack_sink) => Err(e),
-        e = accept_tcp(
-            tcp_listener,
-            dispatcher.clone(),
-            default_interface.clone(),
-            cfg.so_mark,
-        ) => Err(e),
-        () = handle_inbound_datagram(
-            udp_socket,
-            dispatcher,
-            resolver,
-            default_interface,
-            cfg.so_mark,
-            cfg.dns_hijack,
-        ) => Err(stopped("UDP handler")),
-        () = cancellation_token.cancelled() => {
-            info!("tun stop signal received");
-            Ok(())
+    // The stack is rebuilt over the same device when the outbound interface
+    // changes, so sessions started afterwards bind to the new one.
+    let res = loop {
+        let iface = default_interface.read().await.clone();
+        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
+        let framed = tun_rs::async_framed::DeviceFramed::new(
+            device.clone(),
+            tun_rs::async_framed::BytesCodec::new(),
+        );
+        let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
+        let (stack_sink, stack_stream) = stack.split();
+
+        let res = tokio::select! {
+            e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
+            e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
+            e = accept_tcp(
+                tcp_listener,
+                dispatcher.clone(),
+                iface.clone(),
+                cfg.so_mark,
+            ) => Some(Err(e)),
+            () = handle_inbound_datagram(
+                udp_socket,
+                dispatcher.clone(),
+                resolver.clone(),
+                iface,
+                cfg.so_mark,
+                cfg.dns_hijack,
+            ) => Some(Err(stopped("UDP handler"))),
+            () = network.rebound() => None,
+            () = cancellation_token.cancelled() => {
+                info!("tun stop signal received");
+                Some(Ok(()))
+            }
+        };
+        match res {
+            Some(res) => break res,
+            None => info!("restarting the TUN stack for the new outbound interface"),
         }
     };
 

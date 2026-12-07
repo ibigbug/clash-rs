@@ -10,7 +10,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos::add_route;
 #[cfg(target_os = "macos")]
-pub use macos::maybe_routes_clean_up;
+pub use macos::{maybe_routes_clean_up, repair_default_route};
 
 #[cfg(target_os = "linux")]
 mod linux;

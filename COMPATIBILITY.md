@@ -74,6 +74,12 @@ detection when ClashRS loads a TUN profile. If omitted or set to `true`,
 ClashRS detects the interface during setup. An explicit `interface` or
 `interface-name` takes precedence.
 
+On macOS, ClashRS also follows network changes while the TUN runs, such as
+waking from sleep or joining another Wi-Fi network. It selects the outbound
+interface again by the same rules and repairs the scoped default route. It
+also reconnects DNS upstreams. With `auto-detect-interface: false` and no
+explicit interface, it does not follow network changes.
+
 ## Saved proxy selections
 
 With `profile.store-selected` enabled, ClashRS reads and writes selections in

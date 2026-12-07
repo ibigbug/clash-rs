@@ -10,7 +10,8 @@ use crate::{
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
         net::{
-            OutboundInterface, SocketMark, get_outbound_interface, set_net_config,
+            InterfaceSelection, OutboundInterface, SharedOutboundInterface,
+            SocketMark, set_net_config,
         },
         outbound::manager::OutboundManager,
         profile,
@@ -566,7 +567,7 @@ pub struct RuntimeComponents {
 
     #[cfg(feature = "tun")]
     tun_runner: tun::TunRunner,
-    default_interface: Option<OutboundInterface>,
+    default_interface: SharedOutboundInterface,
     tun_mark: Option<SocketMark>,
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
@@ -607,7 +608,8 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        set_net_config(self.default_interface.clone(), self.tun_mark).await;
+        let interface = self.default_interface.read().await.clone();
+        set_net_config(interface, self.tun_mark).await;
     }
 
     fn start_listeners(&self) {
@@ -624,9 +626,7 @@ impl RuntimeComponents {
     }
 }
 
-fn tun_outbound_interface(
-    config: &InternalConfig,
-) -> Result<Option<crate::app::net::OutboundInterface>> {
+fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection> {
     Ok(match &config.general.interface {
         Some(interface) if cfg!(target_os = "freebsd") => {
             return Err(Error::InvalidConfig(format!(
@@ -634,12 +634,34 @@ fn tun_outbound_interface(
                  FreeBSD"
             )));
         }
-        Some(interface) => Some(interface.resolve().ok_or_else(|| {
-            Error::InvalidConfig(format!("outbound interface {interface} not found"))
-        })?),
-        None if config.tun.auto_detect_interface == Some(false) => None,
-        None => get_outbound_interface(),
+        Some(interface) => InterfaceSelection::Explicit(interface.clone()),
+        None if config.tun.auto_detect_interface == Some(false) => {
+            InterfaceSelection::Disabled
+        }
+        None => InterfaceSelection::Detect,
     })
+}
+
+fn resolve_interface_selection(
+    selection: &InterfaceSelection,
+) -> Result<Option<OutboundInterface>> {
+    match selection {
+        InterfaceSelection::Explicit(interface) => {
+            Ok(Some(interface.resolve().ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "outbound interface {interface} not found"
+                ))
+            })?))
+        }
+        selection => Ok(selection.resolve()),
+    }
+}
+
+#[cfg(test)]
+fn tun_outbound_interface(
+    config: &InternalConfig,
+) -> Result<Option<OutboundInterface>> {
+    resolve_interface_selection(&tun_interface_selection(config)?)
 }
 
 async fn create_components(
@@ -648,12 +670,17 @@ async fn create_components(
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
-    let (default_interface, tun_mark) = if config.tun.enable {
-        let interface = tun_outbound_interface(&config)?;
-        (interface, config.tun.so_mark)
+    let (selection, default_interface, tun_mark) = if config.tun.enable {
+        let selection = tun_interface_selection(&config)?;
+        let interface = resolve_interface_selection(&selection)?;
+        (selection, interface, config.tun.so_mark)
     } else {
-        (None, None)
+        (InterfaceSelection::Disabled, None, None)
     };
+    #[cfg(not(feature = "tun"))]
+    let _ = selection;
+    let default_interface: SharedOutboundInterface =
+        Arc::new(tokio::sync::RwLock::new(default_interface));
 
     let cancellation_token = tokio_util::sync::CancellationToken::new();
 
@@ -742,7 +769,7 @@ async fn create_components(
         pending_country_mmdb.clone(),
         outbound_registry.clone(),
         rule_dispatch.clone(),
-        default_interface.as_ref(),
+        Some(default_interface.clone()),
     )
     .await;
 
@@ -767,7 +794,7 @@ async fn create_components(
                 dns_resolver.clone(),
                 config.general.routing_mask,
                 config.general.unified_delay,
-                Arc::new(tokio::sync::RwLock::new(default_interface.clone())),
+                default_interface.clone(),
             ),
             outbound_registry.clone(),
         )
@@ -872,6 +899,7 @@ async fn create_components(
     let tun_runner = tun::TunRunner::new(
         config.tun,
         default_interface.clone(),
+        selection,
         dispatcher.clone(),
         dns_resolver.clone(),
     );
@@ -1021,7 +1049,7 @@ mod tests {
             super::tun_outbound_interface(&config)
                 .map(|iface| iface.map(|i| i.index))
         };
-        let detected = super::get_outbound_interface().map(|i| i.index);
+        let detected = crate::app::net::get_outbound_interface().map(|i| i.index);
         assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
         assert_eq!(
             selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),

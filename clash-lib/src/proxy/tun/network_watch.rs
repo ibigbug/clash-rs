@@ -1,0 +1,347 @@
+//! Follows network changes while the TUN forwards traffic.
+//!
+//! The outbound interface is chosen when the profile loads. After sleep, a
+//! new Wi-Fi network or a DHCP change, that choice, the scoped default route
+//! and established DNS connections can all be stale. Interface events are
+//! collected until the network has been quiet for a moment, then:
+//!
+//! - if the outbound interface now binds differently (another interface or
+//!   address), it is replaced and the TUN stack is rebuilt, so new sessions use
+//!   it;
+//! - if the outbound interface went down or changed address, the scoped default
+//!   route is repaired and DNS connections are reset;
+//! - otherwise (other interfaces) nothing happens.
+//!
+//! Only macOS has an event source so far.
+
+use std::{future::Future, io, time::Duration};
+
+use tokio::time::{Instant, sleep, sleep_until};
+use tracing::{error, info, warn};
+
+use crate::app::{
+    dns::ThreadSafeDNSResolver,
+    net::{
+        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, SharedOutboundInterface,
+        link_monitor::LinkEvent,
+    },
+};
+
+/// How long the network must stay quiet before it is inspected.
+const QUIET: Duration = Duration::from_secs(1);
+/// The longest a burst of events can delay the inspection.
+const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+
+pub(crate) trait LinkEvents: Send {
+    fn next(&mut self) -> impl Future<Output = io::Result<LinkEvent>> + Send;
+}
+
+#[cfg(target_os = "macos")]
+impl LinkEvents for crate::app::net::link_monitor::RouteSocket {
+    async fn next(&mut self) -> io::Result<LinkEvent> {
+        loop {
+            let event = Self::next(self).await?;
+            if !is_tunnel(event.index) {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+/// Our TUN and other VPNs' interfaces never carry outbound traffic.
+#[cfg(target_os = "macos")]
+fn is_tunnel(index: u32) -> bool {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` holds IF_NAMESIZE bytes as if_indextoname requires.
+    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    // SAFETY: on success the buffer holds a NUL-terminated name.
+    !found.is_null()
+        && unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_bytes()
+            .starts_with(b"utun")
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Unchanged,
+    Repaired,
+    Rebound,
+}
+
+pub(crate) struct NetworkWatch {
+    iface: SharedOutboundInterface,
+    selection: InterfaceSelection,
+    resolver: ThreadSafeDNSResolver,
+    route_all: bool,
+}
+
+impl NetworkWatch {
+    pub(crate) fn new(
+        iface: SharedOutboundInterface,
+        selection: InterfaceSelection,
+        resolver: ThreadSafeDNSResolver,
+        route_all: bool,
+    ) -> Self {
+        Self {
+            iface,
+            selection,
+            resolver,
+            route_all,
+        }
+    }
+
+    /// Whether `event` concerns the interface outbound traffic uses.
+    async fn affects_outbound(&self, event: LinkEvent) -> bool {
+        self.iface
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|iface| iface.index == event.index)
+    }
+
+    /// Waits for network changes and handles them, until the outbound
+    /// interface was replaced.
+    pub(crate) async fn until_rebound(
+        &self,
+        events: &mut impl LinkEvents,
+    ) -> io::Result<()> {
+        loop {
+            let mut affected = self.affects_outbound(events.next().await?).await;
+            let limit = Instant::now() + SETTLE_LIMIT;
+            loop {
+                tokio::select! {
+                    event = events.next() => {
+                        affected |= self.affects_outbound(event?).await;
+                    }
+                    () = sleep(QUIET) => break,
+                    () = sleep_until(limit) => break,
+                }
+            }
+            if self.refresh(affected).await == Outcome::Rebound {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn refresh(&self, affected: bool) -> Outcome {
+        let Some(next) = self.selection.resolve() else {
+            if affected {
+                warn!("no outbound interface available, keeping the current one");
+            }
+            return Outcome::Unchanged;
+        };
+        let rebound = !self
+            .iface
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|current| current.same_binding(&next));
+        if !rebound && !affected {
+            return Outcome::Unchanged;
+        }
+
+        if rebound {
+            info!("network changed, outbound interface is now {next}");
+            *self.iface.write().await = Some(next.clone());
+            *DEFAULT_OUTBOUND_INTERFACE.write().await = Some(next.clone());
+        } else {
+            info!("network changed on outbound interface {}", next.name);
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.route_all {
+            let iface = next.clone();
+            match tokio::task::spawn_blocking(move || {
+                super::routes::repair_default_route(&iface)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("failed to repair the default route: {e}"),
+                Err(e) => error!("default route repair panicked: {e}"),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.route_all;
+
+        self.resolver.reset_connections().await;
+
+        if rebound {
+            Outcome::Rebound
+        } else {
+            Outcome::Repaired
+        }
+    }
+}
+
+/// Network change handling for one TUN forwarding task.
+pub(crate) struct NetworkWatcher {
+    watching: Option<(Source, NetworkWatch)>,
+}
+
+#[cfg(target_os = "macos")]
+type Source = crate::app::net::link_monitor::RouteSocket;
+
+/// No event source on this platform.
+#[cfg(not(target_os = "macos"))]
+pub(crate) enum Source {}
+
+#[cfg(not(target_os = "macos"))]
+impl LinkEvents for Source {
+    async fn next(&mut self) -> io::Result<LinkEvent> {
+        match *self {}
+    }
+}
+
+impl NetworkWatcher {
+    pub(crate) fn start(watch: NetworkWatch) -> Self {
+        if matches!(watch.selection, InterfaceSelection::Disabled) {
+            return Self { watching: None };
+        }
+        #[cfg(target_os = "macos")]
+        match Source::open() {
+            Ok(source) => {
+                return Self {
+                    watching: Some((source, watch)),
+                };
+            }
+            Err(e) => warn!("not following network changes: {e}"),
+        }
+        Self { watching: None }
+    }
+
+    /// Completes once the outbound interface was replaced.
+    pub(crate) async fn rebound(&mut self) {
+        if let Some((source, watch)) = &mut self.watching {
+            match watch.until_rebound(source).await {
+                Ok(()) => return,
+                Err(e) => {
+                    error!("stopped following network changes: {e}");
+                    self.watching = None;
+                }
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{RwLock, mpsc};
+
+    use super::*;
+    use crate::app::{
+        dns::MockClashResolver,
+        net::{Interface, OutboundInterface, link_monitor::LinkEventKind},
+    };
+
+    struct Channel(mpsc::UnboundedReceiver<LinkEvent>);
+
+    impl LinkEvents for Channel {
+        async fn next(&mut self) -> io::Result<LinkEvent> {
+            self.0
+                .recv()
+                .await
+                .ok_or(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    fn local_interface() -> OutboundInterface {
+        use network_interface::NetworkInterfaceConfig;
+        network_interface::NetworkInterface::show()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("an interface")
+            .into()
+    }
+
+    /// A watch that selects `local` and currently uses `current`.
+    fn watch(
+        local: &OutboundInterface,
+        current: OutboundInterface,
+        resets: usize,
+    ) -> (NetworkWatch, SharedOutboundInterface) {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_reset_connections()
+            .times(resets)
+            .return_const(());
+        let selection =
+            InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
+        let iface = Arc::new(RwLock::new(Some(current)));
+        (
+            NetworkWatch::new(iface.clone(), selection, Arc::new(resolver), false),
+            iface,
+        )
+    }
+
+    fn event(index: u32) -> LinkEvent {
+        LinkEvent {
+            index,
+            kind: LinkEventKind::Link,
+        }
+    }
+
+    #[tokio::test]
+    async fn other_interfaces_are_ignored() {
+        let local = local_interface();
+        let (watch, iface) = watch(&local, local.clone(), 0);
+        assert_eq!(watch.refresh(false).await, Outcome::Unchanged);
+        assert!(!watch.affects_outbound(event(local.index + 1)).await);
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+    }
+
+    #[tokio::test]
+    async fn a_flap_on_the_outbound_interface_resets_dns() {
+        let local = local_interface();
+        let (watch, _) = watch(&local, local.clone(), 1);
+        assert!(watch.affects_outbound(event(local.index)).await);
+        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_binding_replaces_the_interface_after_the_burst() {
+        let local = local_interface();
+        let stale = OutboundInterface {
+            index: local.index + 100,
+            ..local.clone()
+        };
+        let (watch, iface) = watch(&local, stale, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+        for _ in 0..3 {
+            tx.send(event(local.index)).unwrap();
+        }
+        let started = Instant::now();
+        watch.until_rebound(&mut events).await.unwrap();
+        assert!(started.elapsed() >= QUIET);
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_is_inspected_within_the_settle_limit() {
+        let local = local_interface();
+        let stale = OutboundInterface {
+            index: local.index + 100,
+            ..local.clone()
+        };
+        let (watch, _) = watch(&local, stale, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+        let sender = tokio::spawn(async move {
+            loop {
+                if tx.send(event(1)).is_err() {
+                    break;
+                }
+                sleep(QUIET / 2).await;
+            }
+        });
+        let started = Instant::now();
+        watch.until_rebound(&mut events).await.unwrap();
+        assert!(started.elapsed() <= SETTLE_LIMIT + QUIET);
+        sender.abort();
+    }
+}

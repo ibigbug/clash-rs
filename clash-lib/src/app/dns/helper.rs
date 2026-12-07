@@ -1,5 +1,5 @@
 use crate::{
-    app::net::SocketMark,
+    app::net::{SharedOutboundInterface, SocketMark},
     config::internal::proxy::PROXY_DIRECT,
     dns::{
         ClashResolver, EdnsClientSubnet, RuleDispatch, ThreadSafeDNSClient,
@@ -23,6 +23,7 @@ pub async fn make_clients(
     edns_client_subnet: Option<EdnsClientSubnet>,
     fw_mark: Option<SocketMark>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
+    default_iface: Option<SharedOutboundInterface>,
 ) -> Vec<ThreadSafeDNSClient> {
     let mut rv = Vec::new();
 
@@ -52,6 +53,7 @@ pub async fn make_clients(
                 .interface
                 .clone()
                 .inspect(|x| debug!("DNS client interface: {:?}", x)),
+            default_iface: default_iface.clone(),
             proxy,
             ecs: edns_client_subnet.clone(),
             fw_mark,

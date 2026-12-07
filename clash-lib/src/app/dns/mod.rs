@@ -38,6 +38,10 @@ pub trait Client: Sync + Send + Debug {
     /// used to identify the client for logging
     fn id(&self) -> String;
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
+
+    /// Drop any established upstream connection so the next exchange opens
+    /// a new one.
+    async fn reset(&self) {}
 }
 
 type ThreadSafeDNSClient = Arc<dyn Client>;
@@ -136,6 +140,9 @@ pub trait ClashResolver: Sync + Send {
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
     async fn clear_cache(&self) {}
+
+    /// Drop established upstream connections, e.g. after the network changed.
+    async fn reset_connections(&self) {}
 
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
     async fn flush_fakeip(&self) {}

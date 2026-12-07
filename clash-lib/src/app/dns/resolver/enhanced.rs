@@ -2,7 +2,7 @@ use crate::{
     Error,
     app::{
         dns::helper::build_dns_response_message,
-        net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface},
+        net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface},
         profile::ThreadSafeCacheFile,
     },
     common::trie,
@@ -73,6 +73,9 @@ pub struct EnhancedResolver {
 
     reverse_lookup_cache:
         Option<Arc<RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
+
+    /// Resolves the hostnames of encrypted nameservers.
+    bootstrap: Option<Arc<EnhancedResolver>>,
 }
 
 impl EnhancedResolver {
@@ -103,6 +106,7 @@ impl EnhancedResolver {
                 None,
                 None,
                 None,
+                None,
             )
             .await,
             fallback: None,
@@ -117,6 +121,7 @@ impl EnhancedResolver {
             fake_dns: None,
 
             reverse_lookup_cache: None,
+            bootstrap: None,
         }
     }
 
@@ -127,27 +132,25 @@ impl EnhancedResolver {
         outbounds: crate::proxy::utils::OutboundHandlerRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
     ) -> Self {
-        let interface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
         Self::new_with_interface(
             cfg,
             store,
             mmdb,
             outbounds,
             rule_dispatch,
-            interface.as_ref(),
+            Some(DEFAULT_OUTBOUND_INTERFACE.clone()),
         )
         .await
     }
 
     pub(super) async fn new_with_interface(
-        mut cfg: Config,
+        cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,
         outbounds: crate::proxy::utils::OutboundHandlerRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
-        interface: Option<&OutboundInterface>,
+        interface: Option<SharedOutboundInterface>,
     ) -> Self {
-        cfg.inherit_interface(interface);
         let edns_client_subnet = cfg.edns_client_subnet.clone();
 
         let default_resolver = Arc::new(EnhancedResolver {
@@ -162,6 +165,7 @@ impl EnhancedResolver {
                 // default-nameserver is the bootstrap path used to resolve
                 // DoH/DoT hostnames — it MUST NOT go through the rule engine.
                 None,
+                interface.clone(),
             )
             .await,
             fallback: None,
@@ -176,6 +180,7 @@ impl EnhancedResolver {
             fake_dns: None,
 
             reverse_lookup_cache: None,
+            bootstrap: None,
         });
 
         let proxy_resolver =
@@ -189,6 +194,7 @@ impl EnhancedResolver {
                     // proxy-server-nameserver resolves the proxies themselves;
                     // routing it through rules would create a bootstrap cycle.
                     None,
+                    interface.clone(),
                 )
                 .await;
                 if clients.is_empty() {
@@ -233,6 +239,7 @@ impl EnhancedResolver {
                 edns_client_subnet.clone(),
                 cfg.fw_mark,
                 rule_dispatch.clone(),
+                interface.clone(),
             )
             .await,
             hosts: cfg.hosts,
@@ -245,6 +252,7 @@ impl EnhancedResolver {
                         edns_client_subnet.clone(),
                         cfg.fw_mark,
                         rule_dispatch.clone(),
+                        interface.clone(),
                     )
                     .await,
                 )
@@ -300,6 +308,7 @@ impl EnhancedResolver {
                                 edns_client_subnet.clone(),
                                 cfg.fw_mark,
                                 rule_dispatch.clone(),
+                                interface.clone(),
                             )
                             .await,
                         ),
@@ -360,6 +369,7 @@ impl EnhancedResolver {
                     1024,
                 ),
             ))),
+            bootstrap: Some(default_resolver),
         }
     }
 
@@ -651,6 +661,24 @@ impl EnhancedResolver {
     }
 }
 
+impl EnhancedResolver {
+    fn clients(&self) -> Vec<ThreadSafeDNSClient> {
+        let mut clients = self.main.clone();
+        clients.extend(self.fallback.iter().flatten().cloned());
+        clients.extend(self.proxy_resolver.iter().flatten().cloned());
+        if let Some(policy) = &self.policy {
+            policy.traverse(|_, group| {
+                clients.extend(group.iter().cloned());
+                true
+            });
+        }
+        if let Some(bootstrap) = &self.bootstrap {
+            clients.extend(bootstrap.clients());
+        }
+        clients
+    }
+}
+
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     #[instrument(skip(self), level = "trace")]
@@ -805,6 +833,10 @@ impl ClashResolver for EnhancedResolver {
     /// Clear DNS caches under memory pressure.
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
+    async fn reset_connections(&self) {
+        futures::future::join_all(self.clients().iter().map(|c| c.reset())).await;
+    }
+
     async fn clear_cache(&self) {
         if let Some(lru) = &self.reverse_lookup_cache {
             let mut guard = lru.write().await;
@@ -1301,6 +1333,7 @@ dns:
             port: 53,
             net: DNSNetMode::Udp,
             iface: None,
+            default_iface: None,
             proxy: get_default_outbound(),
             ecs: None,
             fw_mark: None,
@@ -1321,6 +1354,7 @@ dns:
             port: 53,
             net: DNSNetMode::Tcp,
             iface: None,
+            default_iface: None,
             proxy: get_default_outbound(),
             ecs: None,
             fw_mark: None,
@@ -1341,6 +1375,7 @@ dns:
             port: 853,
             net: DNSNetMode::DoT,
             iface: None,
+            default_iface: None,
             proxy: get_default_outbound(),
             ecs: None,
             fw_mark: None,
@@ -1363,6 +1398,7 @@ dns:
             port: 443,
             net: DNSNetMode::DoH,
             iface: None,
+            default_iface: None,
             proxy: get_default_outbound(),
             ecs: None,
             fw_mark: None,
@@ -1383,6 +1419,7 @@ dns:
             port: 0,
             net: DNSNetMode::Dhcp,
             iface: None,
+            default_iface: None,
             proxy: get_default_outbound(),
             ecs: None,
             fw_mark: None,

@@ -16,7 +16,7 @@ pub use system::SystemResolver;
 use super::{Config, ThreadSafeDNSResolver};
 use crate::{
     app::{
-        net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface},
+        net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface},
         profile::ThreadSafeCacheFile,
     },
     dns::{RuleDispatch, filters::PendingMmdb},
@@ -31,14 +31,13 @@ pub async fn new(
     outbounds: OutboundHandlerRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
 ) -> ThreadSafeDNSResolver {
-    let interface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
     new_with_interface(
         cfg,
         store,
         mmdb,
         outbounds,
         rule_dispatch,
-        interface.as_ref(),
+        Some(DEFAULT_OUTBOUND_INTERFACE.clone()),
     )
     .await
 }
@@ -49,7 +48,7 @@ pub(crate) async fn new_with_interface(
     mmdb: Option<PendingMmdb>,
     outbounds: OutboundHandlerRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
-    interface: Option<&OutboundInterface>,
+    interface: Option<SharedOutboundInterface>,
 ) -> ThreadSafeDNSResolver {
     if cfg.enable {
         match store {

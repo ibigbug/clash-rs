@@ -1,3 +1,4 @@
+pub mod link_monitor;
 mod socket_mark;
 pub use socket_mark::SocketMark;
 
@@ -13,9 +14,31 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tracing::trace;
 
-pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<
-    Arc<tokio::sync::RwLock<Option<OutboundInterface>>>,
-> = LazyLock::new(Default::default);
+/// An outbound interface that can be replaced while the runtime is active.
+pub type SharedOutboundInterface =
+    Arc<tokio::sync::RwLock<Option<OutboundInterface>>>;
+
+pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
+    LazyLock::new(Default::default);
+
+/// How the TUN outbound interface is chosen, kept so it can be chosen again
+/// after the network changes.
+#[derive(Debug, Clone)]
+pub enum InterfaceSelection {
+    Explicit(Interface),
+    Detect,
+    Disabled,
+}
+
+impl InterfaceSelection {
+    pub fn resolve(&self) -> Option<OutboundInterface> {
+        match self {
+            Self::Explicit(interface) => interface.resolve(),
+            Self::Detect => get_outbound_interface(),
+            Self::Disabled => None,
+        }
+    }
+}
 pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
     LazyLock::new(Default::default);
 
@@ -102,6 +125,17 @@ impl From<NetworkInterface> for OutboundInterface {
         }
     }
 }
+impl OutboundInterface {
+    /// Whether sockets bound through `self` reach the network the same way as
+    /// through `other`.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.name == other.name
+            && self.addr_v4 == other.addr_v4
+            && self.addr_v6 == other.addr_v6
+    }
+}
+
 impl std::fmt::Display for OutboundInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
