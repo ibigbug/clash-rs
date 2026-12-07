@@ -540,8 +540,13 @@ mod tests {
     async fn a_retry_waits_while_the_interface_cannot_be_found() {
         let local = local_interface();
         let (mut watch, _) = watch(&local, local.clone(), 0);
-        watch.repair_route = Some(Arc::new(|_: &OutboundInterface| {
-            panic!("repaired without the current addresses")
+        // Counted rather than panicking: `repair` would turn a panic into
+        // another retry.
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }));
         let gone = OutboundInterface {
             name: "clash-test-gone0".into(),
@@ -553,6 +558,11 @@ mod tests {
             due: Instant::now(),
         });
         watch.retry_repair().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "repaired without the current addresses"
+        );
         let pending = watch.pending_repair.lock().unwrap();
         let pending = pending.as_ref().expect("still pending");
         assert_eq!(pending.delay, REPAIR_RETRY_FIRST * 2);
