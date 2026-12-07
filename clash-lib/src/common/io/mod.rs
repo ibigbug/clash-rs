@@ -510,13 +510,7 @@ pub async fn copy_bidirectional(
     }
 }
 
-/// Safety-net application-layer idle timeout for bidirectional TCP copies.
-///
-/// Long-lived streams (LLM SSE prefill/thinking, interactive SSH, gRPC, HTTP/2
-/// connection pools) can legitimately stay quiet at the application layer for
-/// minutes while TCP keep-alive probes keep the transport alive and detect dead
-/// peers. A 60-second cutoff terminates live streams and even undercuts common
-/// HTTP pool defaults (e.g. Go's 90s `IdleConnTimeout`).
+/// Application-layer idle safety net; liveness is handled by TCP keepalive.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub async fn copy_buf_bidirectional_with_timeout<A, B>(
@@ -525,29 +519,6 @@ pub async fn copy_buf_bidirectional_with_timeout<A, B>(
     size: usize,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
-) -> Result<(u64, u64), CopyBidirectionalError>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    copy_buf_bidirectional_with_idle_timeout(
-        a,
-        b,
-        size,
-        a_to_b_timeout_duration,
-        b_to_a_timeout_duration,
-        DEFAULT_IDLE_TIMEOUT,
-    )
-    .await
-}
-
-async fn copy_buf_bidirectional_with_idle_timeout<A, B>(
-    a: &mut A,
-    b: &mut B,
-    size: usize,
-    a_to_b_timeout_duration: Duration,
-    b_to_a_timeout_duration: Duration,
-    idle_timeout_duration: Duration,
 ) -> Result<(u64, u64), CopyBidirectionalError>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -564,8 +535,8 @@ where
         b_to_a_delay: None,
         a_to_b_timeout_duration,
         b_to_a_timeout_duration,
-        idle_timeout: Box::pin(tokio::time::sleep(idle_timeout_duration)),
-        idle_timeout_duration,
+        idle_timeout: Box::pin(tokio::time::sleep(DEFAULT_IDLE_TIMEOUT)),
+        idle_timeout_duration: DEFAULT_IDLE_TIMEOUT,
     }
     .await
 }
@@ -717,8 +688,8 @@ mod tests {
         proxy_server.read_exact(&mut req).await.unwrap();
         assert_eq!(&req, b"POST /stream");
 
-        // Simulate a 3-minute quiet pause (e.g. LLM prefill/thinking or SSH idle)
-        // well beyond the old 60-second cutoff.
+        // Simulate a 3-minute quiet pause (e.g. LLM prefill/thinking or SSH
+        // idle) well beyond the old 60-second cutoff.
         tokio::time::advance(Duration::from_secs(180)).await;
         tokio::task::yield_now().await;
 
@@ -739,25 +710,40 @@ mod tests {
     async fn test_copy_buf_bidirectional_closes_after_idle_timeout() {
         let (mut client_io, mut server_io) = duplex(16 * 1024);
         let (mut proxy_client, mut proxy_server) = duplex(16 * 1024);
+        let start = tokio::time::Instant::now();
 
         let copy_task = tokio::spawn(async move {
-            copy_buf_bidirectional_with_idle_timeout(
+            copy_buf_bidirectional_with_timeout(
                 &mut server_io,
                 &mut proxy_client,
                 4 * 1024,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
-                Duration::from_secs(300),
             )
             .await
         });
 
-        tokio::time::advance(Duration::from_secs(301)).await;
+        // Poll once so the spawned copy registers its idle timer at t = 0.
+        tokio::task::yield_now().await;
+        assert!(!copy_task.is_finished());
+
+        tokio::time::advance(DEFAULT_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!copy_task.is_finished());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(copy_task.is_finished());
+
+        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        assert_eq!((a_to_b, b_to_a), (0, 0));
 
         let mut buf = [0u8; 16];
         assert_eq!(client_io.read(&mut buf).await.unwrap(), 0);
         assert_eq!(proxy_server.read(&mut buf).await.unwrap(), 0);
-        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
-        assert_eq!((a_to_b, b_to_a), (0, 0));
+        assert_eq!(
+            start.elapsed(),
+            DEFAULT_IDLE_TIMEOUT + Duration::from_secs(1)
+        );
     }
 }

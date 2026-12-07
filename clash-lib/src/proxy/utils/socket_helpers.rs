@@ -96,7 +96,7 @@ pub async fn new_tcp_stream(
     // long-lived streams (SSE, SSH, WebSocket) exposed to NAT/middlebox idle
     // eviction while delaying detection of genuinely dead peers.
     if let Err(err) = socket.set_tcp_keepalive(&outbound_tcp_keepalive()) {
-        trace!("failed to configure outbound tcp keepalive: {err}");
+        debug!("failed to configure outbound tcp keepalive: {err}");
     }
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
