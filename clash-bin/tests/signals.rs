@@ -2,8 +2,8 @@
 
 use std::{
     fs,
-    io::{Read, Write},
-    net::TcpListener,
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command},
@@ -88,6 +88,24 @@ impl Instance {
         }
     }
 
+    /// Wait for a connection from the instance to `server`.
+    fn accept(&mut self, server: &TcpListener) -> anyhow::Result<TcpStream> {
+        server.set_nonblocking(true)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match server.accept() {
+                Ok((stream, _)) => return Ok(stream),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some(status) = self.child.try_wait()? {
+                anyhow::bail!("exited with {status} before connecting");
+            }
+            anyhow::ensure!(Instant::now() < deadline, "did not connect");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Run `test`, adding the output of clash-rs to its error.
     fn check(
         mut self,
@@ -137,7 +155,7 @@ fn second_signal_exits_right_away() -> anyhow::Result<()> {
         server.local_addr()?
     );
     Instance::start(&config)?.check(|instance| {
-        let (_download, _) = server.accept()?;
+        let _download = instance.accept(&server)?;
         instance.signal("TERM")?;
         std::thread::sleep(Duration::from_millis(500));
         anyhow::ensure!(
