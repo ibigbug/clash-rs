@@ -40,6 +40,9 @@ pub struct OutboundDatagramShadowsocks<S> {
     buf: Vec<u8>,
 
     ss_control: UdpSocketControlData,
+    /// Packet ids are used up: every later send must fail rather than
+    /// repeat the last (session_id, packet_id) nonce.
+    exhausted: bool,
 }
 
 impl<S> OutboundDatagramShadowsocks<S> {
@@ -54,6 +57,7 @@ impl<S> OutboundDatagramShadowsocks<S> {
             buf: vec![0u8; 65535],
 
             ss_control,
+            exhausted: false,
         }
     }
 }
@@ -68,6 +72,9 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
+        if self.exhausted {
+            return Poll::Ready(Err(packet_id_closed()));
+        }
         if self.pkt.is_some() {
             match self.poll_flush(cx)? {
                 Poll::Ready(()) => {}
@@ -80,6 +87,9 @@ where
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let pin = self.get_mut();
+        if pin.exhausted {
+            return Err(packet_id_closed());
+        }
         pin.pkt = Some(item);
         Ok(())
     }
@@ -88,6 +98,10 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
+        if self.exhausted {
+            self.pkt = None;
+            return Poll::Ready(Err(packet_id_closed()));
+        }
         if self.pkt.is_none() {
             return Poll::Ready(Ok(()));
         }
@@ -98,6 +112,7 @@ where
             ref remote_addr,
 
             ref mut ss_control,
+            ref mut exhausted,
             ..
         } = *self;
 
@@ -124,6 +139,7 @@ where
                     // it and wedge the session on the same failure.
                     *pkt_container = None;
                     if !advance_packet_id(ss_control) {
+                        *exhausted = true;
                         return Poll::Ready(Err(packet_id_exhausted()));
                     }
                     return Poll::Ready(Err(e.into()));
@@ -137,6 +153,7 @@ where
             );
 
             if !advance_packet_id(ss_control) {
+                *exhausted = true;
                 *pkt_container = None;
                 return Poll::Ready(Err(packet_id_exhausted()));
             }
@@ -236,6 +253,10 @@ fn advance_packet_id(ctrl: &mut UdpSocketControlData) -> bool {
 
 fn packet_id_exhausted() -> io::Error {
     error!("packet_id overflow, closing socket");
+    packet_id_closed()
+}
+
+fn packet_id_closed() -> io::Error {
     sink_closed(io::ErrorKind::Other, "packet_id overflow")
 }
 
@@ -447,6 +468,52 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].data, b"payload");
     }
+    /// Once packet ids are used up the sink stays closed: a caller that
+    /// retries after the error must not get the last id sent again.
+    #[tokio::test]
+    async fn sink_stays_closed_after_packet_id_overflow() {
+        use futures::SinkExt;
+        use shadowsocks::{
+            config::{ServerConfig, ServerType},
+            context::Context as SsContext,
+            crypto::CipherKind,
+            relay::udprelay::proxy_socket::UdpSocketType,
+        };
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let io = ShadowsocksUdpIo::new(Box::new(SlowFlushDatagram {
+            sent: sent.clone(),
+            staged: None,
+            pending_once: false,
+        }));
+        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let cfg =
+            ServerConfig::new(server, "password", CipherKind::AES_256_GCM).unwrap();
+        let socket = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &cfg,
+            io,
+        );
+        let mut datagram = OutboundDatagramShadowsocks::new(socket, server);
+        datagram.ss_control.packet_id = u64::MAX;
+
+        let pkt = || UdpPacket {
+            data: b"x".to_vec(),
+            src_addr: SocksAddr::any_ipv4(),
+            dst_addr: "1.2.3.4:53".parse::<SocketAddr>().unwrap().into(),
+            inbound_user: None,
+        };
+        // The packet carrying the last id goes out, then the sink closes.
+        let err = datagram.send(pkt()).await.unwrap_err();
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        // Later sends fail before anything is encrypted or sent.
+        let err = datagram.send(pkt()).await.unwrap_err();
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        assert_eq!(datagram.ss_control.packet_id, u64::MAX);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn packet_id_never_repeats_after_overflow() {
         let mut ctrl = UdpSocketControlData::default();
