@@ -6,10 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{
-    Sink, SinkExt, Stream, StreamExt, ready,
-    stream::{SplitSink, SplitStream},
-};
+use futures::{Sink, SinkExt, Stream, StreamExt, ready};
 use shadowsocks::{
     ProxySocket,
     relay::udprelay::{
@@ -22,7 +19,10 @@ use tracing::{debug, error, trace};
 
 use crate::{
     common::errors::new_io_error,
-    proxy::{AnyOutboundDatagram, datagram::UdpPacket},
+    proxy::{
+        AnyOutboundDatagram,
+        datagram::{UdpPacket, sink_closed},
+    },
     session::SocksAddr,
 };
 
@@ -117,6 +117,10 @@ where
             )) {
                 Ok(n) => n,
                 Err(e) => {
+                    // The transport may have sent some or all of it before
+                    // failing; never reuse its packet_id, or the peer's
+                    // replay filter drops the next packet. Gaps are fine.
+                    ss_control.packet_id = ss_control.packet_id.saturating_add(1);
                     // Drop the packet so the next poll_ready doesn't retry
                     // it and wedge the session on the same failure.
                     *pkt_container = None;
@@ -135,7 +139,10 @@ where
                 None => {
                     error!("packet_id overflow, closing socket");
                     *pkt_container = None;
-                    return Poll::Ready(Err(io::Error::other("packet_id overflow")));
+                    return Poll::Ready(Err(sink_closed(
+                        io::ErrorKind::Other,
+                        "packet_id overflow",
+                    )));
                 }
             };
 
@@ -202,6 +209,8 @@ where
                         inbound_user: None,
                     }));
                 }
+                Err(ProxySocketError::IoError(e))
+                    if e.kind() == io::ErrorKind::Interrupted => {}
                 // The underlying transport is gone: end the stream.
                 Err(ProxySocketError::IoError(e)) => {
                     debug!("shadowsocks udp session closed: {e}");
@@ -220,17 +229,19 @@ where
 
 /// Shadowsocks UDP I/O that ProxySocket required
 ///
-/// `ProxySocket` drives this through `&self`, so each half sits behind a
+/// `ProxySocket` drives this through `&self`, so the datagram sits behind a
 /// mutex. The dispatcher already serialises access to the outer datagram, so
-/// the locks are uncontended and only held within one poll call.
+/// the lock is uncontended and only held within one poll call. The datagram
+/// is not `split()`: `SplitSink` buffers a packet in its own slot and only
+/// polls the inner sink's readiness on flush, which hides errors and can
+/// resend a packet we already gave up on.
 pub(crate) struct ShadowsocksUdpIo {
-    w: Mutex<UdpIoWriter>,
-    r: Mutex<SplitStream<AnyOutboundDatagram>>,
+    inner: Mutex<UdpIoInner>,
 }
 
-struct UdpIoWriter {
-    sink: SplitSink<AnyOutboundDatagram, UdpPacket>,
-    /// A packet was handed to the sink but its flush returned `Pending`.
+struct UdpIoInner {
+    datagram: AnyOutboundDatagram,
+    /// A packet was handed to the datagram but its flush returned `Pending`.
     ///
     /// `ProxySocket::poll_send_to_with_ctrl` re-encrypts the payload and
     /// calls `poll_send_to` again after `Pending`. Without this flag the
@@ -239,15 +250,17 @@ struct UdpIoWriter {
 }
 
 impl ShadowsocksUdpIo {
-    pub fn new(inner: AnyOutboundDatagram) -> Self {
-        let (w, r) = inner.split();
+    pub fn new(datagram: AnyOutboundDatagram) -> Self {
         Self {
-            w: Mutex::new(UdpIoWriter {
-                sink: w,
+            inner: Mutex::new(UdpIoInner {
+                datagram,
                 flush_pending: false,
             }),
-            r: Mutex::new(r),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, UdpIoInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -262,11 +275,12 @@ impl DatagramSend for ShadowsocksUdpIo {
         buf: &[u8],
         target: std::net::SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
+        let w = &mut *g;
 
         if !w.flush_pending {
-            ready!(w.sink.poll_ready_unpin(cx))?;
-            w.sink.start_send_unpin(UdpPacket {
+            ready!(w.datagram.poll_ready_unpin(cx))?;
+            w.datagram.start_send_unpin(UdpPacket {
                 data: buf.to_vec(),
                 src_addr: SocksAddr::any_ipv4(),
                 dst_addr: target.into(),
@@ -275,14 +289,21 @@ impl DatagramSend for ShadowsocksUdpIo {
             w.flush_pending = true;
         }
 
-        let res = ready!(w.sink.poll_flush_unpin(cx));
+        let res = ready!(w.datagram.poll_flush_unpin(cx));
         w.flush_pending = false;
         Poll::Ready(res.map(|_| buf.len()))
     }
 
     fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
-        w.sink.poll_ready_unpin(cx)
+        let mut g = self.lock();
+        let w = &mut *g;
+        // Not ready while a previous datagram is still being flushed.
+        if w.flush_pending {
+            let res = ready!(w.datagram.poll_flush_unpin(cx));
+            w.flush_pending = false;
+            res?;
+        }
+        w.datagram.poll_ready_unpin(cx)
     }
 }
 
@@ -292,9 +313,7 @@ impl DatagramReceive for ShadowsocksUdpIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut r = self.r.lock().unwrap_or_else(|e| e.into_inner());
-
-        match ready!(r.poll_next_unpin(cx)) {
+        match ready!(self.lock().datagram.poll_next_unpin(cx)) {
             Some(pkt) => {
                 // One datagram per call. If it doesn't fit, the tail is
                 // dropped, like a UDP socket truncates; handing it back later

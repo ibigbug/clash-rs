@@ -16,9 +16,11 @@ use tokio::io::ReadBuf;
 use tracing::{debug, error};
 
 /// How long a client may stay silent (no requests, no replies sent to it)
-/// before its control entry is dropped. Well above the dispatcher's UDP NAT
-/// timeout, so a live association never loses its entry.
-const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// before its control entry is dropped. Kept well above common client-side
+/// UDP association timeouts (~5 min in shadowsocks-rust and sing-box), so an
+/// association the client still considers alive doesn't get a new server
+/// session under it.
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// Minimum interval between sweeps of idle client entries.
 const CLIENT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -262,6 +264,10 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
             )) {
                 Ok(n) => n,
                 Err(e) => {
+                    // The transport may have sent some or all of it before
+                    // failing; never reuse its packet_id, or the peer's
+                    // replay filter drops the next packet. Gaps are fine.
+                    control.packet_id = control.packet_id.saturating_add(1);
                     // Drop the packet: leaving it in the slot would make
                     // every later poll_ready retry it, fail again and block
                     // replies to all clients sharing this socket.
@@ -275,11 +281,11 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
             control.packet_id = match control.packet_id.checked_add(1) {
                 Some(id) => id,
                 None => {
-                    error!("packet_id overflow, closing socket");
-                    *pkt_container = None;
-                    return Poll::Ready(Err(std::io::Error::other(
-                        "packet_id overflow",
-                    )));
+                    // Start a new server session for this client rather than
+                    // reuse a (session_id, packet_id) nonce or fail the
+                    // listener shared by every other client.
+                    control.server_session_id = rand::random::<u64>();
+                    0
                 }
             };
 
@@ -399,7 +405,12 @@ mod tests {
         );
         let mut inbound = InboundShadowsocksDatagram::new(server);
 
-        let long_ago = Instant::now() - CLIENT_IDLE_TIMEOUT - Duration::from_secs(1);
+        // `Instant` can't go below boot time on some platforms (Windows).
+        let Some(long_ago) =
+            Instant::now().checked_sub(CLIENT_IDLE_TIMEOUT + Duration::from_secs(1))
+        else {
+            return;
+        };
         inbound.client_controls.insert(
             "127.0.0.1:1".parse().unwrap(),
             ClientControl {
