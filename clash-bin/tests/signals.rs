@@ -5,22 +5,25 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wait until the API answers on `socket`.
-fn wait_for_api(socket: &Path) -> anyhow::Result<()> {
-    let mut stream = (0..600)
-        .find_map(|_| {
-            UnixStream::connect(socket).ok().or_else(|| {
-                std::thread::sleep(Duration::from_millis(100));
-                None
-            })
-        })
-        .ok_or_else(|| anyhow::anyhow!("API did not come up"))?;
+/// Wait until the API of `child` answers on `socket`.
+fn wait_for_api(child: &mut Child, socket: &Path) -> anyhow::Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = loop {
+        if let Ok(stream) = UnixStream::connect(socket) {
+            break stream;
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("exited with {status} before its API came up");
+        }
+        anyhow::ensure!(Instant::now() < deadline, "API did not come up");
+        std::thread::sleep(Duration::from_millis(100));
+    };
     stream.set_read_timeout(Some(TIMEOUT))?;
     write!(
         stream,
@@ -43,17 +46,21 @@ fn stops_cleanly_on(signal: &str) -> anyhow::Result<()> {
     )?;
     fs::write(temp.path().join("geosite.dat"), "")?;
     let socket = temp.path().join("api.sock");
+    // Shown when the test fails.
+    let output = temp.path().join("output.log");
 
+    let log = fs::File::create(&output)?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_clash-rs"))
         .args(["--compatibility", "-d"])
         .arg(temp.path())
         .arg("--ext-ctl-unix")
         .arg(&socket)
-        .stdout(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
         .spawn()?;
 
     let result = (|| -> anyhow::Result<()> {
-        wait_for_api(&socket)?;
+        wait_for_api(&mut child, &socket)?;
         let sent = Command::new("kill")
             .args(["-s", signal, &child.id().to_string()])
             .status()?;
@@ -72,7 +79,10 @@ fn stops_cleanly_on(signal: &str) -> anyhow::Result<()> {
     })();
     let _ = child.kill();
     let _ = child.wait();
-    result
+    result.map_err(|e| {
+        let output = fs::read_to_string(&output).unwrap_or_default();
+        e.context(format!("output of clash-rs:\n{output}"))
+    })
 }
 
 #[test]
