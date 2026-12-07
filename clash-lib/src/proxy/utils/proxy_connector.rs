@@ -161,7 +161,9 @@ impl RemoteConnector for ProxyConnector {
         let sess = Session {
             network: Network::Tcp,
             typ: Type::Ignore,
-            destination: SocksAddr::Domain(address.to_owned(), port),
+            // `try_from` turns an IP literal into `SocksAddr::Ip`, so the
+            // outer proxy sends ATYP=IPv4/IPv6 instead of a domain.
+            destination: SocksAddr::try_from((address.to_owned(), port))?,
             iface: iface.cloned(),
             so_mark,
             ..Default::default()

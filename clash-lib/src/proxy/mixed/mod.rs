@@ -15,7 +15,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 /// How long a new mixed-port connection may stay silent before we give up
 /// trying to tell SOCKS5 from HTTP.
 const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub struct MixedInbound {
     addr: SocketAddr,
@@ -123,7 +123,9 @@ impl InboundHandlerTrait for MixedInbound {
                         return;
                     }
                     Err(_) => {
-                        warn!(
+                        // Idle preconnects and port scanners hit this
+                        // routinely, so keep it out of the warn log.
+                        debug!(
                             "mixed listener {}: no data from {} within {:?}",
                             listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
                         );

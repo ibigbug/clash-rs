@@ -70,7 +70,19 @@ impl AsyncWrite for SocketPair {
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         match self.write.try_send(buf.to_owned().into()) {
             Ok(_) => std::task::Poll::Ready(Ok(buf.len())),
-            Err(_) => std::task::Poll::Pending,
+            // The device side is gone (e.g. the connection was dropped
+            // before it was set up); report it instead of pending forever.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "wireguard tcp socket closed",
+                )))
+            }
+            // TODO: a full channel returns Pending without registering a
+            // waker; switching to PollSender fixes that.
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                std::task::Poll::Pending
+            }
         }
     }
 

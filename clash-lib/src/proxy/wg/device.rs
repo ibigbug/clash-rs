@@ -546,8 +546,9 @@ impl DeviceManager {
                                                         }
                                                     };
                                                     if let Err(e) = socket.bind((local_addr, local_port)) {
+                                                        // The unbound socket is cleaned up by the
+                                                        // `retain` below, which releases its port.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
-                                                        self.release_ephemeral_udp_port(local_port).await;
                                                         continue;
                                                     }
                                                 }

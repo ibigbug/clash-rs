@@ -191,6 +191,11 @@ struct ProxyDatagramState {
     /// A packet was handed to the sink but its flush returned `Pending`.
     /// The retry of `poll_send_to` must only finish that flush rather than
     /// queue the same query a second time.
+    ///
+    /// This relies on the caller retrying the same message after `Pending`,
+    /// which hickory's `UdpStream` does (one socket per query, the pending
+    /// message is retried until sent). A caller that abandons a send midway
+    /// and then sends something else would see its new packet skipped.
     flush_pending: bool,
 }
 
@@ -214,6 +219,12 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
             // use, so drop that packet and keep reading.
             let src = match &pkt.src_addr {
                 SocksAddr::Ip(addr) => *addr,
+                // Some outbounds report an IP literal as a domain.
+                SocksAddr::Domain(host, port)
+                    if let Ok(ip) = host.parse::<std::net::IpAddr>() =>
+                {
+                    SocketAddr::new(ip, *port)
+                }
                 SocksAddr::Domain(..) => {
                     warn!(
                         "dropping dns reply with non-ip source {} from proxy",

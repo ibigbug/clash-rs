@@ -46,6 +46,12 @@ impl PortPool {
 
     /// Releases a port back into the pool.
     pub async fn release(&self, port: u16) {
+        // Sockets that were never bound report port 0; never let that (or
+        // anything else outside the range we hand out) into the pool, or a
+        // later `next()` returns a port that can't be bound.
+        if !PORT_RANGE.contains(&port) {
+            return;
+        }
         let mut inner = self.inner.write().await;
         inner.queue.push_back(port);
     }
@@ -56,4 +62,18 @@ impl PortPool {
 struct TcpPortPoolInner {
     /// Remaining ports in the pool.
     queue: VecDeque<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn release_ignores_ports_outside_range() {
+        let pool = PortPool::new();
+        let len = pool.inner.read().await.queue.len();
+        pool.release(0).await;
+        pool.release(MAX_PORT).await;
+        assert_eq!(pool.inner.read().await.queue.len(), len);
+    }
 }

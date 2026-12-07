@@ -21,6 +21,16 @@ impl TryFrom<&OutboundWireguard> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundWireguard) -> Result<Self, Self::Error> {
+        // The DNS servers are parsed again when the device starts; reject
+        // bad entries here so a typo fails config loading instead of the
+        // first connection.
+        for server in s.dns.iter().flatten() {
+            if server.parse::<std::net::IpAddr>().is_err() {
+                return Err(Error::InvalidConfig(format!(
+                    "invalid wireguard dns server: {server}, expected an ip address"
+                )));
+            }
+        }
         let h = Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
