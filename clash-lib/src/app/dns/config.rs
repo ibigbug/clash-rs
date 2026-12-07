@@ -7,7 +7,7 @@ use crate::{
     common::trie,
     config::def::{DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet},
 };
-use ipnet::{AddrParseError, Ipv4Net, Ipv6Net};
+use ipnet::{Ipv4Net, Ipv6Net};
 use std::{
     collections::HashMap,
     fmt::Display,
@@ -265,30 +265,31 @@ impl Config {
             let nameservers =
                 Config::parse_nameserver(std::slice::from_ref(server))?;
 
-            let (_, valid) = trie::valid_and_split_domain(domain);
+            let domain = super::normalize_domain(domain);
+            let (_, valid) = trie::valid_and_split_domain(&domain);
             if !valid {
                 return Err(Error::InvalidConfig(format!(
                     "DNS ResolverRule invalid domain: {domain}"
                 )));
             }
-            policy.insert(domain.into(), nameservers[0].clone());
+            policy.insert(domain, nameservers[0].clone());
         }
         Ok(policy)
     }
 
-    pub fn parse_fallback_ip_cidr(
-        ipcidr: &[String],
-    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
-        let mut output = vec![];
-
-        for ip in ipcidr.iter() {
-            let net: ipnet::IpNet = ip
-                .parse()
-                .map_err(|x: AddrParseError| Error::InvalidConfig(x.to_string()))?;
-            output.push(net);
-        }
-
-        Ok(output)
+    /// Parses `fallback-filter.ipcidr`. An invalid entry is skipped with a
+    /// warning so it can't silently disable the remaining entries.
+    pub fn parse_fallback_ip_cidr(ipcidr: &[String]) -> Vec<ipnet::IpNet> {
+        ipcidr
+            .iter()
+            .filter_map(|ip| match ip.parse::<ipnet::IpNet>() {
+                Ok(net) => Some(net),
+                Err(e) => {
+                    warn!("ignoring invalid dns fallback-filter ipcidr {ip:?}: {e}");
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn parse_hosts(
@@ -302,7 +303,7 @@ impl Config {
 
         for (host, ip_str) in hosts_mapping.iter() {
             let ip = ip_str.parse::<IpAddr>()?;
-            tree.insert(host.as_str(), Arc::new(ip));
+            tree.insert(&super::normalize_domain(host), Arc::new(ip));
         }
 
         Ok(tree)
@@ -610,12 +611,15 @@ fn parse_edns_client_subnet(
 
 impl From<crate::config::def::FallbackFilter> for FallbackFilter {
     fn from(c: crate::config::def::FallbackFilter) -> Self {
-        let ipcidr = Config::parse_fallback_ip_cidr(&c.ip_cidr);
         Self {
             geo_ip: c.geo_ip,
             geo_ip_code: c.geo_ip_code.to_uppercase(),
-            ip_cidr: ipcidr.ok(),
-            domain: c.domain,
+            ip_cidr: Some(Config::parse_fallback_ip_cidr(&c.ip_cidr)),
+            domain: c
+                .domain
+                .iter()
+                .map(|d| super::normalize_domain(d))
+                .collect(),
         }
     }
 }
@@ -773,6 +777,51 @@ mod tests {
         let _sock: std::net::SocketAddr = format!("{}:{}", ns[0].host, ns[0].port)
             .parse()
             .expect("address should parse to SocketAddr");
+    }
+
+    #[test]
+    fn bad_fallback_ip_cidr_entry_keeps_the_rest() {
+        let filter: FallbackFilter = crate::config::def::FallbackFilter {
+            ip_cidr: vec![
+                "240.0.0.0/4".to_owned(),
+                "not-a-cidr".to_owned(),
+                "0.0.0.0/32".to_owned(),
+            ],
+            ..Default::default()
+        }
+        .into();
+        let nets = filter.ip_cidr.expect("valid entries must be kept");
+        assert_eq!(
+            nets,
+            vec![
+                "240.0.0.0/4".parse::<ipnet::IpNet>().unwrap(),
+                "0.0.0.0/32".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_domain_keys_are_normalized() {
+        let filter: FallbackFilter = crate::config::def::FallbackFilter {
+            domain: vec!["+.Google.COM".to_owned()],
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(filter.domain, vec!["+.google.com".to_owned()]);
+
+        let policy = Config::parse_nameserver_policy(&HashMap::from([(
+            "Example.ORG.".to_owned(),
+            "192.0.2.1".to_owned(),
+        )]))
+        .unwrap();
+        assert!(policy.contains_key("example.org"));
+
+        let hosts = Config::parse_hosts(&HashMap::from([(
+            "MyHost.LAN".to_owned(),
+            "192.168.1.2".to_owned(),
+        )]))
+        .unwrap();
+        assert!(hosts.search("myhost.lan").is_some());
     }
 
     #[test]
