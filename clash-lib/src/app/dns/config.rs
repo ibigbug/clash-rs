@@ -7,7 +7,7 @@ use crate::{
     common::trie,
     config::def::{DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet},
 };
-use ipnet::{AddrParseError, Ipv4Net, Ipv6Net};
+use ipnet::{Ipv4Net, Ipv6Net};
 use std::{
     collections::HashMap,
     fmt::Display,
@@ -115,6 +115,7 @@ pub struct Config {
     pub default_nameserver: Vec<NameServer>,
     pub proxy_server_nameserver: Option<Vec<NameServer>>,
     pub fake_ip_range: FakeIpRange<Ipv4Net>,
+    pub tun_broadcast: Option<std::net::Ipv4Addr>,
     pub fake_ip_range6: FakeIpRange<Ipv6Net>,
     pub fake_ip_filter: Vec<String>,
     pub store_fake_ip: bool,
@@ -264,30 +265,31 @@ impl Config {
             let nameservers =
                 Config::parse_nameserver(std::slice::from_ref(server))?;
 
-            let (_, valid) = trie::valid_and_split_domain(domain);
+            let domain = super::normalize_domain(domain);
+            let (_, valid) = trie::valid_and_split_domain(&domain);
             if !valid {
                 return Err(Error::InvalidConfig(format!(
                     "DNS ResolverRule invalid domain: {domain}"
                 )));
             }
-            policy.insert(domain.into(), nameservers[0].clone());
+            policy.insert(domain, nameservers[0].clone());
         }
         Ok(policy)
     }
 
-    pub fn parse_fallback_ip_cidr(
-        ipcidr: &[String],
-    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
-        let mut output = vec![];
-
-        for ip in ipcidr.iter() {
-            let net: ipnet::IpNet = ip
-                .parse()
-                .map_err(|x: AddrParseError| Error::InvalidConfig(x.to_string()))?;
-            output.push(net);
-        }
-
-        Ok(output)
+    /// Parses `fallback-filter.ipcidr`. An invalid entry is skipped with a
+    /// warning so it can't silently disable the remaining entries.
+    pub fn parse_fallback_ip_cidr(ipcidr: &[String]) -> Vec<ipnet::IpNet> {
+        ipcidr
+            .iter()
+            .filter_map(|ip| match ip.parse::<ipnet::IpNet>() {
+                Ok(net) => Some(net),
+                Err(e) => {
+                    warn!("ignoring invalid dns fallback-filter ipcidr {ip:?}: {e}");
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn parse_hosts(
@@ -300,8 +302,13 @@ impl Config {
         );
 
         for (host, ip_str) in hosts_mapping.iter() {
-            let ip = ip_str.parse::<IpAddr>()?;
-            tree.insert(host.as_str(), Arc::new(ip));
+            // Skip a bad entry instead of failing: the caller drops the
+            // whole table on error, `localhost` included.
+            let Ok(ip) = ip_str.parse::<IpAddr>() else {
+                warn!("ignoring invalid hosts entry {host}: {ip_str}");
+                continue;
+            };
+            tree.insert(&super::normalize_domain(host), Arc::new(ip));
         }
 
         Ok(tree)
@@ -363,7 +370,23 @@ impl TryFrom<&crate::config::def::Config> for Config {
 
     fn try_from(c: &crate::config::def::Config) -> Result<Self, Self::Error> {
         let dc = &c.dns;
-        if dc.enable && dc.nameserver.is_empty() {
+        // Shared TUN profiles can enable DNS with only bootstrap servers.
+        let use_default_upstream = dc.enable
+            && dc.nameserver.is_empty()
+            && c.tun.as_ref().is_some_and(|tun| {
+                tun.enable
+                    && (tun.stack.is_some()
+                        || tun.auto_detect_interface.is_some()
+                        || tun.auto_route.is_some()
+                        || !tun.route_address.is_empty()
+                        || !tun.route_exclude_address.is_empty())
+            });
+        let upstream = if use_default_upstream {
+            &dc.default_nameserver
+        } else {
+            &dc.nameserver
+        };
+        if dc.enable && upstream.is_empty() {
             return Err(Error::InvalidConfig(String::from(
                 "dns enabled, no nameserver specified",
             )));
@@ -389,7 +412,14 @@ impl TryFrom<&crate::config::def::Config> for Config {
             ));
         }
 
-        let nameservers = Config::parse_nameserver(&dc.nameserver)?;
+        let nameservers = Config::parse_nameserver(upstream)?;
+        if use_default_upstream && nameservers.is_empty() {
+            return Err(Error::InvalidConfig(
+                "dns.default-nameserver has no usable entries for the TUN DNS \
+                 upstream"
+                    .into(),
+            ));
+        }
         let fallback = Config::parse_nameserver(&dc.fallback)?;
         let nameserver_policy =
             Config::parse_nameserver_policy(&dc.nameserver_policy)?;
@@ -526,6 +556,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             default_nameserver,
             proxy_server_nameserver,
             fake_ip_range,
+            tun_broadcast: None,
             fake_ip_range6,
             fake_ip_filter: dc.fake_ip_filter.clone(),
             store_fake_ip: c.profile.store_fake_ip,
@@ -585,12 +616,15 @@ fn parse_edns_client_subnet(
 
 impl From<crate::config::def::FallbackFilter> for FallbackFilter {
     fn from(c: crate::config::def::FallbackFilter) -> Self {
-        let ipcidr = Config::parse_fallback_ip_cidr(&c.ip_cidr);
         Self {
             geo_ip: c.geo_ip,
             geo_ip_code: c.geo_ip_code.to_uppercase(),
-            ip_cidr: ipcidr.ok(),
-            domain: c.domain,
+            ip_cidr: Some(Config::parse_fallback_ip_cidr(&c.ip_cidr)),
+            domain: c
+                .domain
+                .iter()
+                .map(|d| super::normalize_domain(d))
+                .collect(),
         }
     }
 }
@@ -598,6 +632,54 @@ impl From<crate::config::def::FallbackFilter> for FallbackFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_tun_profile_can_use_default_nameserver_as_upstream() {
+        for (nameserver, expected) in [
+            ("", "192.0.2.1"),
+            (", nameserver: []", "192.0.2.1"),
+            (", nameserver: [192.0.2.2]", "192.0.2.2"),
+        ] {
+            let profile = crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
+                 default-nameserver: [192.0.2.1]{nameserver}}}"
+            ))
+            .try_parse_strict()
+            .unwrap();
+            assert_eq!(profile.dns.nameserver[0].host.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn shared_tun_requires_a_usable_default_upstream() {
+        let config = |servers| {
+            crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
+                 default-nameserver: [{servers}]}}"
+            ))
+            .try_parse_strict()
+        };
+        assert!(
+            matches!(config("system"), Err(Error::InvalidConfig(message))
+            if message.contains("no usable entries"))
+        );
+        let parsed = config("system, 192.0.2.1").unwrap();
+        assert_eq!(parsed.dns.nameserver.len(), 1);
+        assert_eq!(parsed.dns.nameserver[0].host.to_string(), "192.0.2.1");
+    }
+
+    #[test]
+    fn empty_nameserver_is_rejected_without_an_enabled_shared_tun() {
+        for tun in ["{}", "{enable: false, stack: mixed}", "{enable: true}"] {
+            let profile: crate::config::def::Config =
+                serde_yaml::from_str(&format!(
+                    "tun: {tun}\ndns: {{enable: true, default-nameserver: \
+                     [192.0.2.1]}}"
+                ))
+                .unwrap();
+            assert!(Config::try_from(&profile).is_err(), "{tun}");
+        }
+    }
 
     #[test]
     fn dns_servers_inherit_only_missing_interfaces() {
@@ -700,6 +782,63 @@ mod tests {
         let _sock: std::net::SocketAddr = format!("{}:{}", ns[0].host, ns[0].port)
             .parse()
             .expect("address should parse to SocketAddr");
+    }
+
+    #[test]
+    fn bad_fallback_ip_cidr_entry_keeps_the_rest() {
+        let filter: FallbackFilter = crate::config::def::FallbackFilter {
+            ip_cidr: vec![
+                "240.0.0.0/4".to_owned(),
+                "not-a-cidr".to_owned(),
+                "0.0.0.0/32".to_owned(),
+            ],
+            ..Default::default()
+        }
+        .into();
+        let nets = filter.ip_cidr.expect("valid entries must be kept");
+        assert_eq!(
+            nets,
+            vec![
+                "240.0.0.0/4".parse::<ipnet::IpNet>().unwrap(),
+                "0.0.0.0/32".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_domain_keys_are_normalized() {
+        let filter: FallbackFilter = crate::config::def::FallbackFilter {
+            domain: vec!["+.Google.COM".to_owned()],
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(filter.domain, vec!["+.google.com".to_owned()]);
+
+        let policy = Config::parse_nameserver_policy(&HashMap::from([(
+            "Example.ORG.".to_owned(),
+            "192.0.2.1".to_owned(),
+        )]))
+        .unwrap();
+        assert!(policy.contains_key("example.org"));
+
+        let hosts = Config::parse_hosts(&HashMap::from([(
+            "MyHost.LAN".to_owned(),
+            "192.168.1.2".to_owned(),
+        )]))
+        .unwrap();
+        assert!(hosts.search("myhost.lan").is_some());
+    }
+
+    #[test]
+    fn bad_hosts_entry_keeps_the_rest() {
+        let hosts = Config::parse_hosts(&HashMap::from([
+            ("good.lan".to_owned(), "192.168.1.2".to_owned()),
+            ("bad.lan".to_owned(), "not-an-ip".to_owned()),
+        ]))
+        .unwrap();
+        assert!(hosts.search("good.lan").is_some());
+        assert!(hosts.search("localhost").is_some());
+        assert!(hosts.search("bad.lan").is_none());
     }
 
     #[test]

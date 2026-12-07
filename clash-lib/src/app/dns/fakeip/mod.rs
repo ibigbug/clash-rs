@@ -30,9 +30,9 @@ pub struct FakeDns {
 
 impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
-        // Entries are stored in lowercase; clients may randomize the case.
+        // Entries are stored normalized; clients may randomize the case.
         self.skipped_hostnames
-            .search(&domain.to_ascii_lowercase())
+            .search(&crate::app::dns::normalize_domain(domain))
             .is_some()
     }
 
@@ -64,6 +64,7 @@ pub struct Pool {
     first: u128,
     last: u128,
     next: u128,
+    reserved: Option<u128>,
     store: Box<dyn Store>,
 }
 
@@ -84,8 +85,25 @@ impl Pool {
             first,
             last,
             next: first,
+            reserved: None,
             store,
         }
+    }
+
+    pub(super) fn with_tun_broadcast(mut self, broadcast: net::Ipv4Addr) -> Self {
+        let addr = u128::from(broadcast.to_bits());
+        if self.ipnet.network().is_ipv4() && (self.first..=self.last).contains(&addr)
+        {
+            if addr == self.first {
+                self.first += 1;
+                self.next = self.first;
+            } else if addr == self.last {
+                self.last -= 1;
+            } else {
+                self.reserved = Some(addr);
+            }
+        }
+        self
     }
 
     fn take_next(&mut self) -> net::IpAddr {
@@ -95,6 +113,9 @@ impl Pool {
         } else {
             addr + 1
         };
+        if self.reserved == Some(self.next) {
+            self.next += 1;
+        }
         match self.ipnet {
             ipnet::IpNet::V4(_) => net::Ipv4Addr::from_bits(addr as u32).into(),
             ipnet::IpNet::V6(_) => net::Ipv6Addr::from_bits(addr).into(),
@@ -107,7 +128,7 @@ impl Pool {
             (ipnet::IpNet::V6(_), net::IpAddr::V6(ip)) => ip.to_bits(),
             _ => return false,
         };
-        (self.first..=self.last).contains(&addr)
+        (self.first..=self.last).contains(&addr) && self.reserved != Some(addr)
     }
 
     pub async fn lookup(&mut self, host: &str) -> net::IpAddr {
@@ -164,6 +185,37 @@ mod tests {
     use crate::{app::dns::fakeip::mem_store::InMemStore, common::trie};
 
     use super::{FakeDns, Pool};
+
+    #[tokio::test]
+    async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases() {
+        use super::Store;
+        for prefix in [29, 30] {
+            let config = crate::Config::Str(format!(
+                "tun: {{enable: true, stack: mixed}}\ndns: {{fake-ip-range: \
+                 198.19.0.1/{prefix}}}"
+            ))
+            .try_parse_strict()
+            .unwrap();
+            let broadcast = config.dns.tun_broadcast.unwrap();
+            assert_eq!(broadcast, net::Ipv4Addr::new(198, 19, 0, 3));
+            let mut store = InMemStore::new(16);
+            store.put_by_ip(broadcast.into(), "old.test").await;
+            let mut pool = Pool::new(
+                config.dns.fake_ip_range.0.unwrap().into(),
+                Box::new(store),
+            )
+            .with_tun_broadcast(broadcast);
+            assert_eq!(pool.reverse_lookup(broadcast.into()).await, None);
+            assert!(!pool.is_fake_ip(broadcast.into()).await);
+            assert_eq!(
+                pool.lookup("old.test").await,
+                net::Ipv4Addr::new(198, 19, 0, 2)
+            );
+            for i in 0..12 {
+                assert_ne!(pool.lookup(&format!("{i}.test")).await, broadcast);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_ipv6_pool_recycles_at_prefix_boundary() {

@@ -93,15 +93,19 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     {
         tun.so_mark = c.routing_mark;
     }
-    let dns: dns::Config = (&c).try_into()?;
+    let mut dns: dns::Config = (&c).try_into()?;
     if let Some(tun) = &mut c.tun {
         set_fake_ip_gateway(tun, &dns)?;
+    }
+    let tun = tun::convert(c.tun.take(), dns.fake_ip_range.0)?;
+    if tun.enable && tun.gateway.prefix_len() < 31 {
+        dns.tun_broadcast = Some(tun.gateway.broadcast());
     }
     config::Config {
         general: general::convert(&c)?,
         dns,
         experimental: c.experimental.take(),
-        tun: tun::convert(c.tun.take())?,
+        tun,
         profile: Profile {
             store_selected: c.profile.store_selected,
             store_smart_stats: c.profile.store_smart_stats,
