@@ -120,10 +120,12 @@ where
                     // The transport may have sent some or all of it before
                     // failing; never reuse its packet_id, or the peer's
                     // replay filter drops the next packet. Gaps are fine.
-                    ss_control.packet_id = ss_control.packet_id.saturating_add(1);
                     // Drop the packet so the next poll_ready doesn't retry
                     // it and wedge the session on the same failure.
                     *pkt_container = None;
+                    if !advance_packet_id(ss_control) {
+                        return Poll::Ready(Err(packet_id_exhausted()));
+                    }
                     return Poll::Ready(Err(e.into()));
                 }
             };
@@ -134,17 +136,10 @@ where
                 n, remote_addr, addr
             );
 
-            ss_control.packet_id = match ss_control.packet_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    error!("packet_id overflow, closing socket");
-                    *pkt_container = None;
-                    return Poll::Ready(Err(sink_closed(
-                        io::ErrorKind::Other,
-                        "packet_id overflow",
-                    )));
-                }
-            };
+            if !advance_packet_id(ss_control) {
+                *pkt_container = None;
+                return Poll::Ready(Err(packet_id_exhausted()));
+            }
 
             let wrote_all = n == data.len();
             *pkt_container = None;
@@ -225,6 +220,23 @@ where
             }
         }
     }
+}
+
+/// Move to the next packet id; `false` once the ids are used up. Reusing one
+/// would repeat a (session_id, packet_id) nonce, so the session must end.
+fn advance_packet_id(ctrl: &mut UdpSocketControlData) -> bool {
+    match ctrl.packet_id.checked_add(1) {
+        Some(id) => {
+            ctrl.packet_id = id;
+            true
+        }
+        None => false,
+    }
+}
+
+fn packet_id_exhausted() -> io::Error {
+    error!("packet_id overflow, closing socket");
+    sink_closed(io::ErrorKind::Other, "packet_id overflow")
 }
 
 /// Shadowsocks UDP I/O that ProxySocket required
@@ -434,5 +446,16 @@ mod tests {
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].data, b"payload");
+    }
+    #[test]
+    fn packet_id_never_repeats_after_overflow() {
+        let mut ctrl = UdpSocketControlData::default();
+        ctrl.packet_id = u64::MAX - 1;
+        assert!(advance_packet_id(&mut ctrl));
+        assert_eq!(ctrl.packet_id, u64::MAX);
+        assert!(!advance_packet_id(&mut ctrl));
+        assert!(crate::proxy::datagram::is_sink_closed(
+            &packet_id_exhausted()
+        ));
     }
 }

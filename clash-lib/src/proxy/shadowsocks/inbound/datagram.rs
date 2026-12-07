@@ -267,7 +267,7 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
                     // The transport may have sent some or all of it before
                     // failing; never reuse its packet_id, or the peer's
                     // replay filter drops the next packet. Gaps are fine.
-                    control.packet_id = control.packet_id.saturating_add(1);
+                    advance_packet_id(control);
                     // Drop the packet: leaving it in the slot would make
                     // every later poll_ready retry it, fail again and block
                     // replies to all clients sharing this socket.
@@ -278,16 +278,7 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
 
             debug!("send udp packet to client {}", pkt);
 
-            control.packet_id = match control.packet_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    // Start a new server session for this client rather than
-                    // reuse a (session_id, packet_id) nonce or fail the
-                    // listener shared by every other client.
-                    control.server_session_id = rand::random::<u64>();
-                    0
-                }
-            };
+            advance_packet_id(control);
 
             let wrote_all = n == pkt.data.len();
             *pkt_container = None;
@@ -312,6 +303,19 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
     ) -> Poll<Result<(), Self::Error>> {
         ready!(self.poll_flush(cx))?;
         Poll::Ready(Ok(()))
+    }
+}
+
+/// Move to the next packet id. On overflow, start a new server session for
+/// this client rather than reuse a (session_id, packet_id) nonce or fail the
+/// listener shared by every other client.
+fn advance_packet_id(control: &mut UdpSocketControlData) {
+    match control.packet_id.checked_add(1) {
+        Some(id) => control.packet_id = id,
+        None => {
+            control.server_session_id = rand::random::<u64>();
+            control.packet_id = 0;
+        }
     }
 }
 
@@ -447,5 +451,19 @@ mod tests {
                 .client_controls
                 .contains_key(&"127.0.0.1:1".parse().unwrap())
         );
+    }
+    #[test]
+    fn packet_id_overflow_starts_a_new_session() {
+        let mut control = UdpSocketControlData::default();
+        control.server_session_id = 7;
+        control.packet_id = u64::MAX - 1;
+        advance_packet_id(&mut control);
+        assert_eq!(
+            (control.server_session_id, control.packet_id),
+            (7, u64::MAX)
+        );
+        advance_packet_id(&mut control);
+        assert_eq!(control.packet_id, 0);
+        assert_ne!(control.server_session_id, 7);
     }
 }
