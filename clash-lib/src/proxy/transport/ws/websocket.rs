@@ -38,38 +38,45 @@ impl AsyncRead for WebsocketConn {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if !self.read_buffer.is_empty() {
             let to_read = std::cmp::min(buf.remaining(), self.read_buffer.len());
             let for_read = self.read_buffer.split_to(to_read);
-            buf.put_slice(&for_read[..to_read]);
-            return std::task::Poll::Ready(Ok(()));
+            buf.put_slice(&for_read);
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(ready!(Pin::new(&mut self.inner).poll_next(cx)).map_or(
-            Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "ws broken pipe",
-            )),
-            |item| {
-                item.map_or(
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "ws broken pipe",
-                    )),
-                    |msg| match msg {
-                        Message::Binary(data) => {
-                            let to_read = std::cmp::min(buf.remaining(), data.len());
-                            buf.put_slice(&data[..to_read]);
-                            if to_read < data.len() {
-                                self.read_buffer.extend_from_slice(&data[to_read..]);
-                            }
-                            Ok(())
-                        }
-                        Message::Close(_) => Ok(()),
-                        _ => Err(new_io_error("ws invalid message type")),
-                    },
-                )
-            },
-        ))
+        loop {
+            let msg = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => return Poll::Ready(Err(map_io_error(e))),
+                // The connection is closed: EOF.
+                None => return Poll::Ready(Ok(())),
+            };
+            match msg {
+                // Returning an empty read would look like EOF, so skip
+                // empty frames.
+                Message::Binary(data) if data.is_empty() => {}
+                Message::Binary(data) => {
+                    let to_read = std::cmp::min(buf.remaining(), data.len());
+                    buf.put_slice(&data[..to_read]);
+                    if to_read < data.len() {
+                        self.read_buffer.extend_from_slice(&data[to_read..]);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Message::Close(_) => return Poll::Ready(Ok(())),
+                // Control frames are handled by tungstenite (it queues the
+                // Pong reply itself); they carry no stream data.
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                Message::Text(_) => {
+                    return Poll::Ready(Err(new_io_error(
+                        "ws invalid message type",
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -90,6 +97,10 @@ impl AsyncWrite for WebsocketConn {
         // if poll_flush returned Poll::Pending, poll_write returned Pending
         // without updating the caller's position counter, so the next
         // poll_write call would re-queue the same frame and send it twice.
+        // An empty Binary frame would read as EOF on the other side.
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(map_io_error)?;
         let message = Message::Binary(Bytes::copy_from_slice(buf));
         Pin::new(&mut self.inner)
@@ -110,16 +121,69 @@ impl AsyncWrite for WebsocketConn {
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
+        // `poll_close` sends the Close frame itself, once, and then waits
+        // for it to be flushed.
         let Self { inner, .. } = self.get_mut();
-        let mut pin = Pin::new(inner);
-
-        let message = Message::Close(None);
-        #[allow(unused_must_use)]
-        {
-            pin.as_mut().start_send(message);
-        }
-        pin.poll_close(cx).map_err(map_io_error)
+        Pin::new(inner).poll_close(cx).map_err(map_io_error)
     }
 }
 
 impl crate::proxy::ProxyStream for WebsocketConn {}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    async fn pair() -> (WebsocketConn, WebSocketStream<AnyStream>) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            tokio_tungstenite::accept_async(Box::new(server_io) as AnyStream)
+                .await
+                .unwrap()
+        });
+        let (client, _) = tokio_tungstenite::client_async(
+            "ws://example.com/",
+            Box::new(client_io) as AnyStream,
+        )
+        .await
+        .unwrap();
+        (WebsocketConn::from_websocket(client), server.await.unwrap())
+    }
+
+    /// Ping/Pong and empty Binary frames carry no stream data and must not
+    /// end the stream.
+    #[tokio::test]
+    async fn control_and_empty_frames_are_skipped() {
+        let (mut conn, mut server) = pair().await;
+        server.send(Message::Ping(Bytes::new())).await.unwrap();
+        server.send(Message::Binary(Bytes::new())).await.unwrap();
+        server.send(Message::Pong(Bytes::new())).await.unwrap();
+        server
+            .send(Message::Binary(Bytes::from_static(b"hi")))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"hi");
+    }
+
+    #[tokio::test]
+    async fn empty_write_sends_nothing() {
+        let (mut conn, mut server) = pair().await;
+        assert_eq!(conn.write(b"").await.unwrap(), 0);
+        conn.write_all(b"data").await.unwrap();
+        conn.flush().await.unwrap();
+        let msg = server.next().await.unwrap().unwrap();
+        assert_eq!(msg, Message::Binary(Bytes::from_static(b"data")));
+    }
+}
