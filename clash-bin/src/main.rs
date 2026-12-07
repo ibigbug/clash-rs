@@ -94,6 +94,8 @@ fn tune_jemalloc() {}
 
 extern crate clash_lib as clash;
 
+mod signals;
+
 use clap::Parser;
 use clash::TokioRuntime;
 use std::{
@@ -312,6 +314,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    signals::handle()?;
     clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),
@@ -326,7 +329,6 @@ fn main() -> anyhow::Result<()> {
             controller_pipe_sddl: pipe_sddl_override(cli.controller_pipe_sddl),
             compatibility: cli.compatibility,
             standalone: true,
-            handle_sigterm: true,
             launch_dir,
         },
     )

@@ -100,10 +100,6 @@ pub struct StartupOverrides {
     /// that embeds the library. Only then may `/restart` and `/upgrade`
     /// re-run or replace the executable.
     pub standalone: bool,
-    /// Also shut down cleanly on SIGTERM (Unix), as on Ctrl-C. Off by
-    /// default: a host process embedding the library may rely on the default
-    /// action of SIGTERM, which handling it replaces for the whole process.
-    pub handle_sigterm: bool,
     /// Directory the process was launched from, when it has since changed its
     /// working directory. A restart returns there, as relative command-line
     /// arguments refer to it.
@@ -415,7 +411,6 @@ async fn start_with_overrides(
         overrides.standalone,
         overrides.launch_dir.clone(),
     );
-    let handle_sigterm = overrides.handle_sigterm;
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         reload_tx,
@@ -596,18 +591,14 @@ async fn start_with_overrides(
         Ok::<(), Error>(())
     });
 
-    let mut restarting = false;
-    let result = tokio::select! {
-        result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
-        () = terminate_signal(handle_sigterm) => Ok(()),
-        () = shutdown_token.cancelled() => Ok(()),
-        () = process.restart_requested() => {
-            restarting = true;
-            Ok(())
-        }
+    // Signals are the host's to handle: clash-bin cancels the token on
+    // Ctrl-C and SIGTERM.
+    let restarting = tokio::select! {
+        () = shutdown_token.cancelled() => false,
+        () = process.restart_requested() => true,
     };
 
-    info!("shutting down, interrupt again to exit right away");
+    info!("shutting down");
     // Stops the API server and the reload loop.
     shutdown_token.cancel();
     // Owns all that is left to stop: a reload under way stops what it built
@@ -619,70 +610,30 @@ async fn start_with_overrides(
         components.tun_runner.stop().await;
         components.stop_listeners().await;
     });
-    let finished = tokio::select! {
-        // A signal that comes with the end of clean-up still means: exit.
-        biased;
-        () = interrupt_signal() => {
-            warn!("interrupted, exiting without cleaning up");
-            Err(None)
-        }
-        () = terminate_signal(handle_sigterm) => {
-            warn!("terminated, exiting without cleaning up");
-            Err(None)
-        }
-        () = &mut stop => Ok(()),
-        () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
-            let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
-            error!("{msg}, exiting anyway");
-            Err(Some(msg))
-        }
-    };
-    if let Err(timed_out) = finished {
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
+        .await
+        .is_err()
+    {
+        let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
+        error!("{msg}, exiting anyway");
         // Clean-up goes on for as long as the runtime runs: a host process
         // that keeps it gets everything stopped once the stuck call returns.
         // Do not start another instance on top of it.
         tokio::spawn(stop);
-        return match timed_out {
-            Some(msg) => Err(Error::Operation(msg)),
-            None => result,
-        };
+        return Err(Error::Operation(msg));
     }
     if restarting {
         let e = process.exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
     }
-    result
+    Ok(())
 }
 
 /// How long shutting down may take before the process exits regardless. Only
 /// a stuck route command, device or download could take this long.
 const SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
-
-/// Resolves on Ctrl-C, never if it cannot be handled.
-async fn interrupt_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending().await
-    }
-}
-
-/// Resolves on SIGTERM when `enabled` (Unix), never otherwise.
-async fn terminate_signal(enabled: bool) {
-    #[cfg(unix)]
-    if enabled {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-                return;
-            }
-            Err(e) => warn!("cannot handle SIGTERM: {e}"),
-        }
-    }
-    let _ = enabled;
-    std::future::pending().await
-}
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,
@@ -1333,7 +1284,6 @@ mod tests {
             controller_pipe_sddl: None,
             compatibility: true,
             standalone: false,
-            handle_sigterm: false,
             launch_dir: None,
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
