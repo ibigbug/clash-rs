@@ -179,6 +179,18 @@ fn drain_grpc_buffer(
             if buffer.len() <= 6 {
                 return Ok(());
             }
+            // A DATA frame can end inside the length varint; wait for the
+            // rest instead of failing to decode it.
+            let varint = &buffer[6..buffer.len().min(6 + 10)];
+            if !varint.iter().any(|b| b & 0x80 == 0) {
+                if varint.len() < 10 {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid grpc varint",
+                ));
+            }
             buffer.advance(6);
             *payload_len = decode_varint(buffer).map_err(map_io_error)? as usize;
             continue;
@@ -355,5 +367,28 @@ mod tests {
         drain_grpc_buffer(&mut partial, &mut payload_len, &mut buf).unwrap();
         assert!(buf.filled().is_empty());
         assert_eq!(partial.len(), 4);
+    }
+
+    #[test]
+    fn drain_waits_for_split_varint() {
+        // "ab", then a 200-byte message whose 2-byte varint is cut after
+        // its first byte.
+        let big = vec![7u8; 200];
+        let first = GrpcStream::encode_buf(b"ab");
+        let second = GrpcStream::encode_buf(&big);
+        let mut buffer = BytesMut::new();
+        buffer.extend_from_slice(&first);
+        buffer.extend_from_slice(&second[..7]);
+        let mut payload_len = 0;
+        let mut storage = [0u8; 256];
+
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        drain_grpc_buffer(&mut buffer, &mut payload_len, &mut buf).unwrap();
+        assert_eq!(buf.filled(), b"ab");
+
+        buffer.extend_from_slice(&second[7..]);
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        drain_grpc_buffer(&mut buffer, &mut payload_len, &mut buf).unwrap();
+        assert_eq!(buf.filled(), &big[..]);
     }
 }
