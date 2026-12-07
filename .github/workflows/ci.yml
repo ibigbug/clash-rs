@@ -52,7 +52,7 @@ jobs:
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
-      target-repository: 'watfaq-legacy/clash-rs'
+      target-repository: 'Watfaq/clash-rs'
 
   release-local:
     name: Release (local)

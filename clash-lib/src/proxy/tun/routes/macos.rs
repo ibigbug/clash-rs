@@ -1,7 +1,4 @@
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Mutex,
-};
+use std::net::Ipv4Addr;
 
 use ipnet::IpNet;
 use tracing::warn;
@@ -94,143 +91,136 @@ fn get_default_gateway()
     Ok((gateway_v4, gateway_v6))
 }
 
-/// The scoped default routes this process added, so they can be removed
-/// exactly, even after the gateway changed.
-#[derive(Debug, Clone, PartialEq)]
-struct ScopedDefault {
-    iface: String,
-    v4: Option<Ipv4Addr>,
-    v6: Option<Ipv6Addr>,
-}
+/// The scoped default routes added by [`maybe_add_default_route`], as `route`
+/// arguments after `add`/`delete`. Clean-up deletes exactly these: the gateway
+/// or the interface may have changed since, and a route that was already
+/// present is not ours.
+static ADDED: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
 
-static INSTALLED: Mutex<Option<ScopedDefault>> = Mutex::new(None);
-
-fn scoped_default_route(
-    op: &str,
-    iface: &str,
-    gateway: IpAddr,
-) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new("route");
-    cmd.arg(op);
-    let dest = match gateway {
-        IpAddr::V4(_) => "0/0",
-        IpAddr::V6(_) => {
-            cmd.arg("-inet6");
-            "::/0"
-        }
-    };
-    let family = if gateway.is_ipv6() { "-inet6 " } else { "" };
-    warn!("executing: route {op} {family}-ifscope {iface} {dest} {gateway}");
-    let output = cmd
-        .arg("-ifscope")
-        .arg(iface)
-        .arg(dest)
-        .arg(gateway.to_string())
+/// Add a scoped default route. One already present, as left by a previous
+/// run that could not remove it (it crashed or was killed) or added by the
+/// system or another program, is pointed at the current gateway and left
+/// there on clean-up.
+fn add_scoped_default(args: Vec<String>) -> std::io::Result<()> {
+    warn!("executing: route add {}", args.join(" "));
+    let output = std::process::Command::new("route")
+        .arg("add")
+        .args(&args)
         .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(new_io_error(format!(
-            "route {op} {family}-ifscope {iface} {dest} {gateway} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+    // `route` can report a routing socket error and still exit with 0.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let exists = stderr.contains("File exists")
+        || String::from_utf8_lossy(&output.stdout).contains("File exists");
+    if output.status.success() && !exists {
+        ADDED.lock().unwrap().push(args);
+        return Ok(());
     }
+    if exists {
+        // It may point at a gateway that is gone (the network changed since
+        // a crashed run added it): make it use the current one.
+        warn!(
+            "route already present, executing: route change {}",
+            args.join(" ")
+        );
+        match std::process::Command::new("route")
+            .arg("change")
+            .args(&args)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => warn!(
+                "route change {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => warn!("route change {} failed: {e}", args.join(" ")),
+        }
+        return Ok(());
+    }
+    Err(new_io_error(format!(
+        "route add {} failed: {stderr}",
+        args.join(" ")
+    )))
 }
 
-fn install(route: &ScopedDefault) -> std::io::Result<()> {
-    if let Some(gateway) = route.v4 {
-        scoped_default_route("add", &route.iface, gateway.into())
-            .map_err(|_| new_io_error("add default route failed"))?;
-    }
-    if let Some(gateway) = route.v6 {
-        scoped_default_route("add", &route.iface, gateway.into())
-            .map_err(|_| new_io_error("add default IPv6 route failed"))?;
-    }
-    Ok(())
-}
-
-fn remove(route: &ScopedDefault) -> std::io::Result<()> {
-    let mut result = Ok(());
-    if let Some(gateway) = route.v4
-        && scoped_default_route("delete", &route.iface, gateway.into()).is_err()
-    {
-        result = Err(new_io_error("delete default IPv4 route failed"));
-    }
-    if let Some(gateway) = route.v6
-        && scoped_default_route("delete", &route.iface, gateway.into()).is_err()
-    {
-        result = Err(new_io_error("delete default IPv6 route failed"));
-    }
-    result
-}
-
-fn current_scoped_default(
-    iface: &OutboundInterface,
-) -> std::io::Result<ScopedDefault> {
-    let (v4, v6) = get_default_gateway()?;
-    Ok(ScopedDefault {
-        iface: iface.name.clone(),
-        v4,
-        v6,
-    })
-}
-
-/// it seems to be fine to add the default route multiple times
+/// Add a default route scoped to the outbound interface, so that traffic
+/// bound to it bypasses the TUN routes.
 pub fn maybe_add_default_route() -> std::io::Result<()> {
     let default_interface =
         get_outbound_interface().ok_or(new_io_error("get default interface"))?;
-    let route = current_scoped_default(&default_interface)?;
-    install(&route)?;
-    let found_v4 = route.v4.is_some();
-    *INSTALLED.lock().unwrap() = Some(route);
+    let (gateway_v4, _) = add_scoped_defaults(&default_interface.name)?;
 
-    if found_v4 {
-        Ok(())
-    } else {
+    if gateway_v4.is_none() {
         Err(new_io_error(
             "cant set default route, default gateway not found",
         ))
+    } else {
+        Ok(())
     }
 }
 
-/// Points the scoped default route at `iface` and the current gateways
-/// again, after the network changed. Does nothing unless
-/// [`maybe_add_default_route`] installed one.
+fn add_scoped_defaults(
+    iface: &str,
+) -> std::io::Result<(Option<Ipv4Addr>, Option<std::net::Ipv6Addr>)> {
+    let (gateway_v4, gateway_v6) = get_default_gateway()?;
+
+    if let Some(gateway) = gateway_v4 {
+        add_scoped_default(vec![
+            "-ifscope".into(),
+            iface.to_owned(),
+            "0/0".into(),
+            gateway.to_string(),
+        ])?;
+    }
+
+    if let Some(gateway) = gateway_v6 {
+        add_scoped_default(vec![
+            "-inet6".into(),
+            "-ifscope".into(),
+            iface.to_owned(),
+            "::/0".into(),
+            gateway.to_string(),
+        ])?;
+    }
+
+    Ok((gateway_v4, gateway_v6))
+}
+
+/// Point the scoped default route at `iface` and the current gateway again,
+/// after the network changed. The routes added before are deleted first; the
+/// kernel may already have dropped them with the address they used.
 pub fn repair_default_route(iface: &OutboundInterface) -> std::io::Result<()> {
-    let mut installed = INSTALLED.lock().unwrap();
-    let Some(previous) = installed.clone() else {
-        return Ok(());
-    };
-    let route = current_scoped_default(iface)?;
-    if route.v4.is_none() && route.v6.is_none() {
-        return Err(new_io_error("default gateway not found"));
+    for args in std::mem::take(&mut *ADDED.lock().unwrap()) {
+        warn!("executing: route delete {}", args.join(" "));
+        let _ = std::process::Command::new("route")
+            .arg("delete")
+            .args(&args)
+            .output();
     }
-    // The kernel may have dropped the old route with the address it used, so
-    // a failed delete is expected.
-    let _ = remove(&previous);
-    let result = install(&route);
-    *installed = Some(route);
-    result
+    match add_scoped_defaults(&iface.name)? {
+        (None, None) => Err(new_io_error("default gateway not found")),
+        _ => Ok(()),
+    }
 }
 
-/// failing to delete the default route won't cause route failure
-pub fn maybe_routes_clean_up(cfg: &TunConfig) -> std::io::Result<()> {
-    if !cfg.route_all {
-        return Ok(());
-    }
-
-    let route = match INSTALLED.lock().unwrap().take() {
-        Some(route) => route,
-        None => {
-            let default_interface = get_outbound_interface()
-                .ok_or(new_io_error("get default interface"))?;
-            current_scoped_default(&default_interface)?
+/// Delete the scoped default routes [`maybe_add_default_route`] added. The
+/// routes through the TUN interface go away with it.
+pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
+    let added = std::mem::take(&mut *ADDED.lock().unwrap());
+    let mut result = Ok(());
+    for args in added {
+        warn!("executing: route delete {}", args.join(" "));
+        let output = std::process::Command::new("route")
+            .arg("delete")
+            .args(&args)
+            .output()?;
+        if !output.status.success() {
+            result = Err(new_io_error(format!(
+                "route delete {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )));
         }
-    };
-    if route.v4.is_none() && route.v6.is_none() {
-        return Err(new_io_error(
-            "cant delete default route, default gateway not found",
-        ));
     }
-    remove(&route)
+    result
 }

@@ -60,7 +60,7 @@ jobs:
         env:
           TAG_NAME: ${{ steps.version.outputs.version }}
         run: |
-          git push https://github.com/Watfaq-legacy/clash-rs.git master
-          git push https://github.com/Watfaq-legacy/clash-rs.git "$TAG_NAME"
+          git push https://github.com/Watfaq/clash-rs.git master
+          git push https://github.com/Watfaq/clash-rs.git "$TAG_NAME"
           git push origin master
           git push origin "$TAG_NAME"

@@ -1,3 +1,5 @@
+#[cfg(any(feature = "tun", test))]
+use crate::session::Network;
 use crate::{
     Error,
     app::{
@@ -18,8 +20,9 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::Arc,
 };
 
 use super::{
@@ -119,6 +122,32 @@ pub struct Profile {
     // store_fake_ip: bool,
 }
 
+#[derive(Default, Clone, Debug)]
+pub enum TunDnsHijack {
+    #[default]
+    Disabled,
+    Udp53,
+    Destinations(Arc<[SocketAddr]>),
+}
+
+impl TunDnsHijack {
+    pub(crate) fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[cfg(any(feature = "tun", test))]
+    pub(crate) fn matches(&self, destination: SocketAddr, network: Network) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Udp53 => network == Network::Udp && destination.port() == 53,
+            Self::Destinations(targets) => targets.iter().any(|target| {
+                target.port() == destination.port()
+                    && (target.ip().is_unspecified() || *target == destination)
+            }),
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub enable: bool,
@@ -132,7 +161,9 @@ pub struct TunConfig {
     pub so_mark: Option<SocketMark>,
     pub route_table: u32,
     pub auto_detect_interface: Option<bool>,
+    /// Enable the existing platform DNS setup for this TUN device.
     pub dns_hijack: bool,
+    pub dns_interception: TunDnsHijack,
 }
 
 #[derive(Serialize, Clone, Debug, Copy, PartialEq, Hash, Eq)]

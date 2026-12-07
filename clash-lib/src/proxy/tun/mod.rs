@@ -1,5 +1,6 @@
 mod datagram;
 mod device;
+mod dns;
 mod network_watch;
 pub(crate) use device::validate_device_id;
 mod routes;

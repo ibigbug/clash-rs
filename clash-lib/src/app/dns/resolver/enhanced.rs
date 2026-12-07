@@ -329,7 +329,11 @@ impl EnhancedResolver {
                         } else {
                             Box::new(InMemStore::new(1000))
                         };
-                        RwLock::new(Pool::new(net, cache))
+                        let pool = Pool::new(net, cache);
+                        RwLock::new(match cfg.tun_broadcast {
+                            Some(ip) => pool.with_tun_broadcast(ip),
+                            None => pool,
+                        })
                     };
                     let mut skipped = trie::StringTrie::new();
                     for host in &cfg.fake_ip_filter {

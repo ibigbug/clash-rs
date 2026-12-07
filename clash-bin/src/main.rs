@@ -308,6 +308,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    clash::handle_sigterm();
     clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),
@@ -321,6 +322,7 @@ fn main() -> anyhow::Result<()> {
             #[cfg(windows)]
             controller_pipe_sddl: pipe_sddl_override(cli.controller_pipe_sddl),
             compatibility: cli.compatibility,
+            standalone: true,
         },
     )
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;

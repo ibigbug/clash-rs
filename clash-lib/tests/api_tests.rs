@@ -1144,6 +1144,26 @@ async fn test_version_endpoint() {
     );
 }
 
+/// An embedded instance must not restart or replace the host executable.
+#[tokio::test(flavor = "current_thread")]
+async fn test_restart_and_upgrade_unavailable_when_embedded() {
+    let (_clash, api_port) = start_unique_client();
+
+    for path in ["/restart", "/upgrade"] {
+        let url = format!("http://127.0.0.1:{api_port}{path}");
+        let req = hyper::Request::builder()
+            .uri(&url)
+            .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+            .method(http::method::Method::POST)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("Failed to build request");
+        let response = send_http_request(url.parse().unwrap(), req)
+            .await
+            .expect("Failed to send request");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_memory_endpoint() {
     let (_clash, api_port) = start_unique_client();

@@ -39,6 +39,11 @@ Shared profiles can set `tun.stack` to `system`, `gvisor`, `mixed`, or `mips`.
 ClashRS uses its native smoltcp stack for all four values. An unrecognized
 value fails configuration parsing.
 
+When TUN is enabled and the profile sets `tun.stack`, ClashRS uses the
+reserved first host of `dns.fake-ip-range` with a `/30` prefix as the IPv4
+gateway. An explicit `tun.gateway` takes precedence. If the IPv4 pool is empty
+or the profile omits `tun.stack`, the default gateway is `198.18.0.1/24`.
+
 ## TUN routes
 
 Use `tun.route-address` to select destination prefixes and
@@ -61,9 +66,10 @@ includes all IPv6 addresses when `gateway-v6` is set. ClashRS adds any native
 
 With empty lists, `auto-route: true` uses full routing. On Linux, the bypass
 mark comes from `tun.so-mark`, then `routing-mark`, and finally the
-`tun.route-table` number (default `2468`). On Windows, when `dns-hijack` is
-enabled and the selected routes cover all IPv4 addresses, ClashRS sets DNS on
-the TUN adapter.
+`tun.route-table` number (default `2468`). On Windows, when the selected routes cover all IPv4 addresses,
+ClashRS sets the TUN adapter DNS to a matching UDP port 53 server only if
+Windows routes that address through the TUN. A more specific LAN route can
+bypass interception for an on-link DNS server.
 
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
@@ -79,6 +85,15 @@ waking from sleep or joining another Wi-Fi network. It selects the outbound
 interface again by the same rules and repairs the scoped default route. It
 also reconnects DNS upstreams. With `auto-detect-interface: false` and no
 explicit interface, it does not follow network changes.
+
+## TUN DNS
+
+When TUN and DNS are enabled in a shared TUN profile, ClashRS uses
+`dns.default-nameserver` as the upstream list if `dns.nameserver` is omitted or
+empty. This applies to profiles that set `tun.stack`, `tun.auto-route`, or
+`tun.auto-detect-interface`, or supply a nonempty `tun.route-address` or
+`tun.route-exclude-address` list. Explicit `dns.nameserver` entries take
+precedence.
 
 ## Saved proxy selections
 

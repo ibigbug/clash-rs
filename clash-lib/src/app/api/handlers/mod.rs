@@ -12,6 +12,7 @@ pub mod proxy;
 pub mod restart;
 pub mod rule;
 pub mod traffic;
+pub mod upgrade;
 pub mod user_stats;
 pub mod utils;
 pub mod version;

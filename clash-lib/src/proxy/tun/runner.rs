@@ -11,7 +11,9 @@
 //!
 //! When any loop ends or the runner is cancelled, the runner drops the other
 //! loops, including the UDP forwarding session. Accepted TCP streams run in
-//! separate tasks until their own I/O ends.
+//! separate tasks until their own I/O ends. When the outbound interface
+//! changes, the netstack is rebuilt over the same device and the TCP streams
+//! the old one accepted are closed.
 //!
 //! A disabled runner does nothing. A stopped runner opens and configures the
 //! device before spawning forwarding. Stop signals and joins the task, then
@@ -36,7 +38,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
     },
-    config::config::TunConfig,
+    config::config::{TunConfig, TunDnsHijack},
     proxy::tun::{
         datagram::handle_inbound_datagram,
         device::open_device,
@@ -48,6 +50,8 @@ use crate::{
 
 struct ForwardingTask {
     cancel: CancellationToken,
+    /// The device was created by this process, so closing it removes it.
+    created: bool,
     task: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
@@ -67,12 +71,29 @@ impl TunState {
             }
             state => state,
         };
-        if let Self::Stopping(ForwardingTask { task, .. }) = self {
+        if let Self::Stopping(ForwardingTask { task, created, .. }) = self {
+            #[cfg(windows)]
+            let created = *created;
+            #[cfg(not(windows))]
+            let _ = created;
             if let Err(e) = task.await {
                 error!("TUN task failed: {e}");
             }
             *self = Self::Stopped;
-            if let Err(e) = routes::maybe_routes_clean_up(cfg) {
+            // Route commands block, and may hang.
+            let cfg = cfg.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
+                    error!("failed to clean up routes: {e}");
+                }
+                // Wintun removes the adapter in the background. Opening the
+                // same name before it is gone would reuse the dying adapter.
+                #[cfg(windows)]
+                if created {
+                    super::device::wait_until_removed(&cfg);
+                }
+            });
+            if let Err(e) = cleanup.await {
                 error!("failed to clean up routes: {e}");
             }
         }
@@ -134,7 +155,7 @@ impl TunRunner {
             }
             TunState::Stopped => {}
         }
-        let device = open_device(
+        let (device, created) = open_device(
             &self.cfg,
             #[cfg(unix)]
             &self.retained_fd,
@@ -155,6 +176,9 @@ impl TunRunner {
             self.resolver.clone(),
             self.cfg.route_all,
         ));
+        #[cfg(windows)]
+        let receiving_tun =
+            crate::app::net::ReceivingTun::register(device.if_index()?);
         let runner = run(
             device,
             self.cfg.clone(),
@@ -164,8 +188,17 @@ impl TunRunner {
             self.resolver.clone(),
             cancel.clone(),
         );
+        #[cfg(windows)]
+        let runner = async move {
+            let _receiving_tun = receiving_tun;
+            runner.await
+        };
         let task = tokio::spawn(runner);
-        *state = TunState::Forwarding(ForwardingTask { cancel, task });
+        *state = TunState::Forwarding(ForwardingTask {
+            cancel,
+            created,
+            task,
+        });
         Ok(())
     }
 
@@ -247,9 +280,11 @@ async fn run(
     let closing_device = device.clone();
 
     // The stack is rebuilt over the same device when the outbound interface
-    // changes, so sessions started afterwards bind to the new one.
+    // changes, so sessions started afterwards bind to the new one. TCP
+    // sessions accepted by the old stack end with it.
     let res = loop {
         let iface = default_interface.read().await.clone();
+        let generation = CancellationToken::new();
         let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
         let framed = tun_rs::async_framed::DeviceFramed::new(
             device.clone(),
@@ -266,6 +301,9 @@ async fn run(
                 dispatcher.clone(),
                 iface.clone(),
                 cfg.so_mark,
+                &resolver,
+                &cfg.dns_interception,
+                &generation,
             ) => Some(Err(e)),
             () = handle_inbound_datagram(
                 udp_socket,
@@ -273,7 +311,7 @@ async fn run(
                 resolver.clone(),
                 iface,
                 cfg.so_mark,
-                cfg.dns_hijack,
+                cfg.dns_interception.clone(),
             ) => Some(Err(stopped("UDP handler"))),
             () = network.rebound() => None,
             () = cancellation_token.cancelled() => {
@@ -283,7 +321,10 @@ async fn run(
         };
         match res {
             Some(res) => break res,
-            None => info!("restarting the TUN stack for the new outbound interface"),
+            None => {
+                info!("restarting the TUN stack for the new outbound interface");
+                generation.cancel();
+            }
         }
     };
 
@@ -410,27 +451,56 @@ async fn tun_to_stack(
     stopped("tun -> netstack")
 }
 
-/// Hands every TCP connection the netstack accepts to the dispatcher.
+/// Resolves matched DNS connections and dispatches the remaining streams.
 async fn accept_tcp(
     mut listener: watfaq_netstack::TcpListener,
     dispatcher: Arc<Dispatcher>,
     default_interface: Option<OutboundInterface>,
     so_mark: Option<crate::app::net::SocketMark>,
+    resolver: &ThreadSafeDNSResolver,
+    dns_hijack: &TunDnsHijack,
+    generation: &CancellationToken,
 ) -> Error {
-    while let Some(stream) = listener.next().await {
+    let mut dns_sessions = futures::stream::FuturesUnordered::new();
+    loop {
+        let stream = tokio::select! {
+            next = listener.next() => match next {
+                Some(stream) => stream,
+                None => return stopped("TCP listener"),
+            },
+            _ = dns_sessions.next(), if !dns_sessions.is_empty() => continue,
+        };
         debug!(
             "new tun TCP connection: {} -> {}",
             stream.local_addr(),
             stream.remote_addr()
         );
-        tokio::spawn(handle_inbound_stream(
+        if dns_hijack.matches(stream.remote_addr(), crate::session::Network::Tcp) {
+            if dns_sessions.len() < super::dns::MAX_TCP_SESSIONS {
+                dns_sessions.push(async move {
+                    if let Err(e) = super::dns::serve_tcp(stream, resolver).await {
+                        debug!("TUN TCP DNS session ended: {e}");
+                    }
+                });
+            }
+            continue;
+        }
+        let session = handle_inbound_stream(
             stream,
             dispatcher.clone(),
             default_interface.clone(),
             so_mark,
-        ));
+        );
+        let generation = generation.clone();
+        tokio::spawn(async move {
+            // The stack that accepted the stream is gone once its generation
+            // ends, so the stream could never make progress again.
+            tokio::select! {
+                () = session => {}
+                () = generation.cancelled() => {}
+            }
+        });
     }
-    stopped("TCP listener")
 }
 
 /// Drive a sink operation (readiness or flush) past TUN backpressure.
@@ -489,6 +559,7 @@ async fn finished_tun_task_is_reopened() {
     }
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: CancellationToken::new(),
+        created: false,
         task,
     });
     assert!(
@@ -510,6 +581,7 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
     });
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: cancel.clone(),
+        created: false,
         task,
     });
 
