@@ -91,7 +91,9 @@ where
             Ok(meta) => {
                 let content = fs::read(&vehicle_path)?;
                 is_local = true;
-                inner.updated_at = meta.modified()?;
+                // Clamp future mtimes: `updated_at()` converts to chrono,
+                // which panics on far-future times (possible on tmpfs).
+                inner.updated_at = meta.modified()?.min(SystemTime::now());
                 // A cache file dated in the future (no RTC before NTP sync,
                 // or a file copied from another machine) makes
                 // `duration_since` fail. Treat it as fresh: the regular
@@ -137,7 +139,13 @@ where
         if !self.ticker_interval.is_zero() {
             self.pull_loop(
                 immediately_update,
-                tokio::time::interval(self.ticker_interval),
+                // The first tick of `interval` fires immediately, which
+                // would refresh right away and race the caller installing
+                // the items we return. Start one interval from now.
+                tokio::time::interval_at(
+                    tokio::time::Instant::now() + self.ticker_interval,
+                    self.ticker_interval,
+                ),
             )
             .await;
         }

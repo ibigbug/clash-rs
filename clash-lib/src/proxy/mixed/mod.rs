@@ -15,6 +15,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 /// How long a new mixed-port connection may stay silent before we give up
 /// trying to tell SOCKS5 from HTTP.
 const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on connections still waiting for their first byte, so silent
+/// connections can't pile up and exhaust file descriptors.
+const MAX_PENDING_SNIFFS: usize = 1024;
 use tracing::{debug, warn};
 
 pub struct MixedInbound {
@@ -61,6 +64,7 @@ impl InboundHandlerTrait for MixedInbound {
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
         let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         loop {
             let (socket, _) = match listener.accept().await {
@@ -98,6 +102,15 @@ impl InboundHandlerTrait for MixedInbound {
                 continue;
             }
 
+            let Ok(sniff_permit) = sniff_slots.clone().try_acquire_owned() else {
+                warn!(
+                    "mixed listener {}: too many connections waiting to send data, \
+                     dropping {}",
+                    self.addr, src_addr
+                );
+                continue;
+            };
+
             let dispatcher = self.dispatcher.clone();
             let authenticator = self.authenticator.clone();
             let fw_mark = self.fw_mark;
@@ -132,6 +145,7 @@ impl InboundHandlerTrait for MixedInbound {
                         return;
                     }
                 };
+                drop(sniff_permit);
                 if n != 1 {
                     warn!("failed to peek socket on mixed listener {}", listen_addr);
                     return;
