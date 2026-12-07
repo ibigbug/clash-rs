@@ -298,13 +298,17 @@ fn main() -> anyhow::Result<()> {
     let config = parse_config()
         .inspect_err(|err| eprintln!("Failed to parse configuration: {err}"))?;
 
+    let mut launch_dir = None;
     if cli.compatibility {
         println!(
             "Compatibility mode enabled. This may cause some issues, but it is \
              recommended to enable this if you are using clash verge."
         );
         if cli.directory.is_some() {
-            clash::change_working_dir(&directory)?;
+            // A restart returns to the launch directory, as relative
+            // command-line arguments refer to it.
+            launch_dir = std::env::current_dir().ok();
+            std::env::set_current_dir(&directory)?;
         }
     }
 
@@ -323,6 +327,7 @@ fn main() -> anyhow::Result<()> {
             compatibility: cli.compatibility,
             standalone: true,
             handle_sigterm: true,
+            launch_dir,
         },
     )
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;

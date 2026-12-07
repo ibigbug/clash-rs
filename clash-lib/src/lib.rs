@@ -104,6 +104,10 @@ pub struct StartupOverrides {
     /// default: a host process embedding the library may rely on the default
     /// action of SIGTERM, which handling it replaces for the whole process.
     pub handle_sigterm: bool,
+    /// Directory the process was launched from, when it has since changed its
+    /// working directory. A restart returns there, as relative command-line
+    /// arguments refer to it.
+    pub launch_dir: Option<PathBuf>,
 }
 
 impl StartupOverrides {
@@ -199,8 +203,6 @@ pub struct GlobalState {
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
 }
-
-pub use app::process::change_working_dir;
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
     start_scaffold_with_overrides(opts, StartupOverrides::default())
@@ -409,7 +411,10 @@ async fn start_with_overrides(
     components.apply_runtime_settings().await;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
-    let process = app::process::ProcessControl::new(overrides.standalone);
+    let process = app::process::ProcessControl::new(
+        overrides.standalone,
+        overrides.launch_dir.clone(),
+    );
     let handle_sigterm = overrides.handle_sigterm;
 
     let global_state = Arc::new(Mutex::new(GlobalState {
@@ -643,7 +648,7 @@ async fn start_with_overrides(
         };
     }
     if restarting {
-        let e = app::process::exec_self();
+        let e = process.exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
     }
@@ -1329,6 +1334,7 @@ mod tests {
             compatibility: true,
             standalone: false,
             handle_sigterm: false,
+            launch_dir: None,
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");

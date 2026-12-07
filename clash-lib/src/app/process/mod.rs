@@ -1,10 +1,22 @@
-//! Control over the clash-rs process itself: restarting it, replacing its
-//! executable, and where it was launched from.
+//! Control over the clash-rs process itself: restarting it and replacing its
+//! executable.
 
-mod exec;
+#[cfg(not(any(unix, windows)))]
+mod other;
+#[cfg(not(any(unix, windows)))]
+use other::exec;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::exec;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::exec;
 
 use std::{
-    path::{Path, PathBuf},
+    io,
+    path::PathBuf,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -15,8 +27,7 @@ use std::{
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 #[cfg(windows)]
-pub(crate) use exec::wait_for_previous_process;
-pub(crate) use exec::{exec_self, executable};
+pub(crate) use windows::wait_for_previous_process;
 
 /// How long a scheduled restart waits, so that the API response that asked
 /// for it reaches the client.
@@ -28,6 +39,10 @@ pub(crate) struct ProcessControl {
     /// that embeds the library. Only then may it restart or replace its
     /// executable.
     standalone: bool,
+    /// Directory the process was launched from, if it has since moved
+    /// elsewhere. A restart returns there, as relative command-line arguments
+    /// refer to it.
+    launch_dir: Option<PathBuf>,
     /// Asks the main loop to shut down and start the process again.
     restart: Notify,
     restart_pending: AtomicBool,
@@ -40,9 +55,10 @@ pub(crate) struct ProcessControl {
 }
 
 impl ProcessControl {
-    pub(crate) fn new(standalone: bool) -> Arc<Self> {
+    pub(crate) fn new(standalone: bool, launch_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             standalone,
+            launch_dir,
             restart: Notify::new(),
             restart_pending: AtomicBool::new(false),
             executable: Arc::new(Mutex::new(())),
@@ -65,7 +81,7 @@ impl ProcessControl {
     }
 
     /// Have the main loop shut down (which removes the TUN routes) and start
-    /// the process again with [`exec_self`], after [`RESTART_DELAY`]. A
+    /// the process again with [`Self::exec_self`], after [`RESTART_DELAY`]. A
     /// restart that is already pending covers this request too.
     pub(crate) fn schedule_restart(self: &Arc<Self>) {
         if self.restart_pending.swap(true, Ordering::SeqCst) {
@@ -90,21 +106,36 @@ impl ProcessControl {
     pub(crate) fn mark_upgrade_installed(&self) {
         self.upgrade_installed.store(true, Ordering::SeqCst);
     }
+
+    /// Replace the current process with a new instance of the same
+    /// executable, with the same arguments and environment, started in the
+    /// launch directory. Only returns if that failed.
+    pub(crate) fn exec_self(&self) -> io::Error {
+        let path = match executable() {
+            Ok(path) => path,
+            Err(e) => return e,
+        };
+        tracing::info!("restarting {}", path.display());
+        let mut command = std::process::Command::new(path);
+        command.args(std::env::args_os().skip(1));
+        // The launch directory can be gone or inaccessible by now, which does
+        // not matter if the arguments are all absolute.
+        exec(command, self.launch_dir.as_deref())
+    }
 }
 
-/// Directory the process was launched from, if it has since moved elsewhere.
-/// Process-wide, like the working directory itself.
-static LAUNCH_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// Change the working directory of the process. A restart returns to the
-/// original one, as relative command-line arguments refer to it.
-pub fn change_working_dir(dir: &Path) -> std::io::Result<()> {
-    let launch_dir = std::env::current_dir();
-    std::env::set_current_dir(dir)?;
-    if let Ok(launch_dir) = launch_dir {
-        LAUNCH_DIR.get_or_init(|| launch_dir);
+/// Path of the running binary, remembered from the first call. After an upgrade
+/// replaces the binary, Linux would report the old one as deleted.
+pub(crate) fn executable() -> io::Result<PathBuf> {
+    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(exec) = EXECUTABLE.get() {
+        return Ok(exec.clone());
     }
-    Ok(())
+    let exec = std::env::current_exe()?;
+    // macOS reports a symlink as is; upgrades must replace its target.
+    #[cfg(unix)]
+    let exec = exec.canonicalize().unwrap_or(exec);
+    Ok(EXECUTABLE.get_or_init(|| exec).clone())
 }
 
 #[cfg(test)]
@@ -113,7 +144,7 @@ mod tests {
 
     #[test]
     fn executable_lock_is_exclusive() {
-        let control = ProcessControl::new(true);
+        let control = ProcessControl::new(true, None);
         let guard = control.try_lock_executable().unwrap();
         assert!(control.try_lock_executable().is_none());
         drop(guard);
@@ -122,7 +153,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn restart_is_scheduled_once() {
-        let control = ProcessControl::new(true);
+        let control = ProcessControl::new(true, None);
         assert!(!control.restart_pending());
         control.schedule_restart();
         control.schedule_restart();
