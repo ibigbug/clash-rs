@@ -302,7 +302,12 @@ impl Config {
         );
 
         for (host, ip_str) in hosts_mapping.iter() {
-            let ip = ip_str.parse::<IpAddr>()?;
+            // Skip a bad entry instead of failing: the caller drops the
+            // whole table on error, `localhost` included.
+            let Ok(ip) = ip_str.parse::<IpAddr>() else {
+                warn!("ignoring invalid hosts entry {host}: {ip_str}");
+                continue;
+            };
             tree.insert(&super::normalize_domain(host), Arc::new(ip));
         }
 
@@ -822,6 +827,18 @@ mod tests {
         )]))
         .unwrap();
         assert!(hosts.search("myhost.lan").is_some());
+    }
+
+    #[test]
+    fn bad_hosts_entry_keeps_the_rest() {
+        let hosts = Config::parse_hosts(&HashMap::from([
+            ("good.lan".to_owned(), "192.168.1.2".to_owned()),
+            ("bad.lan".to_owned(), "not-an-ip".to_owned()),
+        ]))
+        .unwrap();
+        assert!(hosts.search("good.lan").is_some());
+        assert!(hosts.search("localhost").is_some());
+        assert!(hosts.search("bad.lan").is_none());
     }
 
     #[test]
