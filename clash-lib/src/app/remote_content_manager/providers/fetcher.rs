@@ -94,10 +94,12 @@ where
                 inner.updated_at = meta.modified()?;
                 // A cache file dated in the future (no RTC before NTP sync,
                 // or a file copied from another machine) makes
-                // `duration_since` fail; treat that as stale.
+                // `duration_since` fail. Treat it as fresh: the regular
+                // update interval refreshes it, and we avoid racing an
+                // immediate refresh against the caller installing the cache.
                 immediately_update = SystemTime::now()
                     .duration_since(inner.updated_at)
-                    .map_or(true, |age| age > self.interval);
+                    .is_ok_and(|age| age > self.interval);
                 content
             }
             Err(_) => self.vehicle.read().await?,

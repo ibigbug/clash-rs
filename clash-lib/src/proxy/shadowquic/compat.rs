@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    task::{Poll, ready},
+};
 
 use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream};
@@ -61,13 +64,22 @@ impl Stream for UdpSessionWrapper {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.r.poll_recv(cx).map(|x| {
-            x.map(|x| UdpPacket {
-                data: x.0.into(),
-                src_addr: to_clash_socks_addr(x.1),
+        loop {
+            let Some((data, addr)) = ready!(self.r.poll_recv(cx)) else {
+                return Poll::Ready(None);
+            };
+            let Some(src_addr) = to_clash_socks_addr(addr) else {
+                tracing::warn!(
+                    "shadowquic: dropping udp packet with invalid source domain"
+                );
+                continue;
+            };
+            return Poll::Ready(Some(UdpPacket {
+                data: data.into(),
+                src_addr,
                 dst_addr: self.src_addr.clone(),
                 inbound_user: None,
-            })
-        })
+            }));
+        }
     }
 }

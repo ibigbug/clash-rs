@@ -285,6 +285,10 @@ impl DeviceManager {
             tokio::select! {
                 Some(socket) = socket_notifier_receiver.recv() => {
                     trace!("got new socket, notifying to poll sockets");
+                    // Poll right away even if the new socket is rejected
+                    // below, so a stream of rejected connections can't keep
+                    // pushing back timers for the existing ones.
+                    next_poll = None;
 
                     match socket {
                         Socket::Tcp(mut socket, remote, sender, mut receiver) => {

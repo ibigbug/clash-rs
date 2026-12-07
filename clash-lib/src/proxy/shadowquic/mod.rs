@@ -296,8 +296,10 @@ fn to_sq_socks_addr(x: SocksAddr) -> SQAddr {
         SocksAddr::Domain(host, port) => SQAddr::from_domain(host, port),
     }
 }
-fn to_clash_socks_addr(x: SQAddr) -> SocksAddr {
-    match x.addr {
+/// Returns `None` for a domain that isn't valid UTF-8; rewriting it lossily
+/// would hand the client a different name than the peer sent.
+fn to_clash_socks_addr(x: SQAddr) -> Option<SocksAddr> {
+    Some(match x.addr {
         shadowquic::msgs::socks5::AddrOrDomain::V4(ip) => {
             SocksAddr::Ip(SocketAddr::new(ip.into(), x.port))
         }
@@ -305,13 +307,10 @@ fn to_clash_socks_addr(x: SQAddr) -> SocksAddr {
             SocksAddr::Ip(SocketAddr::new(ip.into(), x.port))
         }
         shadowquic::msgs::socks5::AddrOrDomain::Domain(domain) => {
-            // The domain bytes come from the peer and need not be UTF-8.
-            SocksAddr::Domain(
-                String::from_utf8_lossy(&domain.contents).into_owned(),
-                x.port,
-            )
+            SocksAddr::try_from((String::from_utf8(domain.contents).ok()?, x.port))
+                .ok()?
         }
-    }
+    })
 }
 
 #[cfg(all(test, target_os = "android"))]
