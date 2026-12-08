@@ -19,7 +19,7 @@ authors = ["https://github.com/Watfaq/clash-rs/graphs/contributors"]
 homepage = "https://github.com/watfaq/clash-rs"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 codegen-units = 1
 lto = "fat"
 strip = "symbols"
