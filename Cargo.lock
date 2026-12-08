@@ -1377,6 +1377,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "russh",
  "rust-embed",
  "rustls",
