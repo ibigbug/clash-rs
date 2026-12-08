@@ -87,9 +87,13 @@ impl OffloadSocket {
         });
         let sender_inner = inner.clone();
         let sender_shared = shared.clone();
+        // The inner socket may need a Tokio context on this thread too, e.g.
+        // the port-hopping socket binds new sockets when it hops.
+        let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name("quic-send".into())
             .spawn(move || {
+                let _runtime = runtime.enter();
                 futures::executor::block_on(send_loop(
                     sender_inner,
                     rx,
@@ -195,10 +199,19 @@ impl AsyncUdpSocket for OffloadSocket {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         match self.tx.try_reserve() {
             Ok(permit) => {
+                let Some(jobs) =
+                    self.deferral.take(transmit.contents, transmit.segment_size)
+                else {
+                    // A short-header datagram without its deferred
+                    // protection: never put it on the wire.
+                    tracing::warn!(
+                        "dropping QUIC transmit with unmatched 1-RTT packet"
+                    );
+                    return Ok(());
+                };
                 let mut contents =
                     self.shared.pool.lock().unwrap().pop().unwrap_or_default();
                 contents.extend_from_slice(transmit.contents);
-                let jobs = self.deferral.take(transmit.contents);
                 permit.send(OwnedTransmit {
                     destination: transmit.destination,
                     ecn: transmit.ecn,

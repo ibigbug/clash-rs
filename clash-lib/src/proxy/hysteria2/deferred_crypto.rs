@@ -6,13 +6,19 @@
 //! that task at multi-Gbit rates.
 //!
 //! The wrappers here hand quinn 1-RTT keys whose `encrypt` only records what
-//! to do, tagged with the packet's address in quinn's send buffer. quinn then
-//! passes that same buffer to `OffloadSocket::try_send`, which claims the
-//! records whose address falls inside the transmit; the sender thread applies
-//! packet and header protection to its own copy right before `sendmsg`. quinn
-//! never reads a packet back after protecting it (`PartialEncode::finish` is
-//! its last touch), so deferring is invisible to it. Initial, Handshake and
-//! 0-RTT packets are protected inline as usual.
+//! to do, plus a copy of the packet's header. quinn then passes the transmit
+//! to `OffloadSocket::try_send`, which claims the records for the packets in
+//! it; the sender thread applies packet and header protection to its own copy
+//! right before `sendmsg`. quinn never reads a packet back after protecting
+//! it (`PartialEncode::finish` is its last touch), so deferring is invisible
+//! to it. Initial, Handshake and 0-RTT packets are protected inline as usual.
+//!
+//! Records are matched by content, not by address: quinn can move its send
+//! buffer (`Vec::reserve`) after finishing the first datagram of a transmit.
+//! A 1-RTT packet has a short header, so it is always the last packet of its
+//! datagram and ends at the datagram's end; its header is still plaintext
+//! (header protection is deferred too) and holds the destination connection
+//! ID and packet number, which identify it.
 
 use std::{
     any::Any,
@@ -29,18 +35,37 @@ use quinn_proto::{
     transport_parameters::TransportParameters,
 };
 
+/// Longest short header: flags, a 20-byte connection ID, a 4-byte number.
+const MAX_SHORT_HEADER: usize = 25;
+
+/// Bound on unclaimed jobs; far above what one poll of quinn produces.
+const MAX_PENDING: usize = 4096;
+
 /// One packet whose protection was deferred.
 pub struct Job {
-    /// Address of the packet in quinn's send buffer when it was encrypted.
+    /// Address of the packet when it was encrypted, used only to pair it
+    /// with the header protection call that immediately follows.
     ptr: usize,
     pn: u64,
     header_len: usize,
     pub len: usize,
+    /// The packet's unprotected header, which identifies it in a transmit.
+    prefix: [u8; MAX_SHORT_HEADER],
     packet_key: Arc<dyn PacketKey>,
     header: Option<(usize, Arc<dyn HeaderKey>)>,
 }
 
 impl Job {
+    fn prefix(&self) -> &[u8] {
+        &self.prefix[..self.header_len.min(MAX_SHORT_HEADER)]
+    }
+
+    /// Whether `datagram` ends with this job's packet.
+    fn ends(&self, datagram: &[u8]) -> bool {
+        datagram.len() >= self.len
+            && datagram[datagram.len() - self.len..].starts_with(self.prefix())
+    }
+
     /// Apply packet then header protection, exactly as quinn would have.
     pub fn apply(&self, packet: &mut [u8]) {
         self.packet_key.encrypt(self.pn, packet, self.header_len);
@@ -57,32 +82,42 @@ pub struct Deferral {
 }
 
 impl Deferral {
-    /// Claim the jobs for the packets inside `contents`, quinn's buffer for
-    /// the transmit about to be sent, as (offset in `contents`, job).
-    pub fn take(&self, contents: &[u8]) -> Vec<(usize, Job)> {
+    /// Claim the jobs for the packets in `contents`, quinn's buffer for the
+    /// transmit about to be sent, as (offset in `contents`, job). Jobs for
+    /// other transmits stay queued.
+    ///
+    /// Returns `None` if a datagram that starts with a short header has no
+    /// job: every 1-RTT packet of this connection is deferred, so that
+    /// packet would go out unprotected. (The endpoint's stateless resets
+    /// also look like that; dropping one is harmless.)
+    pub fn take(
+        &self,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> Option<Vec<(usize, Job)>> {
         let mut jobs = self.jobs.lock().unwrap();
-        if jobs.is_empty() {
-            return Vec::new();
-        }
-        let base = contents.as_ptr() as usize;
-        let len = contents.len();
-        jobs.drain(..)
-            .filter_map(|job| {
-                let offset = job.ptr.wrapping_sub(base);
-                if offset <= len && job.len <= len - offset {
-                    Some((offset, job))
-                } else {
-                    // Every protected packet is sent in the transmit built
-                    // with it, so this cannot happen; never send a packet
-                    // with a stale job applied to the wrong bytes.
-                    tracing::error!(
-                        "deferred QUIC packet outside its transmit; dropped"
-                    );
-                    None
+        let segment = segment_size.unwrap_or(contents.len()).max(1);
+        let mut claimed = Vec::new();
+        for (index, datagram) in contents.chunks(segment).enumerate() {
+            let start = index * segment;
+            match jobs.iter().position(|job| job.ends(datagram)) {
+                Some(i) => {
+                    let job = jobs.swap_remove(i);
+                    claimed.push((start + datagram.len() - job.len, job));
                 }
-            })
-            .collect()
+                None if is_short_header(datagram) => return None,
+                None => {}
+            }
+        }
+        // Keep the remaining jobs in order for their own transmits.
+        jobs.sort_unstable_by_key(|job| job.pn);
+        Some(claimed)
     }
+}
+
+fn is_short_header(datagram: &[u8]) -> bool {
+    // The form and fixed bits are not covered by header protection.
+    datagram.first().is_some_and(|b| b & 0xc0 == 0x40)
 }
 
 struct DeferredPacketKey {
@@ -92,11 +127,25 @@ struct DeferredPacketKey {
 
 impl PacketKey for DeferredPacketKey {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        self.deferral.jobs.lock().unwrap().push(Job {
+        if header_len > MAX_SHORT_HEADER || header_len > buf.len() {
+            // Not a short header; cannot be matched later, so protect now.
+            return self.inner.encrypt(packet, buf, header_len);
+        }
+        let mut prefix = [0; MAX_SHORT_HEADER];
+        prefix[..header_len].copy_from_slice(&buf[..header_len]);
+        let mut jobs = self.deferral.jobs.lock().unwrap();
+        if jobs.len() >= MAX_PENDING {
+            // quinn finished packets it never handed to the socket; their
+            // jobs would otherwise pile up forever.
+            tracing::error!("dropping {} stale deferred QUIC jobs", MAX_PENDING / 2);
+            jobs.drain(..MAX_PENDING / 2);
+        }
+        jobs.push(Job {
             ptr: buf.as_ptr() as usize,
             pn: packet,
             header_len,
             len: buf.len(),
+            prefix,
             packet_key: self.inner.clone(),
             header: None,
         });
@@ -281,5 +330,165 @@ impl crypto::ClientConfig for DeferredClientConfig {
             deferral: self.deferral.clone(),
             key_changes: 0,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inverts the payload; enough to tell protected bytes from plaintext.
+    struct FlipKey;
+
+    impl PacketKey for FlipKey {
+        fn encrypt(&self, _packet: u64, buf: &mut [u8], header_len: usize) {
+            buf[header_len..].iter_mut().for_each(|b| *b = !*b);
+        }
+
+        fn decrypt(
+            &self,
+            _packet: u64,
+            _header: &[u8],
+            _payload: &mut BytesMut,
+        ) -> Result<(), CryptoError> {
+            Ok(())
+        }
+
+        fn tag_len(&self) -> usize {
+            0
+        }
+
+        fn confidentiality_limit(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn integrity_limit(&self) -> u64 {
+            u64::MAX
+        }
+    }
+
+    struct FlagsKey;
+
+    impl HeaderKey for FlagsKey {
+        fn decrypt(&self, _pn_offset: usize, packet: &mut [u8]) {
+            packet[0] ^= 0x1f;
+        }
+
+        fn encrypt(&self, _pn_offset: usize, packet: &mut [u8]) {
+            packet[0] ^= 0x1f;
+        }
+
+        fn sample_size(&self) -> usize {
+            0
+        }
+    }
+
+    fn keys(deferral: &Arc<Deferral>) -> (DeferredPacketKey, DeferredHeaderKey) {
+        (
+            DeferredPacketKey {
+                inner: Arc::new(FlipKey),
+                deferral: deferral.clone(),
+            },
+            DeferredHeaderKey {
+                inner: Arc::new(FlagsKey),
+                deferral: deferral.clone(),
+            },
+        )
+    }
+
+    /// A short-header packet: flags, 8-byte CID, 1-byte number, payload.
+    fn packet(pn: u8, len: usize) -> Vec<u8> {
+        let mut p = vec![0x40, 1, 2, 3, 4, 5, 6, 7, 8, pn];
+        p.resize(len, pn ^ 0x55);
+        p
+    }
+
+    /// Run quinn's two protection calls on `buf`, deferred.
+    fn protect(deferral: &Arc<Deferral>, pn: u8, buf: &mut [u8]) {
+        let (packet_key, header_key) = keys(deferral);
+        packet_key.encrypt(pn.into(), buf, 10);
+        header_key.encrypt(9, buf);
+    }
+
+    fn expected(pn: u8, len: usize) -> Vec<u8> {
+        let mut p = packet(pn, len);
+        FlipKey.encrypt(pn.into(), &mut p, 10);
+        FlagsKey.encrypt(9, &mut p);
+        p
+    }
+
+    fn apply(contents: &mut [u8], jobs: Vec<(usize, Job)>) {
+        for (offset, job) in jobs {
+            job.apply(&mut contents[offset..offset + job.len]);
+        }
+    }
+
+    #[test]
+    fn protection_is_deferred_and_applied_after_buffer_moves() {
+        let deferral = Arc::new(Deferral::default());
+        let mut buf = packet(7, 40);
+        protect(&deferral, 7, &mut buf);
+        assert_eq!(buf, packet(7, 40), "nothing applied inline");
+
+        // quinn reallocated its buffer before handing it to the socket.
+        let mut moved = buf.clone();
+        drop(buf);
+        let jobs = deferral.take(&moved, None).unwrap();
+        assert_eq!(jobs.len(), 1);
+        apply(&mut moved, jobs);
+        assert_eq!(moved, expected(7, 40));
+        assert!(deferral.jobs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn other_transmits_leave_jobs_queued() {
+        let deferral = Arc::new(Deferral::default());
+        let mut buf = packet(1, 30);
+        protect(&deferral, 1, &mut buf);
+
+        // A long-header packet, e.g. a handshake retransmit.
+        let long = [0xc0; 50];
+        assert!(deferral.take(&long, None).unwrap().is_empty());
+        assert_eq!(deferral.jobs.lock().unwrap().len(), 1);
+
+        // A short-header datagram with no job is refused, not sent bare.
+        let mut reset = vec![0x41; 30];
+        reset[29] = 0;
+        assert!(deferral.take(&reset, None).is_none());
+        assert_eq!(deferral.jobs.lock().unwrap().len(), 1);
+
+        let mut contents = buf.clone();
+        let jobs = deferral.take(&contents, None).unwrap();
+        apply(&mut contents, jobs);
+        assert_eq!(contents, expected(1, 30));
+    }
+
+    #[test]
+    fn gso_batches_map_each_segment() {
+        let deferral = Arc::new(Deferral::default());
+        // Two full segments and a short last one; the first is coalesced
+        // behind a long-header packet.
+        let segment = 64;
+        let mut contents = Vec::new();
+        contents.extend_from_slice(&[0xe0; 20]);
+        let mut first = packet(1, segment - 20);
+        protect(&deferral, 1, &mut first);
+        contents.extend_from_slice(&first);
+        let mut second = packet(2, segment);
+        protect(&deferral, 2, &mut second);
+        contents.extend_from_slice(&second);
+        let mut third = packet(3, 30);
+        protect(&deferral, 3, &mut third);
+        contents.extend_from_slice(&third);
+
+        let jobs = deferral.take(&contents, Some(segment)).unwrap();
+        let mut offsets: Vec<_> = jobs.iter().map(|(o, _)| *o).collect();
+        offsets.sort();
+        assert_eq!(offsets, [20, segment, 2 * segment]);
+        apply(&mut contents, jobs);
+        assert_eq!(contents[..20], [0xe0; 20]);
+        assert_eq!(contents[20..segment], expected(1, segment - 20));
+        assert_eq!(contents[segment..2 * segment], expected(2, segment));
+        assert_eq!(contents[2 * segment..], expected(3, 30));
     }
 }
