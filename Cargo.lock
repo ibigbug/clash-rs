@@ -1622,7 +1622,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.0",
  "proptest",
  "serde_core",
 ]
@@ -4329,7 +4329,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6790,7 +6790,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -7055,7 +7055,7 @@ dependencies = [
  "libc",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9231,8 +9231,9 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tailscale"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6597dc371f38fbe9654bb16664b3a978059dd9e351f6757567456f09e28f3d5"
 dependencies = [
  "rand 0.10.4",
  "serde",
@@ -10949,8 +10950,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "ts_array256"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17b34384c3526054bbe85f775261e5af9ccc28377d9f356b6ee4e7a7f1b05398"
 dependencies = [
  "heapless",
  "smallvec",
@@ -10960,8 +10962,9 @@ dependencies = [
 
 [[package]]
 name = "ts_bart"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f20892156a7fa33044e59d2991bada3aa613559f8ad882e8c81df717d865971"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -10973,8 +10976,9 @@ dependencies = [
 
 [[package]]
 name = "ts_bart_packetfilter"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007792f88dca34ff122a6b63cb4895e9d9cf21f9a4ffbc51d14e8fb62323a3c3"
 dependencies = [
  "hashbrown 0.17.1",
  "smallvec",
@@ -10987,8 +10991,9 @@ dependencies = [
 
 [[package]]
 name = "ts_bitset"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6f383953d2c48e0d58207f7a99dd9da2cfe1491b2f02455fac01d2e10d717a1"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -10996,16 +11001,18 @@ dependencies = [
 
 [[package]]
 name = "ts_capabilityversion"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f86f12130a22a0c732744c0e599aa4e29e806c70b5f11f42b5a54ce0229bc4a"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ts_control"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6ebf4cf0ac62692a42ccba460c8ea6d1d065bb3a4e0844ee7236be9d785e1d9"
 dependencies = [
  "bytes",
  "chrono",
@@ -11038,8 +11045,9 @@ dependencies = [
 
 [[package]]
 name = "ts_control_noise"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a4dbbf162efe5c95070c9801bf34cf3012899c7a81b8b08fb66ef98dc742116"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -11060,8 +11068,9 @@ dependencies = [
 
 [[package]]
 name = "ts_control_serde"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d0848bfb7b3170669da0501480955777f26270ffde86361ec4b4235ad9a4644"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -11079,8 +11088,9 @@ dependencies = [
 
 [[package]]
 name = "ts_dataplane"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6659e791fc463dbc2d956032da664ac89f4c52ace920e963b6c2b3147b004c5"
 dependencies = [
  "bitrs",
  "bytes",
@@ -11099,8 +11109,9 @@ dependencies = [
 
 [[package]]
 name = "ts_derp"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ef7ce500f38225c92634a803ccf2aa4e9e506a66cb71c7d7eabeca752d7c5b0"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -11125,8 +11136,9 @@ dependencies = [
 
 [[package]]
 name = "ts_disco_protocol"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "634b22fbbb487e88ca1ebdf391b4e8b70d1cbc4e6f6be8d24114c7c8eb6d86cd"
 dependencies = [
  "aead 0.5.2",
  "crypto_box",
@@ -11140,8 +11152,9 @@ dependencies = [
 
 [[package]]
 name = "ts_dynbitset"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e55fd2ba40b61580a3b8ec7102bcba5499d7f17680b74c0f916ae66cc59efb3"
 dependencies = [
  "smallvec",
  "ts_bitset",
@@ -11149,8 +11162,9 @@ dependencies = [
 
 [[package]]
 name = "ts_http_util"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8f30d0a560b6f2b775f48950fa3047670aaf740bc58d0e5240cf6fdfa732b5d"
 dependencies = [
  "bytes",
  "futures",
@@ -11169,8 +11183,9 @@ dependencies = [
 
 [[package]]
 name = "ts_keys"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67482bd2bb68bb2717cc97e17fa79e6227b25fc3192b9cca44a8499da68e458c"
 dependencies = [
  "crypto_box",
  "serde",
@@ -11182,8 +11197,9 @@ dependencies = [
 
 [[package]]
 name = "ts_netcheck"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a57f38b0e0dff5062eb88c06d2f5782716379a5a224a984d17a867d361e751d"
 dependencies = [
  "bytes",
  "stun-rs",
@@ -11198,8 +11214,9 @@ dependencies = [
 
 [[package]]
 name = "ts_netmon"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94ee19d0c5801bb28e4d187e18ecc32af53ac81650abac2e95cd6aadf4e3c8b9"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -11225,8 +11242,9 @@ dependencies = [
 
 [[package]]
 name = "ts_netstack_smoltcp"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6680a0ee790ac59b012a96386855b4a1770ffd80fce1d666bdb7737419025659"
 dependencies = [
  "bytes",
  "flume",
@@ -11240,8 +11258,9 @@ dependencies = [
 
 [[package]]
 name = "ts_nodecapability"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf96856481769140a82bcf80db5edc50dd3fdfddf5f6b5a08c8cfa34565fd08"
 dependencies = [
  "cfg-if",
  "serde",
@@ -11250,8 +11269,9 @@ dependencies = [
 
 [[package]]
 name = "ts_noise"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18a4ec460fa19acf55c3ad17d2e25c120f88c19332c458794e0169f35090cbd0"
 dependencies = [
  "aead 0.5.2",
  "blake2 0.10.6",
@@ -11266,8 +11286,9 @@ dependencies = [
 
 [[package]]
 name = "ts_packet"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1088131a7721e4d83e7cc34602efe0115c2ae51d69f2ca51488eb9627e83b610"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -11278,8 +11299,9 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10b850e1a3cb4c24d5985cc7d31bae7ba1e8ce795f5aee442bd83968d738715e"
 dependencies = [
  "hashbrown 0.17.1",
  "ipnet",
@@ -11289,8 +11311,9 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter_serde"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e1edc931155ca69af8cd5242e3d6b9a12d3c2bc853c77163c0a8b2ab4bc595"
 dependencies = [
  "ipnet",
  "nom 8.0.0",
@@ -11302,8 +11325,9 @@ dependencies = [
 
 [[package]]
 name = "ts_packetfilter_state"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a0e0334eefd39bea292271a2cb57bd07861287addf83479f849ffeea238a9d9"
 dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
@@ -11311,8 +11335,9 @@ dependencies = [
 
 [[package]]
 name = "ts_peercapability"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a5de3fde6ff6d42ff9e818c9c3667aee9cceedae20df7afd740454ade119333"
 dependencies = [
  "serde",
  "url",
@@ -11320,8 +11345,9 @@ dependencies = [
 
 [[package]]
 name = "ts_runtime"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be55057fd4c4561d4615883802892582ab891d7f5989f55fb7a1249eab252df5"
 dependencies = [
  "bytes",
  "futures",
@@ -11361,13 +11387,15 @@ dependencies = [
 
 [[package]]
 name = "ts_time"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aac498de3cbba7c973753385c56bca8f13b20cf3691bf404180da381a369d7c6"
 
 [[package]]
 name = "ts_tls_util"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "861ecdd1d357b92525c1597c1a9901adb95894c6bb6fd3f6b30a00932cbb64c7"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -11378,8 +11406,9 @@ dependencies = [
 
 [[package]]
 name = "ts_transport"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc61276c5ea0d0c9b88f0ef376fca414ca5d7fd56fc409e1d7248b8065c5dbdc"
 dependencies = [
  "dyn-eq",
  "dyn-hash",
@@ -11392,8 +11421,9 @@ dependencies = [
 
 [[package]]
 name = "ts_tunnel"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d62222388b8729806d6a5ebb112b76109e628f447e8c5421fdaba81b765ba7d"
 dependencies = [
  "aead 0.5.2",
  "blake2 0.10.6",
@@ -11410,8 +11440,9 @@ dependencies = [
 
 [[package]]
 name = "ts_util"
-version = "0.6.1"
-source = "git+https://github.com/tailscale/tailscale-rs.git?rev=9f7cec0447#9f7cec0447df4214fe7bd34a8fb8674c2f639978"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d90ad82c354f79528e82ce24d44e25afba880f023402c274ed44bdbf597664fa"
 dependencies = [
  "futures-core",
  "heapless",

@@ -200,7 +200,7 @@ shadowquic = { version = "0.4.13", optional = true, default-features = false, fe
 rustls-jls = { version = "1.3", optional = true, default-features = false }
 
 # experimental
-tailscale = { version = "0.6.1", optional = true }
+tailscale = { version = "0.7.1", optional = true }
 
 # Native AEAD for VMess; the TLS/QUIC stack already pulls in aws-lc-rs.
 aws-lc-rs = { version = "1", default-features = false }
