@@ -9,7 +9,7 @@ default = ["zero_copy", "dashboard"]
 
 # Protos
 shadowsocks = ["dep:shadowsocks", "dep:blake3"]
-tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn"]
+tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
 naive = ["dep:wind-naive", "dep:wind-core"]
 naive-dynamic = ["naive", "wind-naive/dynamic"]
 naive-static = ["naive", "wind-naive/static-link"]
@@ -176,6 +176,7 @@ wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746
 wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", optional = true, default-features = false, features = ["quinn", "aws-lc-rs"] }
 # Keep Wind's Quinn fork separate from the crates.io Quinn used by Hysteria2.
 wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-quinn-proto = { package = "quinn-proto", git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", optional = true, default-features = false }
 
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-aws-lc-rs"] }
 

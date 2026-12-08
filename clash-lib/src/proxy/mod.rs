@@ -51,6 +51,7 @@ mod dns_hijack;
 pub mod anytls;
 pub mod converters;
 pub mod hysteria2;
+mod quic_offload;
 #[cfg(feature = "shadowquic")]
 pub mod shadowquic;
 #[cfg(feature = "shadowsocks")]

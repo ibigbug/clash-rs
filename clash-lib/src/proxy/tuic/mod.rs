@@ -10,7 +10,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use wind_core::AppContext;
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
-    PeerResolver, ReconnectConfig, TuicOutbound, TuicOutboundOpts, UdpSocketFactory,
+    CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound,
+    TuicOutboundOpts, UdpSocketFactory,
 };
 
 use uuid::Uuid;
@@ -25,7 +26,13 @@ use crate::{
         dns::ThreadSafeDNSResolver,
     },
     proxy::{
-        DialWithConnector, tuic::types::ServerAddr, utils::new_udp_socket_blocking,
+        DialWithConnector,
+        quic_offload::{
+            Deferral,
+            wind::{DeferredClientConfig, OffloadSocket},
+        },
+        tuic::types::ServerAddr,
+        utils::new_udp_socket_blocking,
     },
     session::Session,
 };
@@ -266,6 +273,24 @@ impl Handler {
             })
         };
 
+        // Sends and 1-RTT packet protection run on a dedicated thread, so
+        // quinn's connection driver only builds packets (see `quic_offload`).
+        // Wind applies both wrappers to the endpoint it reuses across
+        // reconnects, so they share one deferral.
+        let deferral = Arc::new(Deferral::default());
+        let socket_wrapper: SocketWrapper = {
+            let deferral = deferral.clone();
+            Arc::new(move |socket| {
+                Ok(Box::new(OffloadSocket::new(socket, deferral.clone())?) as _)
+            })
+        };
+        let crypto_wrapper: CryptoWrapper = Arc::new(move |inner| {
+            Arc::new(DeferredClientConfig {
+                inner,
+                deferral: deferral.clone(),
+            })
+        });
+
         let wind_opts = TuicOutboundOpts {
             peer_addr,
             peer_resolver: Some(peer_resolver),
@@ -298,8 +323,8 @@ impl Handler {
             max_idle_time: Some(opts.idle_timeout),
             udp_relay_mode: opts.udp_relay_mode.into(),
             socket_factory: Some(socket_factory),
-            socket_wrapper: None,
-            crypto_wrapper: None,
+            socket_wrapper: Some(socket_wrapper),
+            crypto_wrapper: Some(crypto_wrapper),
         };
 
         let outbound = tokio::time::timeout(

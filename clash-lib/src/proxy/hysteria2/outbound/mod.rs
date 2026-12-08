@@ -16,8 +16,14 @@ use crate::{
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
     proxy::{
         ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse, converters::hysteria2::PortGenerator,
-        datagram::UdpPacket, utils::new_udp_socket,
+        PlainProxyAPIResponse,
+        converters::hysteria2::PortGenerator,
+        datagram::UdpPacket,
+        quic_offload::{
+            Deferral,
+            quinn011::{DeferredClientConfig, OffloadSocket},
+        },
+        utils::new_udp_socket,
     },
     session::{Session, SocksAddr},
 };
@@ -251,12 +257,9 @@ impl Handler {
                 }
             };
         // Sends and 1-RTT packet protection run on a dedicated thread, so the
-        // connection driver only builds packets (see `offload`).
-        let deferral = Arc::new(super::deferred_crypto::Deferral::default());
-        let socket = Arc::new(super::offload::OffloadSocket::new(
-            socket,
-            deferral.clone(),
-        )?);
+        // connection driver only builds packets (see `quic_offload`).
+        let deferral = Arc::new(Deferral::default());
+        let socket = Arc::new(OffloadSocket::new(socket, deferral.clone())?);
         let mut ep = quinn::Endpoint::new_with_abstract_socket(
             self.ep_config.clone(),
             None,
@@ -264,12 +267,10 @@ impl Handler {
             Arc::new(TokioRuntime),
         )?;
 
-        let mut client_config = ClientConfig::new(Arc::new(
-            super::deferred_crypto::DeferredClientConfig {
-                inner: self.quic_config.clone(),
-                deferral,
-            },
-        ));
+        let mut client_config = ClientConfig::new(Arc::new(DeferredClientConfig {
+            inner: self.quic_config.clone(),
+            deferral,
+        }));
         client_config.transport_config(self.transport.clone());
         ep.set_default_client_config(client_config);
 

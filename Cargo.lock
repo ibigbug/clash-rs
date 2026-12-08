@@ -1403,6 +1403,7 @@ dependencies = [
  "quinn 0.11.12",
  "quinn 0.12.0",
  "quinn-proto 0.11.19",
+ "quinn-proto 0.12.0",
  "radix_trie",
  "rand 0.10.4",
  "rand_chacha 0.10.0",

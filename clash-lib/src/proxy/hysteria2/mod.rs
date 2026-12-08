@@ -5,8 +5,6 @@
 mod codec;
 mod congestion;
 mod datagram;
-mod deferred_crypto;
-mod offload;
 mod salamander;
 mod stream;
 mod udp_hop;
