@@ -73,6 +73,7 @@ mod tests {
             inner: Arc::new(RwLock::new(Inner {
                 c: None,
                 bg_handle: None,
+                generation: 0,
             })),
             rebuild_lock: Default::default(),
             cfg: DnsConfig::Udp(addr, None, proxy.clone(), None),
@@ -120,6 +121,21 @@ mod tests {
         client.reset().await;
         let inner = client.inner.read().await;
         assert!(inner.c.is_none() && inner.bg_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_overtaken_by_a_reset_is_not_kept() {
+        let client = client_with_ecs(None);
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        client.reset().await;
+        assert!(client.publish(generation, c, bg).await.is_none());
+        assert!(client.live_client().await.is_none());
+
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        assert!(client.publish(generation, c, bg).await.is_some());
+        assert!(client.live_client().await.is_some());
     }
 
     fn build_message(record_type: RecordType) -> Message {
@@ -314,6 +330,9 @@ impl Display for DnsConfig {
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
     bg_handle: Option<JoinHandle<()>>,
+    /// Bumped by `reset`: a connection set up before it may use the old
+    /// interface, and is not kept.
+    generation: u64,
 }
 
 /// DnsClient
@@ -352,6 +371,40 @@ impl DnsClient {
             (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
             _ => None,
         }
+    }
+
+    /// Connects and publishes the new client. A connection that a reset
+    /// overtook may use the interface from before it: it is dropped, and
+    /// the connect repeated with the current one. Run under `rebuild_lock`.
+    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+        loop {
+            let generation = self.inner.read().await.generation;
+            let (client, bg) = self.rebuild_with_retries().await?;
+            if let Some(client) = self.publish(generation, client, bg).await {
+                return Ok(client);
+            }
+            info!(
+                "network changed while connecting, reconnecting: {}",
+                &self.cfg
+            );
+        }
+    }
+
+    /// Stores the client unless a reset happened since `generation`.
+    async fn publish(
+        &self,
+        generation: u64,
+        client: client::Client<DnsRuntimeProvider>,
+        bg: JoinHandle<()>,
+    ) -> Option<client::Client<DnsRuntimeProvider>> {
+        let mut inner = self.inner.write().await;
+        if inner.generation != generation {
+            bg.abort();
+            return None;
+        }
+        inner.c = Some(client.clone());
+        inner.bg_handle = Some(bg);
+        Some(client)
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -471,6 +524,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -495,6 +549,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
 
@@ -521,6 +576,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -546,6 +602,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
 
@@ -638,6 +695,7 @@ impl Client for DnsClient {
 
     async fn reset(&self) {
         let mut inner = self.inner.write().await;
+        inner.generation += 1;
         if let Some(bg) = inner.bg_handle.take() {
             bg.abort();
         }
@@ -664,11 +722,7 @@ impl Client for DnsClient {
                         } else {
                             info!("initializing dns client: {}", &self.cfg);
                         }
-                        let (client, bg) = self.rebuild_with_retries().await?;
-                        let mut inner = self.inner.write().await;
-                        inner.c = Some(client.clone());
-                        inner.bg_handle = Some(bg);
-                        client
+                        self.connect().await?
                     }
                 }
             }
