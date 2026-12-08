@@ -280,8 +280,7 @@ impl OutboundManager {
         proxy: &AnyOutboundHandler,
         name: &str,
     ) {
-        let alive = self.proxy_manager.alive(name).await;
-        let history = self.proxy_manager.delay_history(name).await;
+        let (alive, history) = self.proxy_manager.alive_and_history(name).await;
         let support_udp = proxy.support_udp().await;
 
         let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());

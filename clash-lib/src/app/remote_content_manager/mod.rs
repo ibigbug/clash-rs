@@ -387,6 +387,20 @@ impl ProxyManager {
             })
     }
 
+    /// Liveness and delay history read together, so a check finishing in
+    /// between cannot pair a stale `alive` with fresh history.
+    pub async fn alive_and_history(&self, name: &str) -> (bool, Vec<DelayHistory>) {
+        self.proxy_state.read().await.get(name).map_or_else(
+            || (true, Vec::new()),
+            |state| {
+                (
+                    state.alive.load(Ordering::Relaxed),
+                    state.delay_history.iter().cloned().collect(),
+                )
+            },
+        )
+    }
+
     pub async fn report_alive(
         &self,
         name: &str,

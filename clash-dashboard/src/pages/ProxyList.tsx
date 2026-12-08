@@ -18,7 +18,8 @@ function getLastDelay(history: Proxy['history']): number | undefined {
   return history[history.length - 1]?.delay;
 }
 
-const DOWN_COLOR = '#ff3b30';
+// Meets 4.5:1 on proxy cards in both themes, unlike the latency red.
+const DOWN_COLOR = 'var(--color-text-danger)';
 
 function getLatencyColor(delay: number | undefined): string {
   if (!delay || delay === 0) return '#8e8e93';
