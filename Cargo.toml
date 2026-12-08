@@ -56,9 +56,3 @@ tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "w
 tailscale = { git = "https://github.com/tailscale/tailscale-rs.git", rev = "9f7cec0447" }
 ts_netmon = { git = "https://github.com/tailscale/tailscale-rs.git", rev = "9f7cec0447" }
 
-# quinn-congestions (via wind) depends on quinn/quinn-proto with default
-# features, which pulls ring into the aws-lc-only build. 5dccc43 is the
-# revision wind uses (83052f7) plus `default-features = false`; drop once
-# rust-proxy/quinn-congestions#3 lands and wind picks it up.
-[patch."https://github.com/proxy-rs/quinn-congestions.git"]
-quinn-congestions = { git = "https://github.com/ibigbug/quinn-congestions.git", branch = "no-default-crypto-83052f7" }
