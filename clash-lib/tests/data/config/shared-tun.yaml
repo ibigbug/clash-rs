@@ -1,9 +1,9 @@
-# Windows TUN settings written by Clash Verge's TUN dialog and enable switch.
+# Example shared Windows TUN profile with automatic adapter DNS.
 ipv6: true
 tun:
   enable: true
   stack: mips
-  device: Mihomo
+  device: tun-test
   auto-route: true
   route-exclude-address: []
   auto-detect-interface: true

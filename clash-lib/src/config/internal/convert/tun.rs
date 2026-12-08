@@ -20,13 +20,13 @@ pub fn convert(
             ))
         }
         Some(t) => {
-            let mihomo = t.is_mihomo();
+            let shared_defaults = t.uses_shared_profile_defaults();
             let auto_route = t.auto_route.unwrap_or(true);
             let gateway = ipv4_gateway(&t, fake_ip_range)?;
             let gateway_v6 = t
                 .gateway_v6
                 .as_deref()
-                .or((mihomo && ipv6).then_some("fdfe:dcba:9876::1/126"))
+                .or((shared_defaults && ipv6).then_some("fdfe:dcba:9876::1/126"))
                 .map(str::parse)
                 .transpose()
                 .map_err(|x| {
@@ -42,7 +42,7 @@ pub fn convert(
             // which macOS does not support.
             let dns_mode = t
                 .dns_mode
-                .or(mihomo.then_some(def::TunDnsMode::Auto))
+                .or(shared_defaults.then_some(def::TunDnsMode::Auto))
                 .map(|mode| match mode {
                     def::TunDnsMode::Auto
                         if auto_route && !cfg!(target_os = "macos") =>
@@ -62,7 +62,7 @@ pub fn convert(
                 }
                 // A shared profile that leaves dns-hijack unset expects the
                 // port to be hijacked.
-                None if mihomo => {
+                None if shared_defaults => {
                     dns_targets(&["any:53".to_owned()], gateway, gateway_v6)?
                 }
                 None => config::TunDnsHijack::Disabled,
@@ -99,7 +99,8 @@ fn dns_targets(
     let mut targets = entries
         .iter()
         .map(|entry| {
-            // Mihomo accepts transport prefixes and matches either transport.
+            // A transport prefix is optional. Each target matches both TCP and
+            // UDP.
             let address = entry
                 .split_once("://")
                 .map_or(entry.as_str(), |(_, address)| address);
@@ -438,8 +439,8 @@ tun: {{enable: true{tun}}}"
     }
 
     #[test]
-    fn verge_dialog_defaults_and_variants() {
-        let yaml = include_str!("../../../../tests/data/config/verge-tun.yaml");
+    fn shared_profile_dns_modes_and_stack_values() {
+        let yaml = include_str!("../../../../tests/data/config/shared-tun.yaml");
         for (stack, mode, expected) in [
             ("mips", "", None),
             ("system", "native", Some(def::TunDnsMode::Native)),
@@ -459,7 +460,7 @@ tun: {{enable: true{tun}}}"
             .unwrap();
             assert!(tun.enable && tun.route_all);
             assert_eq!(tun.mtu, Some(1500));
-            assert_eq!(tun.device_id, "Mihomo");
+            assert_eq!(tun.device_id, "tun-test");
             assert_eq!(tun.gateway.to_string(), "198.19.0.1/30");
             assert_eq!(tun.gateway_v6.unwrap().to_string(), "fdfe:dcba:9876::1/126");
             assert!(

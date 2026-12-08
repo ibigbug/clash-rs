@@ -46,8 +46,7 @@ impl Default for DnsHijack {
     }
 }
 
-/// How the TUN adapter's DNS is configured. Clash Verge writes `dns-mode`;
-/// the empty value means auto.
+/// Adapter DNS mode. An empty string selects the automatic mode.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TunDnsMode {
@@ -73,7 +72,7 @@ pub struct TunConfig {
     /// Enable the TUN device. Defaults to false.
     #[serde(default)]
     pub enable: bool,
-    /// DNS mode written by Clash Verge. Auto derives from the other settings.
+    /// An omitted DNS mode is automatic for shared profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_mode: Option<TunDnsMode>,
     #[serde(default)]
@@ -123,15 +122,15 @@ pub struct TunConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_detect_interface: Option<bool>,
     /// True hijacks UDP port 53. A list matches TCP and UDP destinations.
-    /// Unset in a shared (Mihomo) profile means `any:53`.
+    /// Shared profiles default to `any:53` when this is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_hijack: Option<DnsHijack>,
 }
 
 impl TunConfig {
-    /// Whether the profile uses the shared (Mihomo/Clash Verge) TUN settings
-    /// rather than this crate's own.
-    pub(crate) fn is_mihomo(&self) -> bool {
+    /// Stack, adapter DNS, or automatic routing options select the shared
+    /// profile defaults for DNS and the IPv6 gateway.
+    pub(crate) fn uses_shared_profile_defaults(&self) -> bool {
         self.stack.is_some()
             || self.dns_mode.is_some()
             || self.auto_detect_interface.is_some()

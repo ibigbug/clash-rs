@@ -250,7 +250,7 @@ tun:
   route-table: 2468                 # Policy routing table (Linux only)
 
   # Intercept DNS queries and redirect them to the Clash DNS server.
-  # Shared Mihomo profiles default to any:53 (TCP and UDP).
+  # Shared TUN profiles default to any:53 (TCP and UDP).
   # On Windows, dns-mode sets adapter DNS: '' selects automatically, native
   # and hijack use addresses inside the TUN subnet, and disabled clears DNS.
   # dns-mode: ''

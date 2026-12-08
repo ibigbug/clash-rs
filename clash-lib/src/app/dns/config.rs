@@ -359,7 +359,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             && dc.nameserver.is_empty()
             && c.tun
                 .as_ref()
-                .is_some_and(|tun| tun.enable && tun.is_mihomo());
+                .is_some_and(|tun| tun.enable && tun.uses_shared_profile_defaults());
         let upstream = if use_default_upstream {
             &dc.default_nameserver
         } else {
