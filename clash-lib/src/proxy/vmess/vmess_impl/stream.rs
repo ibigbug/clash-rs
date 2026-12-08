@@ -610,11 +610,15 @@ where
                         .as_ref()
                         .map_or(0, |c| c.overhead_len());
 
-                    let max_payload_size = CHUNK_SIZE - overhead_len;
+                    // Keep the whole chunk, length prefix included, within
+                    // CHUNK_SIZE (16 KiB): over TLS, one chunk is then one
+                    // full record, rather than a full record plus a 2-byte
+                    // one that costs its own seal and record overhead.
+                    let size_bytes = 2;
+                    let max_payload_size = CHUNK_SIZE - size_bytes - overhead_len;
                     let consume_len = std::cmp::min(buf.len(), max_payload_size);
                     let payload_len = consume_len + overhead_len;
 
-                    let size_bytes = 2;
                     this.write_buf.reserve(size_bytes + payload_len);
                     this.write_buf.put_u16(payload_len as u16);
                     this.write_buf.put_slice(&buf[..consume_len]);
@@ -1098,6 +1102,7 @@ mod tests {
             let refs: Vec<&[u8]> = data
                 .chunks(
                     CHUNK_SIZE
+                        - 2
                         - match sec {
                             Sec::None => 0,
                             _ => 16,
