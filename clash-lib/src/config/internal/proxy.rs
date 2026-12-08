@@ -1,4 +1,8 @@
-use crate::{Error, common::utils::default_bool_true, config::utils};
+use crate::{
+    Error,
+    common::{http::HttpHeaders, utils::default_bool_true},
+    config::utils,
+};
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
 #[cfg(feature = "shadowquic")]
@@ -809,6 +813,11 @@ pub struct OutboundHttpProvider {
     pub interval: Option<u64>,
     pub path: Option<String>,
     pub health_check: Option<HealthCheck>,
+    /// Extra HTTP request headers sent when fetching `url`. Each name maps
+    /// to a list of values (a single string is also accepted). A
+    /// `User-Agent` set here replaces the default `clash-rs/<version>`.
+    #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
+    pub header: HttpHeaders,
 }
 
 impl OutboundHttpProvider {

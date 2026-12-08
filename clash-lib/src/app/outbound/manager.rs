@@ -1048,6 +1048,7 @@ impl OutboundManager {
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
                 OutboundProxyProviderDef::Http(mut http) => {
+                    let header = std::mem::take(&mut http.header);
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
                             Error::InvalidConfig(format!(
@@ -1057,6 +1058,7 @@ impl OutboundManager {
                         })?,
                         http.cache_path().as_str(),
                         Some(cwd.as_str()),
+                        header,
                         resolver.clone(),
                     );
                     (

@@ -1,4 +1,7 @@
-use crate::{app::net::SocketMark, common::utils::default_bool_true};
+use crate::{
+    app::net::SocketMark,
+    common::{http::HttpHeaders, utils::default_bool_true},
+};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::collections::HashMap;
@@ -407,6 +410,11 @@ pub struct InboundHttpProvider {
     pub url: String,
     pub interval: Option<u64>,
     pub path: Option<String>,
+    /// Extra HTTP request headers sent when fetching `url`. Each name maps
+    /// to a list of values (a single string is also accepted). A
+    /// `User-Agent` set here replaces the default `clash-rs/<version>`.
+    #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
+    pub header: HttpHeaders,
 }
 
 impl InboundHttpProvider {

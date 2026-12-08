@@ -31,6 +31,7 @@ pub(super) fn convert(
                         path,
                         format: h.format,
                         inline_rules: h.inline_rules,
+                        header: h.header,
                     })
                 }
                 def::RuleProviderDef::File(f) => {

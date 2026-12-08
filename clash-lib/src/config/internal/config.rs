@@ -9,7 +9,7 @@ use crate::{
             RuleSetBehavior, RuleSetFormat,
         },
     },
-    common::auth,
+    common::{auth, http::HttpHeaders},
     config::{
         def::{self, LogLevel, RunMode},
         internal::{proxy::OutboundProxy, rule::RuleType},
@@ -272,6 +272,8 @@ pub struct HttpRuleProvider {
     pub format: Option<RuleSetFormat>,
     #[serde(alias = "payload")]
     pub inline_rules: Option<Vec<String>>,
+    #[serde(default)]
+    pub header: HttpHeaders,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -6,6 +6,7 @@ use crate::{
             RuleSetBehavior, RuleSetFormat,
         },
     },
+    common::http::HttpHeaders,
 };
 use educe::Educe;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -498,6 +499,24 @@ pub struct Config {
     pub routing_mark: Option<SocketMark>,
     #[serde(rename = "proxy-providers")]
     /// proxy provider settings
+    ///
+    /// HTTP providers (`type: http`) accept an optional `header` map of extra
+    /// request headers. A `User-Agent` set there replaces the default
+    /// `clash-rs/<version>`, which helps with subscription endpoints that pick
+    /// the response format from the User-Agent. Rule providers and inbound
+    /// providers accept the same field.
+    /// # Example
+    /// ```yaml
+    /// proxy-providers:
+    ///   my-sub:
+    ///     type: http
+    ///     url: https://example.com/sub
+    ///     interval: 3600
+    ///     header:
+    ///       User-Agent:
+    ///         - "clash.meta"
+    ///       Authorization: "token 1234567890"
+    /// ```
     pub proxy_provider: Option<HashMap<String, OutboundProxyProviderDef>>,
     #[serde(rename = "rule-providers")]
     /// rule provider settings
@@ -904,6 +923,11 @@ pub struct HttpRuleProviderDef {
     /// Inline rules embedded directly in the config (alias: `payload`).
     #[serde(alias = "payload")]
     pub inline_rules: Option<Vec<String>>,
+    /// Extra HTTP request headers sent when fetching `url`. Each name maps
+    /// to a list of values (a single string is also accepted). A
+    /// `User-Agent` set here replaces the default `clash-rs/<version>`.
+    #[serde(default, skip_serializing_if = "HttpHeaders::is_empty")]
+    pub header: HttpHeaders,
 }
 
 /// File-based rule provider loaded from a local path.
@@ -956,7 +980,8 @@ mod tests {
     ))]
     use crate::config::internal::proxy::OutboundProxyProtocol;
 
-    use super::Config;
+    use super::{Config, RuleProviderDef};
+    use crate::config::internal::listener::InboundProviderDef;
 
     #[test]
     fn parse_simple() {
@@ -1664,6 +1689,74 @@ rules:
     }
 
     #[test]
+    fn parse_http_provider_headers() {
+        let cfg = r#"
+proxy-providers:
+  sub:
+    type: http
+    url: "https://example.com/sub"
+    header:
+      User-Agent:
+        - "clash.meta"
+      Authorization: "token abc"
+rule-providers:
+  rules:
+    type: http
+    url: "https://example.com/rules.yaml"
+    behavior: domain
+    header:
+      User-Agent: ["clash.meta"]
+inbound-providers:
+  listeners:
+    type: http
+    url: "https://example.com/listeners.yaml"
+    header:
+      X-Token: secret
+"#;
+        let des = cfg
+            .parse::<Config>()
+            .expect("should parse provider headers");
+
+        let providers = des.proxy_provider.expect("proxy-providers should be set");
+        let OutboundProxyProviderDef::Http(h) = providers.get("sub").unwrap() else {
+            panic!("expected Http proxy provider");
+        };
+        let m = h.header.header_map();
+        assert_eq!(m.get("user-agent").unwrap(), "clash.meta");
+        assert_eq!(m.get("authorization").unwrap(), "token abc");
+
+        let rules = des.rule_provider.expect("rule-providers should be set");
+        let RuleProviderDef::Http(r) = rules.get("rules").unwrap() else {
+            panic!("expected Http rule provider");
+        };
+        assert_eq!(
+            r.header.header_map().get("user-agent").unwrap(),
+            "clash.meta"
+        );
+
+        let inbound = des
+            .inbound_provider
+            .expect("inbound-providers should be set");
+        let InboundProviderDef::Http(i) = inbound.get("listeners").unwrap() else {
+            panic!("expected Http inbound provider");
+        };
+        assert_eq!(i.header.header_map().get("x-token").unwrap(), "secret");
+    }
+
+    #[test]
+    fn reject_invalid_provider_header() {
+        let cfg = r#"
+proxy-providers:
+  sub:
+    type: http
+    url: "https://example.com/sub"
+    header:
+      "bad name": x
+"#;
+        assert!(cfg.parse::<Config>().is_err());
+    }
+
+    #[test]
     fn parse_proxy_providers_without_path() {
         let cfg = r#"
 proxy-providers:
@@ -1687,6 +1780,7 @@ proxy-providers:
             assert_eq!(h.path, None);
             assert_eq!(h.interval, None);
             assert_eq!(h.health_check, None);
+            assert!(h.header.is_empty());
         } else {
             panic!("expected Http proxy provider");
         }

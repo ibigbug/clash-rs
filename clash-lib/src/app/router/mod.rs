@@ -221,6 +221,7 @@ impl Router {
                         }),
                         http.path,
                         Some(cwd.clone()),
+                        http.header,
                         resolver.clone(),
                     );
 

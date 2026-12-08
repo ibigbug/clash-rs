@@ -174,10 +174,12 @@ impl InboundManager {
                             continue;
                         }
                     };
+                    let header = std::mem::take(&mut http.header);
                     let v = http_vehicle::Vehicle::new(
                         uri,
                         http.cache_path().as_str(),
                         Some(cwd.as_str()),
+                        header,
                         dns_resolver.clone(),
                     );
                     (Arc::new(v), Duration::from_secs(http.interval.unwrap_or(86400)))
