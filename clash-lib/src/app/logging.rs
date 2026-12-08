@@ -248,6 +248,14 @@ fn setup_logging_inner(
     let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let subscriber = subscriber.with(console_subscriber::spawn());
+    // Telemetry builds enable `tokio=trace,runtime=trace` globally for the
+    // console, so the output layers need their own filter to drop those
+    // events. Other builds exclude them in the global directives instead (see
+    // `parse_log_filters`): a per-layer filter beside the global one stops
+    // tracing from caching "never" for disabled callsites, which makes every
+    // disabled per-packet span and tokio instrumentation event re-run the
+    // whole filter chain.
+    #[cfg(feature = "telemetry")]
     let exclude = filter_fn(|metadata| {
         !metadata.target().contains("tokio")
             && !metadata.target().contains("runtime")
@@ -266,7 +274,6 @@ fn setup_logging_inner(
             .with_line_number(true)
             .with_level(true)
             .with_writer(x)
-            .with_filter(exclude.clone())
     });
     let log_stdout_layer = tracing_subscriber::fmt::Layer::new()
         .with_timer(timer)
@@ -277,8 +284,7 @@ fn setup_logging_inner(
         .with_line_number(true)
         .with_level(true)
         .with_thread_ids(cfg!(debug_assertions))
-        .with_writer(std::io::stdout)
-        .with_filter(exclude.clone());
+        .with_writer(std::io::stdout);
 
     let subscriber = {
         #[cfg(feature = "telemetry")]
@@ -287,13 +293,13 @@ fn setup_logging_inner(
                 .with(tracing_chrome)
                 .with(OpenTelemetryLayer::new(tracer))
                 .with(collector.with_filter(exclude.clone()))
-                .with(log_to_file_layer)
-                .with(log_stdout_layer)
+                .with(log_to_file_layer.map(|l| l.with_filter(exclude.clone())))
+                .with(log_stdout_layer.with_filter(exclude))
         }
         #[cfg(not(feature = "telemetry"))]
         {
             subscriber
-                .with(collector.with_filter(exclude.clone()))
+                .with(collector)
                 .with(log_to_file_layer)
                 .with(log_stdout_layer)
         }
@@ -344,6 +350,9 @@ fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)>
     // The Tokio console needs both directives at startup and after a reload.
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let directives = format!("{directives},tokio=trace,runtime=trace");
+    // Without the console, Tokio's own instrumentation is never logged.
+    #[cfg(not(feature = "telemetry"))]
+    let directives = format!("{directives},tokio=off,runtime=off");
 
     // EnvFilter uses comma-separated directives. A target can be followed by
     // a span selector ('['), a level ('='), or the end of the directive.
