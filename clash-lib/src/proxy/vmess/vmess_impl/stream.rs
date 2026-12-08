@@ -467,7 +467,8 @@ where
                     return Poll::Ready(Ok(()));
                 }
                 self.read_buf.advance(self.tag_skip);
-                if buf.remaining() == 0 {
+                // A UDP chunk is one datagram: never merge two into one read.
+                if self.is_udp || buf.remaining() == 0 {
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -883,6 +884,26 @@ mod tests {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         Pin::new(s).poll_read(&mut cx, buf)
+    }
+
+    #[tokio::test]
+    async fn udp_chunks_are_read_one_at_a_time() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            let wire = encode(sec, &[b"abc", b"def"]);
+            let mut s = body_stream(
+                Scripted::new(vec![Step::Data(wire)]),
+                cipher(sec),
+                None,
+            );
+            s.is_udp = true;
+
+            let mut mem = [0u8; 64];
+            for want in [b"abc", b"def"] {
+                let mut buf = ReadBuf::new(&mut mem);
+                assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
+                assert_eq!(buf.filled(), want);
+            }
+        }
     }
 
     #[tokio::test]
