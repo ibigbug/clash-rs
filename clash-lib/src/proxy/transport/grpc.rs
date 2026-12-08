@@ -538,4 +538,32 @@ mod tests {
         bad.extend([0xff; 10]);
         assert!(parse_message_header(&bad).is_err());
     }
+
+    #[test]
+    fn drain_waits_for_split_varint() {
+        // "ab", then a 200-byte message whose 2-byte varint is cut after
+        // its first byte.
+        let big = vec![7u8; 200];
+        let first = GrpcStream::encode_buf(b"ab");
+        let second = GrpcStream::encode_buf(&big);
+        let mut buffer = BytesMut::new();
+        buffer.extend_from_slice(&first);
+        buffer.extend_from_slice(&second[..7]);
+        let mut msg = MessageState::default();
+        let mut storage = [0u8; 256];
+
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
+        assert_eq!(buf.filled(), b"ab");
+
+        // Still incomplete: nothing more, and no error.
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
+        assert!(buf.filled().is_empty());
+
+        buffer.extend_from_slice(&second[7..]);
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
+        assert_eq!(buf.filled(), &big[..]);
+    }
 }

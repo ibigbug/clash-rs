@@ -1442,12 +1442,14 @@ dependencies = [
  "aws-lc-rs",
  "clap",
  "clash-lib",
+ "ctrlc",
  "dhat",
  "human-panic",
  "sentry",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
+ "tracing",
 ]
 
 [[package]]
@@ -1910,6 +1912,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17469f8eb9bdbfad10f71f4cfddfd38b01143520c0e717d8796ccb4d44d44e42"
 dependencies = [
  "cipher 0.5.2",
+]
+
+[[package]]
+name = "ctrlc"
+version = "3.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
+dependencies = [
+ "dispatch2",
+ "nix 0.32.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2387,6 +2400,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
+ "libc",
  "objc2",
 ]
 

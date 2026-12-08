@@ -69,17 +69,24 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Addresses handed out from `ipnet`, as integers. IPv4 keeps its
+    /// existing .2 start; IPv6 reserves ::0 through ::3 and the last address,
+    /// matching mihomo.
+    pub(crate) fn leases(ipnet: ipnet::IpNet) -> std::ops::RangeInclusive<u128> {
+        match ipnet {
+            ipnet::IpNet::V4(net) => {
+                u128::from(net.network().to_bits()) + 2
+                    ..=u128::from(net.broadcast().to_bits())
+            }
+            ipnet::IpNet::V6(net) => {
+                net.network().to_bits() + 4..=net.broadcast().to_bits() - 1
+            }
+        }
+    }
+
     /// Prefix sizes are validated by FakeIpRange before pool construction.
     pub fn new(ipnet: ipnet::IpNet, store: Box<dyn Store>) -> Self {
-        let (first, last) = match ipnet {
-            ipnet::IpNet::V4(net) => (
-                u128::from(net.network().to_bits()) + 2,
-                u128::from(net.broadcast().to_bits()),
-            ),
-            ipnet::IpNet::V6(net) => {
-                super::config::fake_ipv6_lease_range(net).into_inner()
-            }
-        };
+        let (first, last) = Self::leases(ipnet).into_inner();
         Self {
             ipnet,
             first,

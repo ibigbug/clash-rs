@@ -55,8 +55,11 @@ pub struct EdnsClientSubnet {
 #[derive(Clone, Copy, Debug)]
 pub struct FakeIpRange<N>(pub(crate) Option<N>);
 
-pub(crate) fn fake_ipv6_lease_range(net: Ipv6Net) -> std::ops::RangeInclusive<u128> {
-    net.network().to_bits() + 4..=net.broadcast().to_bits() - 1
+impl<N: Copy + Into<ipnet::IpNet>> FakeIpRange<N> {
+    /// Addresses the pool may give to domains, as integers.
+    pub(crate) fn leases(&self) -> Option<std::ops::RangeInclusive<u128>> {
+        self.0.map(|net| super::fakeip::Pool::leases(net.into()))
+    }
 }
 
 impl Default for FakeIpRange<Ipv4Net> {
@@ -91,8 +94,7 @@ where
                 "fake IP prefix is multicast: {value}"
             )));
         }
-        // IPv4 keeps its existing .2 start; IPv6 reserves ::0 through ::3
-        // and the last address, matching mihomo.
+        // Leave room for what the pool reserves, see `Pool::leases`.
         let min_host_bits = if net.network().is_ipv4() { 2 } else { 3 };
         if net.max_prefix_len() - net.prefix_len() < min_host_bits {
             return Err(Error::InvalidConfig(format!(

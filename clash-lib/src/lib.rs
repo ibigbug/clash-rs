@@ -28,7 +28,7 @@ use crate::{
 
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, OnceLock, RwLock},
 };
 use thiserror::Error;
@@ -100,24 +100,10 @@ pub struct StartupOverrides {
     /// that embeds the library. Only then may `/restart` and `/upgrade`
     /// re-run or replace the executable.
     pub standalone: bool,
-}
-
-static STANDALONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn is_standalone() -> bool {
-    STANDALONE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static HANDLE_SIGTERM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Make instances started from now on also shut down cleanly on SIGTERM
-/// (Unix), as on Ctrl-C. Off by default: a host process embedding the library
-/// may rely on the default action of SIGTERM, which handling it replaces for
-/// the whole process.
-pub fn handle_sigterm() {
-    HANDLE_SIGTERM.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Directory the process was launched from, when it has since changed its
+    /// working directory. A restart returns there, as relative command-line
+    /// arguments refer to it.
+    pub launch_dir: Option<PathBuf>,
 }
 
 impl StartupOverrides {
@@ -212,22 +198,6 @@ pub struct GlobalState {
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
-    /// Asks the main loop to shut down and start the process again.
-    restart: Arc<tokio::sync::Notify>,
-}
-
-/// Directory the process was launched from, if it has since moved elsewhere.
-static LAUNCH_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// Change the working directory of the process. A restart returns to the
-/// original one, as relative command-line arguments refer to it.
-pub fn change_working_dir(dir: &Path) -> std::io::Result<()> {
-    let launch_dir = std::env::current_dir();
-    std::env::set_current_dir(dir)?;
-    if let Ok(launch_dir) = launch_dir {
-        LAUNCH_DIR.get_or_init(|| launch_dir);
-    }
-    Ok(())
 }
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
@@ -239,8 +209,9 @@ pub fn start_scaffold_with_overrides(
     overrides: StartupOverrides,
 ) -> Result<()> {
     #[cfg(windows)]
-    app::api::handlers::restart::wait_for_previous_process();
-    STANDALONE.store(overrides.standalone, std::sync::atomic::Ordering::Relaxed);
+    if overrides.standalone {
+        app::process::wait_for_previous_process();
+    }
 
     let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
         TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
@@ -436,25 +407,31 @@ async fn start_with_overrides(
     components.apply_runtime_settings().await;
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
-    let restart = Arc::new(tokio::sync::Notify::new());
-    let handle_sigterm = HANDLE_SIGTERM.load(std::sync::atomic::Ordering::Relaxed);
+    let process = app::process::ProcessControl::new(
+        overrides.standalone,
+        overrides.launch_dir.clone(),
+    );
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
-        restart: restart.clone(),
     }));
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
+
+    // Stops the API server and the reload loop, on shutdown and on restart.
+    // `shutdown_token` itself is only cancelled from outside.
+    let stop_token = shutdown_token.child_token();
 
     let mut api_runner = Arc::new(app::api::ApiRunner::new(
         controller_cfg.clone(),
         log_tx.clone(),
         shared_components.clone(),
         global_state.clone(),
+        process.clone(),
         cwd.to_string_lossy().to_string(),
-        Some(shutdown_token.child_token()),
+        Some(stop_token.child_token()),
     ));
 
     // api_runner is not part of components because it requires components to be
@@ -466,7 +443,8 @@ async fn start_with_overrides(
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
 
-    let reload_token = shutdown_token.child_token();
+    let reload_token = stop_token.child_token();
+    let reload_process = process.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config. A reload under
@@ -599,6 +577,7 @@ async fn start_with_overrides(
                     log_tx.clone(),
                     shared_components.clone(),
                     global_state.clone(),
+                    reload_process.clone(),
                     cwd_clone.to_string_lossy().to_string(),
                     Some(reload_token.child_token()),
                 ));
@@ -616,20 +595,15 @@ async fn start_with_overrides(
         Ok::<(), Error>(())
     });
 
-    let mut restarting = false;
-    let result = tokio::select! {
-        result = tokio::signal::ctrl_c() => result.map_err(Error::Io),
-        () = terminate_signal(handle_sigterm) => Ok(()),
-        () = shutdown_token.cancelled() => Ok(()),
-        () = restart.notified() => {
-            restarting = true;
-            Ok(())
-        }
+    // Signals are the host's to handle: clash-bin cancels the token on
+    // Ctrl-C and SIGTERM.
+    let restarting = tokio::select! {
+        () = shutdown_token.cancelled() => false,
+        () = process.restart_requested() => true,
     };
 
-    info!("shutting down, interrupt again to exit right away");
-    // Stops the API server and the reload loop.
-    shutdown_token.cancel();
+    info!("shutting down");
+    stop_token.cancel();
     // Owns all that is left to stop: a reload under way stops what it built
     // once it sees the shutdown, then the components in use are stopped.
     let mut stop = Box::pin(async move {
@@ -639,70 +613,31 @@ async fn start_with_overrides(
         components.tun_runner.stop().await;
         components.stop_listeners().await;
     });
-    let finished = tokio::select! {
-        // A signal that comes with the end of clean-up still means: exit.
-        biased;
-        () = interrupt_signal() => {
-            warn!("interrupted, exiting without cleaning up");
-            Err(None)
-        }
-        () = terminate_signal(handle_sigterm) => {
-            warn!("terminated, exiting without cleaning up");
-            Err(None)
-        }
-        () = &mut stop => Ok(()),
-        () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => {
-            let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
-            error!("{msg}, exiting anyway");
-            Err(Some(msg))
-        }
-    };
-    if let Err(timed_out) = finished {
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
+        .await
+        .is_err()
+    {
+        let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
+        error!("{msg}, exiting anyway");
         // Clean-up goes on for as long as the runtime runs: a host process
         // that keeps it gets everything stopped once the stuck call returns.
         // Do not start another instance on top of it.
         tokio::spawn(stop);
-        return match timed_out {
-            Some(msg) => Err(Error::Operation(msg)),
-            None => result,
-        };
+        return Err(Error::Operation(msg));
     }
-    if restarting {
-        let e = app::api::exec_self();
+    // A shutdown asked for while cleaning up for a restart wins over it.
+    if restarting && !shutdown_token.is_cancelled() {
+        let e = process.exec_self();
         error!("failed to restart: {e}");
         return Err(Error::Io(e));
     }
-    result
+    Ok(())
 }
 
 /// How long shutting down may take before the process exits regardless. Only
 /// a stuck route command, device or download could take this long.
 const SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
-
-/// Resolves on Ctrl-C, never if it cannot be handled.
-async fn interrupt_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending().await
-    }
-}
-
-/// Resolves on SIGTERM when `enabled` (Unix), never otherwise.
-async fn terminate_signal(enabled: bool) {
-    #[cfg(unix)]
-    if enabled {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-                return;
-            }
-            Err(e) => warn!("cannot handle SIGTERM: {e}"),
-        }
-    }
-    let _ = enabled;
-    std::future::pending().await
-}
 
 pub struct RuntimeComponents {
     geo_databases: GeoDatabases,
@@ -1353,6 +1288,7 @@ mod tests {
             controller_pipe_sddl: None,
             compatibility: true,
             standalone: false,
+            launch_dir: None,
         };
         assert_eq!(overrides.profile_cache_name(), "clash-rs-cache.db");
         assert_eq!(StartupOverrides::default().profile_cache_name(), "cache.db");

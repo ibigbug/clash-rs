@@ -3,7 +3,11 @@ use std::{
     sync::{Arc, Mutex as StdMutex, RwLock},
 };
 
-use axum::{Router, middleware, response::Redirect, routing::get};
+use axum::{
+    Router, middleware,
+    response::Redirect,
+    routing::{get, post},
+};
 use http::{Method, header};
 use tokio::sync::{Mutex, broadcast::Sender};
 use tower::ServiceBuilder;
@@ -19,6 +23,7 @@ use crate::{
     app::{
         api::{AppState, handlers, ipc, middlewares, websocket},
         logging::LogEvent,
+        process::ProcessControl,
     },
     config::config::Controller,
     runner::Runner,
@@ -29,6 +34,7 @@ pub struct ApiRunner {
     log_source: Sender<LogEvent>,
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
     global_state: Arc<Mutex<GlobalState>>,
+    process: Arc<ProcessControl>,
     cwd: String,
 
     cancellation_token: tokio_util::sync::CancellationToken,
@@ -36,11 +42,12 @@ pub struct ApiRunner {
 }
 
 impl ApiRunner {
-    pub fn new(
+    pub(crate) fn new(
         controller_cfg: Controller,
         log_source: Sender<LogEvent>,
         components: Arc<RwLock<Arc<RuntimeComponents>>>,
         global_state: Arc<Mutex<GlobalState>>,
+        process: Arc<ProcessControl>,
         cwd: String,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
@@ -49,6 +56,7 @@ impl ApiRunner {
             log_source,
             components,
             global_state,
+            process,
             cwd,
             cancellation_token: cancellation_token.unwrap_or_default(),
             task_handle: StdMutex::new(None),
@@ -107,6 +115,7 @@ impl Runner for ApiRunner {
         let app_state = Arc::new(AppState {
             log_source_tx: self.log_source.clone(),
             components: components.clone(),
+            process: self.process.clone(),
         });
         let cancellation_token = self.cancellation_token.clone();
         let handle = tokio::spawn(async move {
@@ -117,7 +126,8 @@ impl Runner for ApiRunner {
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
                 .route("/memory", get(handlers::memory::handle))
-                .merge(handlers::restart::routes(global_state.clone()))
+                .route("/restart", post(handlers::restart::handle))
+                .route("/upgrade", post(handlers::upgrade::handle))
                 .merge(handlers::config::geo_routes(global_state.clone()))
                 .nest("/ws", websocket::routes(app_state.clone()))
                 .nest(
