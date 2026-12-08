@@ -18,14 +18,14 @@ use crate::{
     session::{Session, SocksAddr},
 };
 use futures::{SinkExt, StreamExt};
+// 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
+// of the crate.
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
     net::SocketAddr,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
