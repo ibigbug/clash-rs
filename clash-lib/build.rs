@@ -46,9 +46,11 @@ fn main() -> anyhow::Result<()> {
     let git_ref = std::env::var_os("CLASH_GIT_REF")
         .or_else(|| std::env::var_os("GITHUB_REF"))
         .and_then(|v| v.into_string().ok());
-    let git_sha = std::env::var_os("CLASH_GIT_SHA")
-        .or_else(|| std::env::var_os("GITHUB_SHA"))
-        .and_then(|v| v.into_string().ok());
+    // An empty variable counts as unset.
+    let git_sha = ["CLASH_GIT_SHA", "GITHUB_SHA"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .find(|sha| !sha.is_empty());
 
     let short_sha = git_sha
         .as_deref()

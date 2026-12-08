@@ -262,8 +262,16 @@ export const closeConnection = (id: string) =>
 export const flushFakeIpCache = () => request<void>('/cache/fakeip/flush', { method: 'POST' });
 export const flushDnsCache = () => request<void>('/cache/dns/flush', { method: 'POST' });
 
-// GeoData
-export const updateGeoData = () => request<void>('/configs/geo', { method: 'POST' });
+// GeoData. 204 when updated; `{ updated: false }` when the core has no GeoData sources.
+export const updateGeoData = () =>
+  request<{ updated: false } | undefined>('/configs/geo', { method: 'POST' });
+
+/**
+ * A proxy is down once a finished check failed. Proxies still waiting for
+ * their first check also report `alive: false`, but have no history yet.
+ */
+export const isProxyDown = (proxy: Proxy | undefined) =>
+  proxy?.alive === false && (proxy.history?.length ?? 0) > 0;
 
 // DNS
 export const queryDNS = (name: string, type: string) =>

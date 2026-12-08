@@ -190,7 +190,8 @@ impl Config {
 
 enum ConfigCommand {
     Reload(Box<Config>, oneshot::Sender<Result<()>>),
-    UpdateGeo(oneshot::Sender<anyhow::Result<()>>),
+    /// Answers whether any GeoData source is configured (and so updated).
+    UpdateGeo(oneshot::Sender<anyhow::Result<bool>>),
 }
 
 pub struct GlobalState {
@@ -669,12 +670,15 @@ impl RuntimeComponents {
         activation
     }
 
-    async fn update_geo(&self) -> anyhow::Result<()> {
-        if self.geo_databases.is_configured() {
-            self.geo_databases.update(&self.geo_client).await?;
-            self.dns_resolver.clear_cache().await;
+    /// Returns `false` when no GeoData source is configured, so nothing was
+    /// updated.
+    async fn update_geo(&self) -> anyhow::Result<bool> {
+        if !self.geo_databases.is_configured() {
+            return Ok(false);
         }
-        Ok(())
+        self.geo_databases.update(&self.geo_client).await?;
+        self.dns_resolver.clear_cache().await;
+        Ok(true)
     }
 
     async fn apply_runtime_settings(&self) {

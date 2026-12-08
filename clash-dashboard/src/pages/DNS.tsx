@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { queryDNS, flushDnsCache, flushFakeIpCache } from '../lib/api';
-import { Search, Trash2 } from 'lucide-react';
+import { Search, Trash2, Check } from 'lucide-react';
 import type { DNSQueryResult } from '../lib/api';
 import { useI18n } from '../i18n';
 
@@ -24,6 +24,7 @@ function FlushButton({ label, doneLabel, mutation }: {
   doneLabel: string;
   mutation: { mutate: () => void; isPending: boolean; isSuccess: boolean };
 }) {
+  const done = mutation.isSuccess && !mutation.isPending;
   return (
     <button
       onClick={() => mutation.mutate()}
@@ -32,8 +33,25 @@ function FlushButton({ label, doneLabel, mutation }: {
       style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-primary)' }}
     >
       <Trash2 size={13} />
-      {mutation.isSuccess ? doneLabel : label}
+      {label}
+      {done && (
+        <span className="flex items-center gap-0.5" style={{ color: '#34c759' }}>
+          <Check size={13} aria-hidden />
+          <span className="sr-only">{doneLabel}</span>
+        </span>
+      )}
     </button>
+  );
+}
+
+function FlushError({ title, message }: { title: string; message: string }) {
+  return (
+    <div
+      className="rounded-xl px-4 py-3 text-[13px]"
+      style={{ background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.2)', color: '#ff3b30' }}
+    >
+      <span className="font-semibold">{title}: </span>{message}
+    </div>
   );
 }
 
@@ -79,15 +97,16 @@ export function DNS() {
         />
       </div>
 
-      {(flushDns.error || flushFakeIp.error) && (
-        <div
-          className="rounded-xl px-4 py-3 text-[13px]"
-          style={{ background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.2)', color: '#ff3b30' }}
-        >
-          {flushFakeIp.error?.message.includes('fakeip is not enabled')
+      {flushDns.error && (
+        <FlushError title={t('dns.flushDns')} message={flushDns.error.message} />
+      )}
+      {flushFakeIp.error && (
+        <FlushError
+          title={t('dns.flushFakeIp')}
+          message={flushFakeIp.error.message.includes('fakeip is not enabled')
             ? t('dns.fakeIpDisabled')
-            : (flushDns.error ?? flushFakeIp.error)?.message}
-        </div>
+            : flushFakeIp.error.message}
+        />
       )}
 
       {/* Query form */}

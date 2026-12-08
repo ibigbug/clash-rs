@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
+import { getProxies, getProxyProviders, selectProxy, getGroupDelay, isProxyDown } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
@@ -244,7 +244,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                         const history = proxy?.history ?? [];
                         const latency = getLastDelay(history);
                         const isSelected = group.now === proxyName;
-                        const down = proxy?.alive === false;
+                        const down = isProxyDown(proxy);
                         const latencyColor = down ? DOWN_COLOR : getLatencyColor(latency);
                         const inner = (
                           <>
@@ -252,7 +252,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                               {isSelected && <Check size={11} className="text-white flex-shrink-0" />}
                               <div
                                 className="text-[12px] font-medium truncate"
-                                style={{ color: isSelected ? 'white' : 'var(--color-text-primary)' }}
+                                style={{ color: isSelected ? 'white' : down ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)' }}
                               >
                                 {proxyName}
                               </div>
@@ -273,7 +273,6 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                         );
 
                         const chipStyle = {
-                          ...(down && !isSelected ? { opacity: 0.6 } : {}),
                           ...(isSelected
                             ? { background: '#0071e3', borderColor: '#0071e3' }
                             : { background: 'var(--color-input-focus-bg)', borderColor: 'var(--color-separator)' }),

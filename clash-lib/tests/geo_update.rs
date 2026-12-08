@@ -403,3 +403,19 @@ asn-mmdb-download-url: 'http://{source}/{asn_url}'"#
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn geo_update_reports_when_nothing_is_configured() -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let config =
+        format!("external-controller: 127.0.0.1:{port}\nrules: ['MATCH,DIRECT']");
+    let _clash = start_instance(config, cwd.path(), vec![port])?;
+    let update = format!("http://127.0.0.1:{port}/configs/geo");
+    let body = request(&update, Method::POST, StatusCode::OK).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"updated": false})
+    );
+    Ok(())
+}

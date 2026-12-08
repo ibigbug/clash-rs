@@ -169,7 +169,9 @@ export function Settings() {
                   {geoMutation.error
                     ? geoMutation.error.message
                     : geoMutation.isSuccess
-                      ? t('settings.geoDataDone')
+                      ? geoMutation.data?.updated === false
+                        ? t('settings.geoDataNotConfigured')
+                        : t('settings.geoDataDone')
                       : t('settings.geoDataHint')}
                 </div>
               </div>

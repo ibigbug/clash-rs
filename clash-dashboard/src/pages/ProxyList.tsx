@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   getProxies, getProxyProviders, getProxyDelay, getProviderProxyDelay,
-  updateProxyProvider, healthcheckProvider,
+  updateProxyProvider, healthcheckProvider, isProxyDown,
 } from '../lib/api';
 import { Activity, RefreshCw, Zap } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
@@ -52,7 +52,7 @@ interface ProxyCardProps {
 
 function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
   const delay = getLastDelay(proxy.history);
-  const down = proxy.alive === false;
+  const down = isProxyDown(proxy);
   const latencyColor = down ? DOWN_COLOR : getLatencyColor(delay);
   const typeStyle = getProxyTypeBadgeStyle(proxy.type);
   const { t } = useI18n();
@@ -63,12 +63,11 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
       style={{
         background: 'var(--color-proxy-card-bg)',
         borderColor: 'var(--color-separator)',
-        opacity: down ? 0.6 : undefined,
       }}
       title={down ? t('common.unavailableHint') : undefined}
     >
       <div className="flex-1 min-w-0">
-        <div className="text-[13px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
+        <div className="text-[13px] font-medium truncate" style={{ color: down ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)' }}>
           {proxy.name}
         </div>
         <div className="flex items-center gap-1.5 mt-0.5">

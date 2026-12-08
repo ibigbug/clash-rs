@@ -79,7 +79,9 @@ async fn update_geo(
         Err(anyhow::anyhow!("could not signal GeoData update"))
     };
     match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        // Still a success for clients that only check the status code.
+        Ok(false) => Json(json!({"updated": false})).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"message": format!("{e:#}")})),
