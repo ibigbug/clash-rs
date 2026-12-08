@@ -158,9 +158,12 @@ fn cipher_preference() -> &'static [russh::cipher::Name] {
         AES_128_CTR, AES_128_GCM, AES_192_CTR, AES_256_CTR, AES_256_GCM,
         CHACHA20_POLY1305,
     };
+    // AES-256-GCM before AES-128-GCM: russh negotiates one cipher for both
+    // directions, so a server that offers only AES-256-GCM server-to-client
+    // still works, as it did with russh's defaults.
     const AES_FIRST: &[russh::cipher::Name] = &[
-        AES_128_GCM,
         AES_256_GCM,
+        AES_128_GCM,
         CHACHA20_POLY1305,
         AES_128_CTR,
         AES_192_CTR,
@@ -168,8 +171,8 @@ fn cipher_preference() -> &'static [russh::cipher::Name] {
     ];
     const CHACHA_FIRST: &[russh::cipher::Name] = &[
         CHACHA20_POLY1305,
-        AES_128_GCM,
         AES_256_GCM,
+        AES_128_GCM,
         AES_128_CTR,
         AES_192_CTR,
         AES_256_CTR,
