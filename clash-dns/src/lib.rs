@@ -67,15 +67,7 @@ pub(crate) mod tests {
 
     pub(crate) fn setup_default_crypto_provider() {
         CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-            #[cfg(feature = "aws-lc-rs")]
-            {
-                let _ =
-                    rustls::crypto::aws_lc_rs::default_provider().install_default();
-            }
-            #[cfg(feature = "ring")]
-            {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
     }
 }

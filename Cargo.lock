@@ -924,13 +924,11 @@ dependencies = [
  "aws-lc-rs",
  "blake2 0.10.6",
  "chacha20poly1305 0.10.1",
- "constant_time_eq 0.4.2",
  "hmac 0.12.1",
  "nix 0.30.1",
  "parking_lot",
  "portable-atomic",
  "rand_core 0.6.4",
- "ring",
  "tracing",
  "x25519-dalek 2.0.1",
 ]
@@ -1302,7 +1300,6 @@ dependencies = [
  "arc-swap",
  "arti-client",
  "async-trait",
- "aws-lc-rs",
  "axum",
  "axum-macros",
  "base64 0.23.1",
@@ -1440,7 +1437,6 @@ name = "clash-rs"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "aws-lc-rs",
  "clap",
  "clash-lib",
  "ctrlc",
@@ -1581,12 +1577,6 @@ name = "constant_time_eq"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
-
-[[package]]
-name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "constant_time_eq"
@@ -2865,18 +2855,6 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
-name = "fastbloom"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
-dependencies = [
- "foldhash 0.2.0",
- "libm",
- "portable-atomic",
- "siphasher",
-]
 
 [[package]]
 name = "fastrand"
@@ -5334,7 +5312,6 @@ dependencies = [
  "lru-slab",
  "rand 0.10.4",
  "rand_pcg",
- "ring",
  "rustc-hash 2.1.2",
  "rustls",
  "rustls-pki-types",
@@ -6766,7 +6743,7 @@ dependencies = [
 [[package]]
 name = "quinn-congestions"
 version = "0.1.0"
-source = "git+https://github.com/proxy-rs/quinn-congestions.git#83052f7da6f59d70792f9abb7b62b171cdc0d443"
+source = "git+https://github.com/ibigbug/quinn-congestions.git?branch=no-default-crypto-83052f7#5dccc4324e852325fc28d6c8cc2ca5fd1e62f6f9"
 dependencies = [
  "quinn 0.12.0",
  "quinn-proto 0.12.0",
@@ -6824,7 +6801,6 @@ source = "git+https://github.com/Tipuch/quinn.git?branch=bbrv3#762128e9e8017e8ff
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "fastbloom",
  "getrandom 0.4.3",
  "lru-slab",
  "rand 0.10.4",
@@ -6833,7 +6809,6 @@ dependencies = [
  "rustc-hash 2.1.2",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",
@@ -6853,7 +6828,6 @@ dependencies = [
  "lru-slab",
  "rand 0.10.4",
  "rand_pcg",
- "ring",
  "rustc-hash 2.1.2",
  "rustls-jls",
  "rustls-pki-types",
@@ -7090,7 +7064,6 @@ checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
  "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -7449,7 +7422,6 @@ dependencies = [
  "polyval 0.7.1",
  "rand 0.10.4",
  "rand_core 0.10.1",
- "ring",
  "rsa 0.10.0-rc.18",
  "russh-cryptovec",
  "russh-util",
@@ -7604,7 +7576,6 @@ dependencies = [
  "aes-gcm 0.10.3",
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -8279,7 +8250,6 @@ dependencies = [
  "quinn-jls",
  "quinn-proto-jls",
  "rcgen",
- "ring",
  "rustls",
  "rustls-jls",
  "sendfd",
@@ -12423,7 +12393,6 @@ dependencies = [
  "lazy_static",
  "nom 7.1.3",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",
