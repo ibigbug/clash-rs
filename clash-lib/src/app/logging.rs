@@ -244,14 +244,14 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    let (filter, filter_handle) = reload::Layer::new(filter.boxed());
+    let (filter, filter_handle) = reload::Layer::new(exclude_internal(filter));
     let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let subscriber = subscriber.with(console_subscriber::spawn());
     // Telemetry builds enable `tokio=trace,runtime=trace` globally for the
     // console, so the output layers need their own filter to drop those
-    // events. Other builds exclude them in the global directives instead (see
-    // `parse_log_filters`): a per-layer filter beside the global one stops
+    // events. Other builds exclude them in the global filter instead (see
+    // `exclude_internal`): a per-layer filter beside the global one stops
     // tracing from caching "never" for disabled callsites, which makes every
     // disabled per-packet span and tokio instrumentation event re-run the
     // whole filter chain.
@@ -343,16 +343,30 @@ fn runtime_log_filter(
             || !is_core_target(meta.target())
             || *meta.level() <= threshold
     });
-    Ok(filter.and_then(core_events).boxed())
+    Ok(exclude_internal(filter.and_then(core_events)))
+}
+
+/// Without telemetry, no output wants events whose target mentions `tokio`
+/// or `runtime` (Tokio's own instrumentation, and core targets such as
+/// `clash_lib::app::dns::runtime`), so drop them in the global filter.
+/// Unlike a per-layer filter, a global `filter_fn` is evaluated once per
+/// callsite and its "never" is cached. Telemetry builds keep those events
+/// for the Tokio console and filter them per output layer instead.
+fn exclude_internal<L>(filter: L) -> LogFilter
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    #[cfg(not(feature = "telemetry"))]
+    let filter = filter.and_then(filter_fn(|meta| {
+        !meta.target().contains("tokio") && !meta.target().contains("runtime")
+    }));
+    filter.boxed()
 }
 
 fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
     // The Tokio console needs both directives at startup and after a reload.
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let directives = format!("{directives},tokio=trace,runtime=trace");
-    // Without the console, Tokio's own instrumentation is never logged.
-    #[cfg(not(feature = "telemetry"))]
-    let directives = format!("{directives},tokio=off,runtime=off");
 
     // EnvFilter uses comma-separated directives. A target can be followed by
     // a span selector ('['), a level ('='), or the end of the directive.
@@ -471,6 +485,23 @@ mod tests {
                     .entered();
             assert!(event_enabled!(target: "clash_lib_extra", Level::TRACE));
             assert!(!event_enabled!(target: "clash_lib::app", Level::DEBUG));
+        });
+    }
+
+    #[cfg(not(feature = "telemetry"))]
+    #[test]
+    fn runtime_filter_drops_tokio_and_runtime_targets() {
+        let (_, runtime_base) = parse_log_filters("trace").unwrap();
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        tracing::subscriber::with_default(registry().with(filter), || {
+            use tracing::{Level, event_enabled};
+            assert!(!event_enabled!(target: "tokio::task", Level::WARN));
+            assert!(!event_enabled!(target: "runtime::resource", Level::WARN));
+            assert!(!event_enabled!(
+                target: "clash_lib::app::dns::runtime",
+                Level::WARN
+            ));
+            assert!(event_enabled!(target: "clash_lib::app::dns", Level::WARN));
         });
     }
 
