@@ -12103,7 +12103,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 [[package]]
 name = "wind-base"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12120,7 +12120,7 @@ dependencies = [
 [[package]]
 name = "wind-core"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12143,7 +12143,7 @@ dependencies = [
 [[package]]
 name = "wind-geodata"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "geosite-rs",
  "memmap2",
@@ -12155,7 +12155,7 @@ dependencies = [
 [[package]]
 name = "wind-naive"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "async-trait",
  "eyre",
@@ -12173,12 +12173,13 @@ dependencies = [
 [[package]]
 name = "wind-quic"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "aws-lc-rs",
  "bytes",
  "bytesize",
  "eyre",
+ "portable-atomic",
  "quinn 0.12.0",
  "quinn-congestions",
  "rustls",
@@ -12194,7 +12195,7 @@ dependencies = [
 [[package]]
 name = "wind-rule"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "ipnet",
  "regex",
@@ -12203,7 +12204,7 @@ dependencies = [
 [[package]]
 name = "wind-sniff"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "bytes",
  "eyre",
@@ -12219,7 +12220,7 @@ dependencies = [
 [[package]]
 name = "wind-tuic"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=5012e65d776c330339c02ec7fdf76ac2d87922b2#5012e65d776c330339c02ec7fdf76ac2d87922b2"
+source = "git+https://github.com/rust-proxy/wind?rev=f0d592f98c5f4e2eef01803645dd48ae0e42aac9#f0d592f98c5f4e2eef01803645dd48ae0e42aac9"
 dependencies = [
  "arc-swap",
  "async-trait",
