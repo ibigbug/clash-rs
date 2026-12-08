@@ -19,7 +19,11 @@ use tracing_opentelemetry::OpenTelemetryLayer;
 #[cfg(target_os = "ios")]
 use tracing_oslog::OsLogger;
 use tracing_subscriber::{
-    EnvFilter, Layer, Registry, filter::filter_fn, fmt::time::LocalTime, prelude::*,
+    EnvFilter, Layer, Registry,
+    filter::{FilterExt, filter_fn},
+    fmt::time::LocalTime,
+    layer::{Context, Filter},
+    prelude::*,
     reload,
 };
 
@@ -244,18 +248,19 @@ fn setup_logging_inner(
     #[cfg(feature = "telemetry")]
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 
-    let (filter, filter_handle) = reload::Layer::new(exclude_internal(filter));
+    let (filter, filter_handle) = reload::Layer::new(global_filter(filter));
     let subscriber = tracing_subscriber::registry().with(filter);
     #[cfg(all(feature = "telemetry", tokio_unstable))]
     let subscriber = subscriber.with(console_subscriber::spawn());
     // Telemetry builds enable `tokio=trace,runtime=trace` globally for the
-    // console, so the output layers need their own filter to drop those
-    // events. Other builds exclude them in the global filter instead (see
-    // `exclude_internal`): a per-layer filter beside the global one stops
+    // console, and iOS also logs to OsLogger, which keeps every event; there
+    // the output layers need their own filter to drop those events. Other
+    // builds exclude them in the global filter instead (see
+    // `global_filter`): a per-layer filter beside the global one stops
     // tracing from caching "never" for disabled callsites, which makes every
     // disabled per-packet span and tokio instrumentation event re-run the
     // whole filter chain.
-    #[cfg(feature = "telemetry")]
+    #[cfg(any(feature = "telemetry", target_os = "ios"))]
     let exclude = filter_fn(|metadata| {
         !metadata.target().contains("tokio")
             && !metadata.target().contains("runtime")
@@ -296,7 +301,14 @@ fn setup_logging_inner(
                 .with(log_to_file_layer.map(|l| l.with_filter(exclude.clone())))
                 .with(log_stdout_layer.with_filter(exclude))
         }
-        #[cfg(not(feature = "telemetry"))]
+        #[cfg(all(not(feature = "telemetry"), target_os = "ios"))]
+        {
+            subscriber
+                .with(collector.with_filter(exclude.clone()))
+                .with(log_to_file_layer.map(|l| l.with_filter(exclude.clone())))
+                .with(log_stdout_layer.with_filter(exclude))
+        }
+        #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
         {
             subscriber
                 .with(collector)
@@ -343,24 +355,95 @@ fn runtime_log_filter(
             || !is_core_target(meta.target())
             || *meta.level() <= threshold
     });
-    Ok(exclude_internal(filter.and_then(core_events)))
+    Ok(global_filter(filter.and(core_events)))
 }
 
-/// Without telemetry, no output wants events whose target mentions `tokio`
-/// or `runtime` (Tokio's own instrumentation, and core targets such as
-/// `clash_lib::app::dns::runtime`), so drop them in the global filter.
-/// Unlike a per-layer filter, a global `filter_fn` is evaluated once per
-/// callsite and its "never" is cached. Telemetry builds keep those events
-/// for the Tokio console and filter them per output layer instead.
-fn exclude_internal<L>(filter: L) -> LogFilter
+/// Install `filter` as the global filter. Without telemetry (and outside
+/// iOS, where OsLogger keeps every event), no output wants events whose
+/// target mentions `tokio` or `runtime` (Tokio's own instrumentation, and
+/// core targets such as `clash_lib::app::dns::runtime`), so they are dropped
+/// here rather than by per-layer filters on each output.
+fn global_filter<F>(filter: F) -> LogFilter
 where
-    L: Layer<Registry> + Send + Sync + 'static,
+    F: Filter<Registry> + Send + Sync + 'static,
 {
-    #[cfg(not(feature = "telemetry"))]
-    let filter = filter.and_then(filter_fn(|meta| {
+    #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
+    let filter = filter.and(filter_fn(|meta| {
         !meta.target().contains("tokio") && !meta.target().contains("runtime")
     }));
-    filter.boxed()
+    GlobalFilter(filter).boxed()
+}
+
+/// Runs a [`Filter`] as a global filter layer.
+///
+/// Combining filters with [`Layer::and_then`] over a `Registry` turns a
+/// "never" from the inner filter into "sometimes" whenever the outer one
+/// says "always", so disabled callsites (e.g. quinn's per-packet spans) are
+/// re-evaluated on every hit. [`FilterExt::and`] keeps "never" from either
+/// side, and this adapter hands that interest to tracing unchanged, so the
+/// decision is cached.
+struct GlobalFilter<F>(F);
+
+impl<F> Layer<Registry> for GlobalFilter<F>
+where
+    F: Filter<Registry> + 'static,
+{
+    fn register_callsite(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.0.callsite_enabled(meta)
+    }
+
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: Context<'_, Registry>,
+    ) -> bool {
+        self.0.enabled(meta, &cx)
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: Context<'_, Registry>,
+    ) -> bool {
+        self.0.event_enabled(event, &cx)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        cx: Context<'_, Registry>,
+    ) {
+        self.0.on_new_span(attrs, id, cx)
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        cx: Context<'_, Registry>,
+    ) {
+        self.0.on_record(id, values, cx)
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_enter(id, cx)
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_exit(id, cx)
+    }
+
+    fn on_close(&self, id: tracing::span::Id, cx: Context<'_, Registry>) {
+        self.0.on_close(id, cx)
+    }
 }
 
 fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)> {
@@ -488,7 +571,7 @@ mod tests {
         });
     }
 
-    #[cfg(not(feature = "telemetry"))]
+    #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
     #[test]
     fn runtime_filter_drops_tokio_and_runtime_targets() {
         let (_, runtime_base) = parse_log_filters("trace").unwrap();
@@ -503,6 +586,49 @@ mod tests {
             ));
             assert!(event_enabled!(target: "clash_lib::app::dns", Level::WARN));
         });
+    }
+
+    /// Disabled callsites must get `Interest::never`, which tracing caches,
+    /// both from the startup filter and after a runtime level change.
+    #[test]
+    fn global_filter_caches_disabled_callsites() {
+        use tracing::{
+            Level, Metadata,
+            callsite::{Callsite, Identifier},
+            field::FieldSet,
+            metadata::Kind,
+            subscriber::Interest,
+        };
+        use tracing_subscriber::Layer;
+
+        struct PacketSpan;
+        static CALLSITE: PacketSpan = PacketSpan;
+        static META: Metadata<'static> = Metadata::new(
+            "packet",
+            "quinn_proto::connection",
+            Level::TRACE,
+            None,
+            None,
+            None,
+            FieldSet::new(&[], Identifier(&CALLSITE)),
+            Kind::SPAN,
+        );
+        impl Callsite for PacketSpan {
+            fn set_interest(&self, _: Interest) {}
+
+            fn metadata(&self) -> &Metadata<'_> {
+                &META
+            }
+        }
+
+        let (startup, runtime_base) = parse_log_filters("warn,clash=info").unwrap();
+        assert!(
+            super::global_filter(startup)
+                .register_callsite(&META)
+                .is_never()
+        );
+        let runtime = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        assert!(runtime.register_callsite(&META).is_never());
     }
 
     #[test]
