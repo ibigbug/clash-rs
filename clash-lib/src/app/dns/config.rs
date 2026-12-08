@@ -357,14 +357,9 @@ impl TryFrom<&crate::config::def::Config> for Config {
         // Shared TUN profiles can enable DNS with only bootstrap servers.
         let use_default_upstream = dc.enable
             && dc.nameserver.is_empty()
-            && c.tun.as_ref().is_some_and(|tun| {
-                tun.enable
-                    && (tun.stack.is_some()
-                        || tun.auto_detect_interface.is_some()
-                        || tun.auto_route.is_some()
-                        || !tun.route_address.is_empty()
-                        || !tun.route_exclude_address.is_empty())
-            });
+            && c.tun
+                .as_ref()
+                .is_some_and(|tun| tun.enable && tun.is_mihomo());
         let upstream = if use_default_upstream {
             &dc.default_nameserver
         } else {
