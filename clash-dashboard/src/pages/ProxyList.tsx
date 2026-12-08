@@ -18,6 +18,8 @@ function getLastDelay(history: Proxy['history']): number | undefined {
   return history[history.length - 1]?.delay;
 }
 
+const DOWN_COLOR = '#ff3b30';
+
 function getLatencyColor(delay: number | undefined): string {
   if (!delay || delay === 0) return '#8e8e93';
   if (delay < 200) return '#34c759';
@@ -50,14 +52,20 @@ interface ProxyCardProps {
 
 function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
   const delay = getLastDelay(proxy.history);
-  const latencyColor = getLatencyColor(delay);
+  const down = proxy.alive === false;
+  const latencyColor = down ? DOWN_COLOR : getLatencyColor(delay);
   const typeStyle = getProxyTypeBadgeStyle(proxy.type);
   const { t } = useI18n();
 
   return (
     <div
       className="flex items-center gap-3 px-4 py-3 rounded-xl border"
-      style={{ background: 'var(--color-proxy-card-bg)', borderColor: 'var(--color-separator)' }}
+      style={{
+        background: 'var(--color-proxy-card-bg)',
+        borderColor: 'var(--color-separator)',
+        opacity: down ? 0.6 : undefined,
+      }}
+      title={down ? t('common.unavailableHint') : undefined}
     >
       <div className="flex-1 min-w-0">
         <div className="text-[13px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
@@ -72,7 +80,7 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
           </span>
           <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: latencyColor }} />
           <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
-            {delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
+            {down ? t('common.unavailable') : delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
           </span>
         </div>
       </div>

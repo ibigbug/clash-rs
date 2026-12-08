@@ -1142,6 +1142,12 @@ async fn test_version_endpoint() {
         Some(false),
         "'meta' field should be false"
     );
+    let commit = env!("CLASH_GIT_SHA_SHORT");
+    if commit.is_empty() {
+        assert!(json.get("commit").is_none(), "'commit' should be omitted");
+    } else {
+        assert_eq!(json.get("commit").and_then(|v| v.as_str()), Some(commit));
+    }
 }
 
 /// An embedded instance must not restart or replace the host executable.

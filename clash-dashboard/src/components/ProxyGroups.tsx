@@ -9,6 +9,8 @@ const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
 const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
 
+const DOWN_COLOR = '#ff3b30';
+
 function getLatencyColor(delay: number | undefined): string {
   if (!delay || delay === 0) return '#8e8e93';
   if (delay < 200) return '#34c759';
@@ -242,7 +244,8 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                         const history = proxy?.history ?? [];
                         const latency = getLastDelay(history);
                         const isSelected = group.now === proxyName;
-                        const latencyColor = getLatencyColor(latency);
+                        const down = proxy?.alive === false;
+                        const latencyColor = down ? DOWN_COLOR : getLatencyColor(latency);
                         const inner = (
                           <>
                             <div className="flex items-center gap-1 mb-0.5">
@@ -263,13 +266,14 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                                 className="text-[10px] font-mono"
                                 style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                               >
-                                {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
+                                {down ? t('common.unavailable') : latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                               </span>
                             </div>
                           </>
                         );
 
                         const chipStyle = {
+                          ...(down && !isSelected ? { opacity: 0.6 } : {}),
                           ...(isSelected
                             ? { background: '#0071e3', borderColor: '#0071e3' }
                             : { background: 'var(--color-input-focus-bg)', borderColor: 'var(--color-separator)' }),
@@ -281,6 +285,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             onClick={() => selectMutation.mutate({ group: group.name, proxy: proxyName })}
                             className="px-3 py-2 rounded-lg text-left border transition-all"
                             style={{ ...chipStyle, cursor: 'pointer' }}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </button>
@@ -289,6 +294,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             key={proxyName}
                             className="px-3 py-2 rounded-lg text-left border"
                             style={chipStyle}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </div>

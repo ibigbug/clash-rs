@@ -50,11 +50,16 @@ fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("GITHUB_SHA"))
         .and_then(|v| v.into_string().ok());
 
+    let short_sha = git_sha
+        .as_deref()
+        .map(|sha| sha.get(..7).unwrap_or(sha).to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=CLASH_GIT_SHA_SHORT={short_sha}");
+
     let version = if let Some(ref git_ref_val) = git_ref
         && git_ref_val == "refs/heads/master"
-        && let Some(ref sha) = git_sha
+        && !short_sha.is_empty()
     {
-        let short_sha = &sha[..7.min(sha.len())];
         // Nightly release below
         format!("{}-alpha+sha.{short_sha}", env!("CARGO_PKG_VERSION"))
     } else {

@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { getVersion, upgrade } from '../lib/api';
+import { getVersion, upgrade, updateGeoData } from '../lib/api';
 import { getApiUrl, getSecret, setApiUrl, setSecret } from '../lib/settings';
-import { Save, AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
+import { Save, AlertTriangle, CheckCircle, XCircle, Globe } from 'lucide-react';
 import { LOCALES, LOCALE_LABELS, useI18n } from '../i18n';
 
 function isDevMode(): boolean {
@@ -32,6 +32,7 @@ export function Settings() {
   });
 
   const upgradeMutation = useMutation({ mutationFn: upgrade });
+  const geoMutation = useMutation({ mutationFn: updateGeoData });
 
   const isConnected = !!data && !error;
   const showDevPrompt = isDevMode() && !isConnected && !localStorage.getItem('clash-api-url');
@@ -46,7 +47,10 @@ export function Settings() {
     const previousUrl = getApiUrl();
     setApiUrl(apiUrl);
     // A result from another core must not show up for this one.
-    if (getApiUrl() !== previousUrl) upgradeMutation.reset();
+    if (getApiUrl() !== previousUrl) {
+      upgradeMutation.reset();
+      geoMutation.reset();
+    }
     setSecret(secret);
     setSaved(true);
     saveTimersRef.current.push(window.setTimeout(() => setSaved(false), 2000));
@@ -109,7 +113,12 @@ export function Settings() {
           {isConnected ? (
             <>
               <div className="text-[15px] font-semibold text-white">{t('settings.connected')}</div>
-              <div className="text-[13px] font-mono text-white/80">v{data.version}</div>
+              <div className="text-[13px] font-mono text-white/80">
+                v{data.version}
+                {data.commit && (
+                  <span title={t('settings.commit')}> · {data.commit}</span>
+                )}
+              </div>
               {upgradeMutation.data && (
                 <div className="text-[12px] text-white/80">
                   {t('settings.updateDone', { version: upgradeMutation.data.version })}
@@ -141,6 +150,41 @@ export function Settings() {
           </button>
         )}
       </div>
+
+      {/* Core data */}
+      {isConnected && (
+        <div>
+          <div
+            className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
+            style={{ color: 'var(--color-text-secondary)' }}
+          >
+            {t('settings.coreData')}
+          </div>
+          <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
+            <div className="flex items-center gap-3 px-4 py-3" style={{ minHeight: 52 }}>
+              <Globe size={16} style={{ color: 'var(--color-text-secondary)', flexShrink: 0 }} />
+              <div className="min-w-0">
+                <div className="text-[15px]" style={{ color: 'var(--color-text-primary)' }}>{t('settings.geoData')}</div>
+                <div className="text-[12px] break-words" style={{ color: geoMutation.error ? '#ff3b30' : 'var(--color-text-secondary)' }}>
+                  {geoMutation.error
+                    ? geoMutation.error.message
+                    : geoMutation.isSuccess
+                      ? t('settings.geoDataDone')
+                      : t('settings.geoDataHint')}
+                </div>
+              </div>
+              <button
+                onClick={() => geoMutation.mutate()}
+                disabled={geoMutation.isPending}
+                className="ml-auto flex-shrink-0 px-3 py-1.5 rounded-lg text-[13px] font-semibold disabled:opacity-60"
+                style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
+              >
+                {geoMutation.isPending ? t('settings.updating') : t('settings.update')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* API URL InsetGroup */}
       <div>

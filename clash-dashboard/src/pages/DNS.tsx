@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { queryDNS } from '../lib/api';
-import { Search } from 'lucide-react';
+import { useMutation } from '@tanstack/react-query';
+import { queryDNS, flushDnsCache, flushFakeIpCache } from '../lib/api';
+import { Search, Trash2 } from 'lucide-react';
 import type { DNSQueryResult } from '../lib/api';
 import { useI18n } from '../i18n';
 
@@ -18,6 +19,24 @@ function getTypeBadgeStyle(typeNum: number): { background: string; color: string
       return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
 }
 
+function FlushButton({ label, doneLabel, mutation }: {
+  label: string;
+  doneLabel: string;
+  mutation: { mutate: () => void; isPending: boolean; isSuccess: boolean };
+}) {
+  return (
+    <button
+      onClick={() => mutation.mutate()}
+      disabled={mutation.isPending}
+      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[13px] font-medium transition-colors disabled:opacity-50"
+      style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-primary)' }}
+    >
+      <Trash2 size={13} />
+      {mutation.isSuccess ? doneLabel : label}
+    </button>
+  );
+}
+
 export function DNS() {
   const { t } = useI18n();
   const [hostname, setHostname] = useState('');
@@ -25,6 +44,8 @@ export function DNS() {
   const [result, setResult] = useState<DNSQueryResult | null>(null);
   const [error, setError] = useState<{ message?: string } | null>(null);
   const [loading, setLoading] = useState(false);
+  const flushDns = useMutation({ mutationFn: flushDnsCache });
+  const flushFakeIp = useMutation({ mutationFn: flushFakeIpCache });
 
   async function handleQuery() {
     const normalizedHostname = hostname.trim();
@@ -44,7 +65,30 @@ export function DNS() {
 
   return (
     <div className="p-6 space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('dns.title')}</h1>
+      <div className="flex flex-wrap items-center gap-2">
+        <h1 className="text-2xl font-bold tracking-tight mr-auto" style={{ color: 'var(--color-text-primary)' }}>{t('dns.title')}</h1>
+        <FlushButton
+          label={t('dns.flushDns')}
+          doneLabel={t('dns.flushed')}
+          mutation={flushDns}
+        />
+        <FlushButton
+          label={t('dns.flushFakeIp')}
+          doneLabel={t('dns.flushed')}
+          mutation={flushFakeIp}
+        />
+      </div>
+
+      {(flushDns.error || flushFakeIp.error) && (
+        <div
+          className="rounded-xl px-4 py-3 text-[13px]"
+          style={{ background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.2)', color: '#ff3b30' }}
+        >
+          {flushFakeIp.error?.message.includes('fakeip is not enabled')
+            ? t('dns.fakeIpDisabled')
+            : (flushDns.error ?? flushFakeIp.error)?.message}
+        </div>
+      )}
 
       {/* Query form */}
       <div className="flex gap-2">

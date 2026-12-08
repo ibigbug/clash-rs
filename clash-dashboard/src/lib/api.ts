@@ -3,8 +3,10 @@ import { getApiUrl, getSecret } from './settings';
 // Types
 export interface Version {
   version: string;
-  premium: boolean;
+  premium?: boolean;
   meta: boolean;
+  /** Short commit SHA; absent when the core was built without one. */
+  commit?: string;
 }
 
 export interface InboundEndpoint {
@@ -255,6 +257,13 @@ export const getConnections = () => request<ConnectionsData>('/connections');
 export const closeAllConnections = () => request<void>('/connections', { method: 'DELETE' });
 export const closeConnection = (id: string) =>
   request<void>(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// Caches
+export const flushFakeIpCache = () => request<void>('/cache/fakeip/flush', { method: 'POST' });
+export const flushDnsCache = () => request<void>('/cache/dns/flush', { method: 'POST' });
+
+// GeoData
+export const updateGeoData = () => request<void>('/configs/geo', { method: 'POST' });
 
 // DNS
 export const queryDNS = (name: string, type: string) =>
