@@ -64,8 +64,10 @@ fn set_fake_ip_gateway(
         }
         Some(gateway) => {
             if let Ok(gateway) = gateway.parse::<ipnet::Ipv6Net>()
-                && dns::config::fake_ipv6_lease_range(range)
-                    .contains(&gateway.addr().to_bits())
+                && dns
+                    .fake_ip_range6
+                    .leases()
+                    .is_some_and(|leases| leases.contains(&gateway.addr().to_bits()))
             {
                 return Err(Error::InvalidConfig(format!(
                     "tun.gateway-v6 {gateway} could be given to a domain: use one \

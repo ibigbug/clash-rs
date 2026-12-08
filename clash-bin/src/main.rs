@@ -94,6 +94,8 @@ fn tune_jemalloc() {}
 
 extern crate clash_lib as clash;
 
+mod signals;
+
 use clap::Parser;
 use clash::TokioRuntime;
 use std::{
@@ -298,17 +300,21 @@ fn main() -> anyhow::Result<()> {
     let config = parse_config()
         .inspect_err(|err| eprintln!("Failed to parse configuration: {err}"))?;
 
+    let mut launch_dir = None;
     if cli.compatibility {
         println!(
             "Compatibility mode enabled. This may cause some issues, but it is \
              recommended to enable this if you are using clash verge."
         );
         if cli.directory.is_some() {
-            clash::change_working_dir(&directory)?;
+            // A restart returns to the launch directory, as relative
+            // command-line arguments refer to it.
+            launch_dir = std::env::current_dir().ok();
+            std::env::set_current_dir(&directory)?;
         }
     }
 
-    clash::handle_sigterm();
+    signals::handle()?;
     clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),
@@ -323,6 +329,7 @@ fn main() -> anyhow::Result<()> {
             controller_pipe_sddl: pipe_sddl_override(cli.controller_pipe_sddl),
             compatibility: cli.compatibility,
             standalone: true,
+            launch_dir,
         },
     )
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;
