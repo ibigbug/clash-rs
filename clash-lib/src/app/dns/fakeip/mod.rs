@@ -64,14 +64,14 @@ pub struct Pool {
     first: u128,
     last: u128,
     next: u128,
-    reserved: Option<u128>,
+    reserved: Vec<net::IpAddr>,
     store: Box<dyn Store>,
 }
 
 impl Pool {
     /// Addresses handed out from `ipnet`, as integers. IPv4 keeps its
     /// existing .2 start; IPv6 reserves ::0 through ::3 and the last address,
-    /// matching mihomo.
+    /// leaving these addresses available for the TUN gateway and DNS.
     pub(crate) fn leases(ipnet: ipnet::IpNet) -> std::ops::RangeInclusive<u128> {
         match ipnet {
             ipnet::IpNet::V4(net) => {
@@ -92,40 +92,46 @@ impl Pool {
             first,
             last,
             next: first,
-            reserved: None,
+            reserved: Vec::new(),
             store,
         }
     }
 
-    pub(super) fn with_tun_broadcast(mut self, broadcast: net::Ipv4Addr) -> Self {
-        let addr = u128::from(broadcast.to_bits());
-        if self.ipnet.network().is_ipv4() && (self.first..=self.last).contains(&addr)
-        {
-            if addr == self.first {
-                self.first += 1;
-                self.next = self.first;
-            } else if addr == self.last {
-                self.last -= 1;
-            } else {
-                self.reserved = Some(addr);
-            }
+    fn ip_at(net: ipnet::IpNet, addr: u128) -> net::IpAddr {
+        match net {
+            ipnet::IpNet::V4(_) => net::Ipv4Addr::from_bits(addr as u32).into(),
+            ipnet::IpNet::V6(_) => net::Ipv6Addr::from_bits(addr).into(),
         }
-        self
+    }
+
+    pub(super) fn available_leases(
+        net: ipnet::IpNet,
+        reserved: &[net::IpAddr],
+    ) -> impl DoubleEndedIterator<Item = u128> + '_ {
+        Self::leases(net)
+            .filter(move |&addr| !reserved.contains(&Self::ip_at(net, addr)))
+    }
+
+    pub(super) fn with_reserved(mut self, reserved: &[net::IpAddr]) -> Option<Self> {
+        let mut leases = Self::available_leases(self.ipnet, reserved);
+        self.first = leases.next()?;
+        self.last = leases.next_back().unwrap_or(self.first);
+        self.next = self.first;
+        self.reserved = reserved.to_vec();
+        Some(self)
     }
 
     fn take_next(&mut self) -> net::IpAddr {
-        let addr = self.next;
-        self.next = if addr == self.last {
-            self.first
-        } else {
-            addr + 1
-        };
-        if self.reserved == Some(self.next) {
-            self.next += 1;
-        }
-        match self.ipnet {
-            ipnet::IpNet::V4(_) => net::Ipv4Addr::from_bits(addr as u32).into(),
-            ipnet::IpNet::V6(_) => net::Ipv6Addr::from_bits(addr).into(),
+        let ip = Self::ip_at(self.ipnet, self.next);
+        loop {
+            self.next = if self.next == self.last {
+                self.first
+            } else {
+                self.next + 1
+            };
+            if !self.reserved.contains(&Self::ip_at(self.ipnet, self.next)) {
+                return ip;
+            }
         }
     }
 
@@ -135,7 +141,7 @@ impl Pool {
             (ipnet::IpNet::V6(_), net::IpAddr::V6(ip)) => ip.to_bits(),
             _ => return false,
         };
-        (self.first..=self.last).contains(&addr) && self.reserved != Some(addr)
+        (self.first..=self.last).contains(&addr) && !self.reserved.contains(&ip)
     }
 
     pub async fn lookup(&mut self, host: &str) -> net::IpAddr {
@@ -203,7 +209,7 @@ mod tests {
             ))
             .try_parse_strict()
             .unwrap();
-            let broadcast = config.dns.tun_broadcast.unwrap();
+            let broadcast = config.tun.gateway.broadcast();
             assert_eq!(broadcast, net::Ipv4Addr::new(198, 19, 0, 3));
             let mut store = InMemStore::new(16);
             store.put_by_ip(broadcast.into(), "old.test").await;
@@ -211,7 +217,8 @@ mod tests {
                 config.dns.fake_ip_range.0.unwrap().into(),
                 Box::new(store),
             )
-            .with_tun_broadcast(broadcast);
+            .with_reserved(&config.dns.tun_reserved_ips)
+            .unwrap();
             assert_eq!(pool.reverse_lookup(broadcast.into()).await, None);
             assert!(!pool.is_fake_ip(broadcast.into()).await);
             assert_eq!(
@@ -222,6 +229,55 @@ mod tests {
                 assert_ne!(pool.lookup(&format!("{i}.test")).await, broadcast);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn adapter_dns_and_broadcast_are_excluded_from_cached_and_recycled_leases()
+    {
+        use super::Store;
+        let yaml = "ipv6: true\ndns: {enable: true, ipv6: true, enhanced-mode: \
+                    fake-ip, fake-ip-range: '198.18.0.1/29', fake-ip-range6: \
+                    'fd00::/125', nameserver: [192.0.2.53]}\ntun: {enable: true, \
+                    stack: mixed, gateway-v6: 'fd00::3/125', dns-hijack: \
+                    ['192.0.2.53:53']}";
+        let config = crate::Config::Str(yaml.into()).try_parse_strict().unwrap();
+        let reserved = &config.dns.tun_reserved_ips;
+        for (net, dns) in [
+            (config.dns.fake_ip_range.0.unwrap().into(), "198.18.0.2"),
+            (config.dns.fake_ip_range6.0.unwrap().into(), "fd00::4"),
+        ] {
+            let dns = dns.parse::<net::IpAddr>().unwrap();
+            assert!(
+                config
+                    .tun
+                    .dns_interception
+                    .matches((dns, 53).into(), crate::session::Network::Tcp)
+            );
+            let mut store = InMemStore::new(16);
+            store.put_by_ip(dns, "cached.test").await;
+            let mut pool = Pool::new(net, Box::new(store))
+                .with_reserved(reserved)
+                .unwrap();
+            assert_eq!(pool.reverse_lookup(dns).await, None);
+            assert!(!pool.is_fake_ip(dns).await);
+            assert!(!reserved.contains(&pool.lookup("cached.test").await));
+            for i in 0..12 {
+                assert!(
+                    !reserved.contains(&pool.lookup(&format!("{i}.test")).await)
+                );
+            }
+        }
+
+        let exhausted =
+            crate::Config::Str(yaml.replace("198.18.0.1/29", "198.18.0.1/30"))
+                .try_parse_strict()
+                .err()
+                .unwrap();
+        assert!(
+            exhausted
+                .to_string()
+                .contains("no addresses available for fake IP leases")
+        );
     }
 
     #[tokio::test]

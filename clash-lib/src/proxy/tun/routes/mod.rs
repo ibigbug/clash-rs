@@ -76,7 +76,17 @@ pub(super) fn configure_existing_dns(
     name: &str,
 ) -> std::io::Result<()> {
     if cfg.dns_mode.is_some() {
-        windows::configure_dns(cfg, &tun_interface(name)?)?;
+        let iface = tun_interface(name)?;
+        if windows::existing_dns_is_reachable(cfg, |ip| {
+            windows::routes_to_interface(ip, iface.index)
+        }) {
+            windows::configure_dns(cfg, &iface)?;
+        } else {
+            warn!(
+                "keeping DNS on existing TUN {name}: configured DNS servers are \
+                 not routed through the adapter"
+            );
+        }
     }
     Ok(())
 }

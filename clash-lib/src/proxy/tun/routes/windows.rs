@@ -8,7 +8,7 @@ use crate::{
 use ipnet::IpNet;
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ptr::null_mut,
 };
 use tracing::{error, info, warn};
@@ -104,7 +104,6 @@ pub(super) fn configure_dns(
     iface: &OutboundInterface,
 ) -> io::Result<()> {
     use crate::config::{config::tun_dns_servers, def::TunDnsMode};
-    use std::net::IpAddr;
     let Some(mode) = cfg.dns_mode else {
         // Legacy dns-hijack: point the adapter at an address that routes into
         // the TUN so the Windows resolver's queries are intercepted.
@@ -234,14 +233,24 @@ pub(super) fn adapter_dns_server(
     cfg: &TunConfig,
     tun_index: u32,
 ) -> Option<Ipv4Addr> {
-    dns_server_v4(cfg, |ip| {
-        let destination: SOCKADDR_INET = SocketAddr::from((ip, 0)).into();
-        let mut index = 0;
-        let result = unsafe {
-            GetBestInterfaceEx((&raw const destination).cast(), &mut index)
-        };
-        result == ERROR_SUCCESS.0 && index == tun_index
-    })
+    dns_server_v4(cfg, |ip| routes_to_interface(ip.into(), tun_index))
+}
+
+pub(super) fn routes_to_interface(ip: IpAddr, index: u32) -> bool {
+    let destination: SOCKADDR_INET = SocketAddr::from((ip, 0)).into();
+    let mut best = 0;
+    let result =
+        unsafe { GetBestInterfaceEx((&raw const destination).cast(), &mut best) };
+    result == ERROR_SUCCESS.0 && best == index
+}
+
+pub(super) fn existing_dns_is_reachable(
+    cfg: &TunConfig,
+    routed_to_tun: impl Fn(IpAddr) -> bool,
+) -> bool {
+    cfg.dns_mode == Some(crate::config::def::TunDnsMode::Disabled)
+        || crate::config::config::tun_dns_servers(cfg.gateway, cfg.gateway_v6)
+            .all(routed_to_tun)
 }
 
 fn dns_server_v4(
@@ -492,6 +501,24 @@ mod tests {
         .unwrap()
         .tun;
         assert_eq!(dns_server_v4(&cfg, |_| true), None);
+    }
+
+    #[test]
+    fn reused_adapter_checks_both_dns_routes_before_writing_either_family() {
+        use crate::config::def::TunDnsMode;
+        let mut cfg = TunConfig {
+            gateway: "198.18.0.1/30".parse().unwrap(),
+            gateway_v6: Some("fd00::1/126".parse().unwrap()),
+            dns_mode: Some(TunDnsMode::Native),
+            ..Default::default()
+        };
+        assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv4()));
+        assert!(!existing_dns_is_reachable(&cfg, |ip| ip.is_ipv6()));
+        let routed: [IpAddr; 2] =
+            ["198.18.0.2".parse().unwrap(), "fd00::2".parse().unwrap()];
+        assert!(existing_dns_is_reachable(&cfg, |ip| routed.contains(&ip)));
+        cfg.dns_mode = Some(TunDnsMode::Disabled);
+        assert!(existing_dns_is_reachable(&cfg, |_| false));
     }
 
     #[test]

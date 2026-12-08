@@ -9,7 +9,7 @@ use crate::{
 pub fn convert(
     before: Option<def::TunConfig>,
     ipv6: bool,
-    fake_ip_range: Option<ipnet::Ipv4Net>,
+    dns: &crate::app::dns::Config,
 ) -> Result<config::TunConfig, crate::Error> {
     match before {
         Some(t) if cfg!(target_os = "linux") && t.enable && t.auto_redirect => {
@@ -22,7 +22,7 @@ pub fn convert(
         Some(t) => {
             let shared_defaults = t.uses_shared_profile_defaults();
             let auto_route = t.auto_route.unwrap_or(true);
-            let gateway = ipv4_gateway(&t, fake_ip_range)?;
+            let gateway = ipv4_gateway(&t, dns.fake_ip_range.0)?;
             let gateway_v6 = t
                 .gateway_v6
                 .as_deref()
@@ -38,20 +38,6 @@ pub fn convert(
                 // Use the same mark for the policy rule and outbound sockets.
                 so_mark.get_or_insert_with(|| t.route_table.into());
             }
-            // Auto follows the profile: hijack while the TUN owns routing,
-            // which macOS does not support.
-            let dns_mode = t
-                .dns_mode
-                .or(shared_defaults.then_some(def::TunDnsMode::Auto))
-                .map(|mode| match mode {
-                    def::TunDnsMode::Auto
-                        if auto_route && !cfg!(target_os = "macos") =>
-                    {
-                        def::TunDnsMode::Hijack
-                    }
-                    def::TunDnsMode::Auto => def::TunDnsMode::Disabled,
-                    mode => mode,
-                });
             let dns_interception = match t.dns_hijack {
                 Some(def::DnsHijack::Switch(true)) => config::TunDnsHijack::Udp53,
                 Some(def::DnsHijack::Switch(false)) => {
@@ -62,11 +48,46 @@ pub fn convert(
                 }
                 // A shared profile that leaves dns-hijack unset expects the
                 // port to be hijacked.
-                None if shared_defaults => {
+                None if shared_defaults && dns.enable => {
                     dns_targets(&["any:53".to_owned()], gateway, gateway_v6)?
                 }
                 None => config::TunDnsHijack::Disabled,
             };
+            // A system resolver cannot exchange intercepted DNS messages.
+            let dns_interception = if shared_defaults && !dns.enable {
+                config::TunDnsHijack::Disabled
+            } else {
+                dns_interception
+            };
+            // Auto follows the profile: hijack while the TUN owns routing,
+            // which macOS does not support.
+            let dns_mode = t
+                .dns_mode
+                .or(shared_defaults.then_some(def::TunDnsMode::Auto))
+                .map(|mode| match mode {
+                    def::TunDnsMode::Auto
+                        if auto_route
+                            && dns_interception.is_enabled()
+                            && !cfg!(target_os = "macos") =>
+                    {
+                        def::TunDnsMode::Hijack
+                    }
+                    def::TunDnsMode::Auto => def::TunDnsMode::Disabled,
+                    mode => mode,
+                });
+            if t.enable
+                && matches!(
+                    dns_mode,
+                    Some(def::TunDnsMode::Native | def::TunDnsMode::Hijack)
+                )
+                && !dns_interception.is_enabled()
+            {
+                return Err(Error::InvalidConfig(
+                    "tun.dns-mode native or hijack requires enabled DNS and DNS \
+                     interception"
+                        .into(),
+                ));
+            }
             Ok(config::TunConfig {
                 enable: t.enable,
                 stack: t.stack,
@@ -429,15 +450,6 @@ tun: {{enable: true{tun}}}"
         }
     }
 
-    fn parse(yaml: &str) -> config::TunConfig {
-        super::convert(
-            Some(serde_yaml::from_str(yaml).unwrap()),
-            false,
-            Some("198.18.0.1/16".parse().unwrap()),
-        )
-        .unwrap()
-    }
-
     #[test]
     fn shared_profile_dns_modes_and_stack_values() {
         let yaml = include_str!("../../../../tests/data/config/shared-tun.yaml");
@@ -450,18 +462,11 @@ tun: {{enable: true{tun}}}"
             let yaml = yaml
                 .replace("stack: mips", &format!("stack: {stack}"))
                 .replace("dns-mode: ''", &format!("dns-mode: '{mode}'"));
-            let cfg = def::check_unknown_fields(&yaml).unwrap();
-            let ipv6 = cfg.ipv6;
-            let tun = super::convert(
-                cfg.tun,
-                ipv6,
-                Some("198.19.0.1/16".parse().unwrap()),
-            )
-            .unwrap();
+            let tun = Config::Str(yaml).try_parse_strict().unwrap().tun;
             assert!(tun.enable && tun.route_all);
             assert_eq!(tun.mtu, Some(1500));
             assert_eq!(tun.device_id, "tun-test");
-            assert_eq!(tun.gateway.to_string(), "198.19.0.1/30");
+            assert_eq!(tun.gateway.to_string(), "198.18.0.1/30");
             assert_eq!(tun.gateway_v6.unwrap().to_string(), "fdfe:dcba:9876::1/126");
             assert!(
                 tun.dns_interception
@@ -502,7 +507,13 @@ tun: {{enable: true{tun}}}"
             (", dns-hijack: []", false, false),
             (", dns-hijack: true", true, false),
         ] {
-            let tun = parsed(&format!("dns-mode: '', auto-route: false{extra}"));
+            let tun = Config::Str(format!(
+                "dns: {{enable: true}}\ntun: {{enable: true, dns-mode: '', \
+                 auto-route: false{extra}}}"
+            ))
+            .try_parse_strict()
+            .unwrap()
+            .tun;
             assert_eq!(tun.dns_mode, Some(def::TunDnsMode::Disabled));
             assert_eq!(tun.dns_interception.matches(destination, Network::Udp), udp);
             assert_eq!(tun.dns_interception.matches(destination, Network::Tcp), tcp);
@@ -510,6 +521,48 @@ tun: {{enable: true{tun}}}"
         let tun = parsed("");
         assert_eq!(tun.dns_mode, None);
         assert!(tun.gateway_v6.is_none());
+    }
+
+    #[test]
+    fn automatic_adapter_dns_requires_interception_and_a_resolver() {
+        for extra in ["", ", dns-hijack: ['any:53']"] {
+            let tun = parsed(&format!("enable: true, stack: mixed{extra}"));
+            assert!(!tun.dns_interception.is_enabled());
+            assert_eq!(tun.dns_mode, Some(def::TunDnsMode::Disabled));
+        }
+        let enabled = Config::Str(
+            "dns: {enable: true}\ntun: {enable: true, stack: mixed}".into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        let target = "192.0.2.53:53".parse().unwrap();
+        for network in [Network::Tcp, Network::Udp] {
+            assert!(enabled.dns_interception.matches(target, network));
+        }
+        let mode = if cfg!(target_os = "macos") {
+            def::TunDnsMode::Disabled
+        } else {
+            def::TunDnsMode::Hijack
+        };
+        assert_eq!(enabled.dns_mode, Some(mode));
+        for opt_out in ["false", "[]"] {
+            let config = Config::Str(format!(
+                "dns: {{enable: true}}\ntun: {{enable: true, stack: mixed, \
+                 dns-hijack: {opt_out}}}"
+            ))
+            .try_parse_strict()
+            .unwrap();
+            assert!(!config.tun.dns_interception.is_enabled());
+            assert_eq!(config.tun.dns_mode, Some(def::TunDnsMode::Disabled));
+        }
+        for mode in ["native", "hijack"] {
+            assert!(
+                Config::Str(format!("tun: {{enable: true, dns-mode: {mode}}}"))
+                    .try_parse_strict()
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -535,7 +588,7 @@ tun: {{enable: true{tun}}}"
 
     #[test]
     fn native_dns_list_matches_the_tun_dns_host() {
-        let tun = parse("enable: true\ndns-hijack: ['any:5353']");
+        let tun = parsed("enable: true, dns-hijack: ['any:5353']");
         assert_eq!(tun.gateway.to_string(), "198.18.0.1/24");
         for network in [Network::Udp, Network::Tcp] {
             for ip in ["192.0.2.1", "2001:db8::1"] {

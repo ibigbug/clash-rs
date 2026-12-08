@@ -1,5 +1,8 @@
 # Example shared Windows TUN profile with automatic adapter DNS.
 ipv6: true
+dns:
+  enable: true
+  nameserver: [1.1.1.1]
 tun:
   enable: true
   stack: mips
