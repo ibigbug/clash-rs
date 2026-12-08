@@ -1,5 +1,5 @@
 use aes::cipher::KeyIvInit;
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 use aes_gcm::{AeadInOut as _, KeyInit};
 use anyhow::anyhow;
 
@@ -84,19 +84,14 @@ impl AeadAlgorithm {
     }
 }
 
-#[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs::aead as native_aead;
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-use ring::aead as native_aead;
 
-/// AEAD backed by aws-lc-rs or ring. Both ship assembly implementations
-/// whose speed does not depend on the crate's opt-level, unlike the
+/// AEAD backed by aws-lc-rs. It ships assembly implementations whose
+/// speed does not depend on the crate's opt-level, unlike the
 /// RustCrypto crates which are an order of magnitude slower at opt-level
 /// "z" (used for release builds).
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub struct NativeAead(native_aead::LessSafeKey);
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 impl NativeAead {
     pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
         let alg = match alg {
@@ -153,16 +148,15 @@ impl NativeAead {
     }
 }
 
-/// Pure-Rust AEAD, used when neither aws-lc-rs nor ring is enabled (and in
-/// tests, as the reference for wire compatibility).
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+/// Pure-Rust AEAD, used in tests as the reference for wire compatibility.
+#[cfg(test)]
 pub enum RustCryptoAead {
     Aes128Gcm(Box<aes_gcm::Aes128Gcm>),
     Aes256Gcm(Box<aes_gcm::Aes256Gcm>),
     ChaCha20Poly1305(Box<chacha20poly1305::ChaCha20Poly1305>),
 }
 
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 impl RustCryptoAead {
     pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
         let expected = match alg {
@@ -223,12 +217,8 @@ impl RustCryptoAead {
     }
 }
 
-/// The fastest AEAD implementation available in this build.
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+/// The AEAD implementation used on the data path.
 pub type FastAead = NativeAead;
-/// The fastest AEAD implementation available in this build.
-#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-pub type FastAead = RustCryptoAead;
 
 fn nonce_array(nonce: &[u8]) -> anyhow::Result<&[u8; AEAD_NONCE_SIZE]> {
     nonce
@@ -271,7 +261,7 @@ pub fn aes_gcm_decrypt(
     Ok(buffer)
 }
 
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 pub trait AeadCipherHelper {
     fn new_with_slice(key: &[u8]) -> Self;
     /// it's up to the caller to ensure that the buffer is large enough
@@ -291,7 +281,7 @@ pub trait AeadCipherHelper {
     ) -> Result<(), aes_gcm::Error>;
 }
 
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
         aes_gcm::Aes128Gcm::new_from_slice(key).expect("invalid key length")
@@ -334,7 +324,7 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     }
 }
 
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
         aes_gcm::Aes256Gcm::new_from_slice(key).expect("invalid key length")
@@ -377,7 +367,7 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     }
 }
 
-#[cfg(any(test, not(any(feature = "aws-lc-rs", feature = "ring"))))]
+#[cfg(test)]
 impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
     fn new_with_slice(key: &[u8]) -> Self {
         use chacha20poly1305::KeyInit as _;

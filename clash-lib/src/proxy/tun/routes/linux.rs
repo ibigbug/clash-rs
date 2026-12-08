@@ -120,7 +120,9 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
             .filter_map(|target| {
                 let ip = target.ip();
                 // Netstack addresses contain only the IP and port.
-                (ip.is_unspecified() || *target == (ip, 53).into()).then_some(ip)
+                (ip.is_unspecified()
+                    || *target == std::net::SocketAddr::from((ip, 53)))
+                .then_some(ip)
             })
             .collect(),
         _ => BTreeSet::new(),

@@ -345,14 +345,7 @@ static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
 
 pub fn setup_default_crypto_provider() {
     CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-        #[cfg(feature = "aws-lc-rs")]
-        {
-            _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-        {
-            _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
