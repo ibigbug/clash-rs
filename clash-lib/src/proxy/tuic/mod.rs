@@ -298,6 +298,8 @@ impl Handler {
             max_idle_time: Some(opts.idle_timeout),
             udp_relay_mode: opts.udp_relay_mode.into(),
             socket_factory: Some(socket_factory),
+            socket_wrapper: None,
+            crypto_wrapper: None,
         };
 
         let outbound = tokio::time::timeout(

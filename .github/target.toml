@@ -112,7 +112,7 @@ target = "mips-unknown-linux-musl"
 release-name = "mips-unknown-linux-musl"
 tool = "cross"
 # Cronet publishes MIPS archives for little-endian targets only.
-extra-args = "--no-default-features -F standard,ring -Z build-std=std,panic_abort"
+extra-args = "--no-default-features -F standard -Z build-std=std,panic_abort"
 build-std = true
 skip-test = true
 
@@ -121,7 +121,7 @@ os = "ubuntu-latest"
 target = "mipsel-unknown-linux-musl"
 release-name = "mipsel-unknown-linux-musl"
 tool = "cross"
-extra-args = "--no-default-features -F standard,ring,naive-static,naive-download -Z build-std=std,panic_abort"
+extra-args = "--no-default-features -F standard,naive-static,naive-download -Z build-std=std,panic_abort"
 # The MIPS archive uses SHT_REL, so the cross toolchain's GNU ld can link it.
 rustflags = "--cfg tokio_unstable"
 build-std = true

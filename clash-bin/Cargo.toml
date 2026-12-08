@@ -7,14 +7,14 @@ homepage = { workspace = true }
 authors = { workspace = true }
 
 [features]
-default = ["standard", "aws-lc-rs", "dashboard"]
+default = ["standard", "dashboard"]
 standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir"]
 
 plus = ["standard", "onion"]
 perf = ["plus", "jemallocator"]
 
-android = ["shadowsocks", "tuic", "aws-lc-rs", "wireguard", "clash-lib/zero_copy", "tproxy"]
-bsd = ["shadowsocks", "tuic", "ring", "clash-lib/zero_copy", "tun"]  # enable tun via FIB multi-table routing
+android = ["shadowsocks", "tuic", "wireguard", "clash-lib/zero_copy", "tproxy"]
+bsd = ["shadowsocks", "tuic", "clash-lib/zero_copy", "tun"]  # enable tun via FIB multi-table routing
 
 shadowsocks = ["clash-lib/shadowsocks"]
 ssh = ["clash-lib/ssh"]
@@ -37,8 +37,6 @@ dhat-heap = ["dep:dhat"]
 telemetry = ["clash-lib/telemetry"]
 jemallocator = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 
-aws-lc-rs = ["dep:aws-lc-rs", "clash-lib/aws-lc-rs"]
-ring = ["clash-lib/ring"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
@@ -55,8 +53,6 @@ human-panic = "2.0"
 ctrlc = { version = "3", features = ["termination"] }
 tracing = "0.1"
 
-
-aws-lc-rs = { version = "1.16", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

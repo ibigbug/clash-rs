@@ -55,3 +55,4 @@ tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "w
 #   "handle does not refer to a valid socket", e.g. after a UDP DNS timeout).
 tailscale = { git = "https://github.com/tailscale/tailscale-rs.git", rev = "9f7cec0447" }
 ts_netmon = { git = "https://github.com/tailscale/tailscale-rs.git", rev = "9f7cec0447" }
+
