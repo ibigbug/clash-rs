@@ -610,12 +610,15 @@ where
                         .as_ref()
                         .map_or(0, |c| c.overhead_len());
 
-                    // Keep the whole chunk, length prefix included, within
-                    // CHUNK_SIZE (16 KiB): over TLS, one chunk is then one
-                    // full record, rather than a full record plus a 2-byte
-                    // one that costs its own seal and record overhead.
+                    // For TCP, keep the whole chunk, length prefix included,
+                    // within CHUNK_SIZE (16 KiB): over TLS, one chunk is then
+                    // one full record, rather than a full record plus a
+                    // 2-byte one that costs its own seal and record overhead.
+                    // A UDP chunk is one datagram, so it keeps the full
+                    // CHUNK_SIZE payload rather than splitting a packet.
                     let size_bytes = 2;
-                    let max_payload_size = CHUNK_SIZE - size_bytes - overhead_len;
+                    let framing = if this.is_udp { 0 } else { size_bytes };
+                    let max_payload_size = CHUNK_SIZE - framing - overhead_len;
                     let consume_len = std::cmp::min(buf.len(), max_payload_size);
                     let payload_len = consume_len + overhead_len;
 
@@ -907,6 +910,22 @@ mod tests {
                 assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
                 assert_eq!(buf.filled(), want);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_write_keeps_a_full_size_packet_in_one_chunk() {
+        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
+            let tag = match sec {
+                Sec::None => 0,
+                _ => 16,
+            };
+            // The largest payload of one chunk: CHUNK_SIZE including the tag.
+            let packet: Vec<u8> = (0..CHUNK_SIZE - tag).map(|i| i as u8).collect();
+            let mut w = body_stream(Scripted::new(vec![]), None, cipher(sec));
+            w.is_udp = true;
+            assert_eq!(w.write(&packet).await.unwrap(), packet.len());
+            assert_eq!(w.stream.written, encode(sec, &[&packet]));
         }
     }
 
