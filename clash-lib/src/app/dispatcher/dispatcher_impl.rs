@@ -321,22 +321,27 @@ impl Dispatcher {
                     dst_addr: packet.dst_addr.clone(),
                     inbound_user: packet.inbound_user.clone(),
                 };
-                if routes.get(&route_key, mode).is_none() {
-                    let Some(route) = route_udp_flow(
+                // Resolved on every packet: a fake IP can be reassigned to
+                // another domain while a flow is cached.
+                let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
+                else {
+                    warn!("failed to resolve destination {}", packet.dst_addr);
+                    continue;
+                };
+                if routes.get(&route_key, mode, &dest).is_none() {
+                    let route = route_udp_flow(
                         &sess,
                         &packet,
+                        dest.clone(),
                         mode,
                         &router,
                         &resolver,
                         proxy.as_deref(),
                     )
-                    .await
-                    else {
-                        continue;
-                    };
+                    .await;
                     routes.insert(route_key.clone(), route);
                 }
-                let Some(route) = routes.get(&route_key, mode) else {
+                let Some(route) = routes.get(&route_key, mode, &dest) else {
                     continue;
                 };
 
@@ -477,28 +482,22 @@ async fn outbound_handler(
     }
 }
 
-/// Builds the session for a new UDP flow and routes it. Returns `None` when
-/// the destination cannot be resolved.
+/// Builds the session for a new UDP flow and routes it. `dest` is the
+/// packet's logical destination (fake IPs reversed to their domain).
 async fn route_udp_flow(
     base: &Session,
     packet: &UdpPacket,
+    dest: SocksAddr,
     mode: RunMode,
     router: &ArcRouter,
     resolver: &ThreadSafeDNSResolver,
     proxy: Option<&str>,
-) -> Option<CachedRoute> {
+) -> CachedRoute {
     let mut sess = base.clone();
     if let crate::session::SocksAddr::Ip(addr) = &packet.dst_addr {
         sess.resolved_ip = Some(addr.ip());
     }
 
-    let dest = match reverse_lookup(resolver, &packet.dst_addr).await {
-        Some(dest) => dest,
-        None => {
-            warn!("failed to resolve destination {}", sess);
-            return None;
-        }
-    };
     // IP rules must not match a fake IP: fake IPv6 ranges usually
     // sit inside the fc00::/7 block that LAN rules cover.
     if dest.is_domain() && resolver.fake_ip_enabled() {
@@ -523,14 +522,14 @@ async fn route_udp_flow(
 
     let (outbound_name, rule) = route_session(&mut sess, mode, router, proxy).await;
     let rule = rule.and_then(|rule| router.rule_index(rule));
-    Some(CachedRoute {
+    CachedRoute {
         mode,
         outbound_name,
         dest,
         sess,
         rule,
-        last_used: Instant::now(),
-    })
+        created: Instant::now(),
+    }
 }
 
 /// Connects a new UDP association and relays it until it ends. Runs in its
@@ -746,6 +745,10 @@ const UDP_SESSION_SWEEP: Duration = Duration::from_secs(10);
 const UDP_SESSION_QUEUE: usize = 256;
 /// Routing decisions cached per inbound session.
 const ROUTE_CACHE_MAX: usize = 1024;
+/// How long a routing decision is reused, counted from when it was made.
+/// Use does not extend it, so rule-provider updates, recovered DNS lookups and
+/// interfaces that come up later take effect within this window.
+const ROUTE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 type OutboundPacketSender = tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>;
 type PacketReceiver = tokio::sync::mpsc::Receiver<(UdpPacket, SocksAddr)>;
@@ -772,8 +775,11 @@ impl Activity {
     }
 
     fn idle(&self) -> Duration {
+        // Read the clock first: a `touch` after it can only shorten the
+        // result, never inflate it.
+        let now = self.since.elapsed();
         let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
-        self.since.elapsed().saturating_sub(last)
+        now.saturating_sub(last)
     }
 }
 
@@ -795,29 +801,38 @@ struct CachedRoute {
     sess: Session,
     /// Index of the matched rule in the router.
     rule: Option<usize>,
-    last_used: Instant,
+    created: Instant,
+}
+
+impl CachedRoute {
+    fn expired(&self) -> bool {
+        self.created.elapsed() >= ROUTE_CACHE_TTL
+    }
 }
 
 /// Per-session cache of routing decisions, so the rule pipeline (and its DNS
-/// lookups) runs once per flow rather than once per packet. Entries expire
-/// with the same idle timeout as associations, and on a run-mode change.
+/// lookups) runs at most once per flow every `ROUTE_CACHE_TTL` rather than
+/// once per packet. An entry is dropped when it expires, on a run-mode change,
+/// and when the flow's destination now resolves differently (a reassigned
+/// fake IP).
 #[derive(Default)]
 struct RouteCache(HashMap<RouteKey, CachedRoute>);
 
 impl RouteCache {
-    fn get(&mut self, key: &RouteKey, mode: RunMode) -> Option<&CachedRoute> {
-        let route = self.0.get_mut(key)?;
-        if route.mode != mode || route.last_used.elapsed() >= UDP_SESSION_TIMEOUT {
-            return None;
-        }
-        route.last_used = Instant::now();
-        Some(route)
+    fn get(
+        &self,
+        key: &RouteKey,
+        mode: RunMode,
+        dest: &SocksAddr,
+    ) -> Option<&CachedRoute> {
+        self.0
+            .get(key)
+            .filter(|r| r.mode == mode && r.dest == *dest && !r.expired())
     }
 
     fn insert(&mut self, key: RouteKey, route: CachedRoute) {
         if self.0.len() >= ROUTE_CACHE_MAX && !self.0.contains_key(&key) {
-            self.0
-                .retain(|_, r| r.last_used.elapsed() < UDP_SESSION_TIMEOUT);
+            self.0.retain(|_, r| !r.expired());
             if self.0.len() >= ROUTE_CACHE_MAX {
                 self.0.clear();
             }
@@ -1313,7 +1328,7 @@ mod tests {
             dest: packet().1,
             sess: Session::default(),
             rule: None,
-            last_used: Instant::now(),
+            created: Instant::now(),
         }
     }
 
@@ -1326,21 +1341,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn route_cache_reuses_until_idle_or_mode_change() {
+    async fn route_cache_expires_on_ttl_mode_or_destination_change() {
+        let dest = packet().1;
+        let other: SocksAddr = SocketAddr::new([2, 2, 2, 2].into(), 53).into();
         let mut cache = RouteCache::default();
         cache.insert(route_key(53), cached_route(RunMode::Rule));
-        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
-        assert!(cache.get(&route_key(53), RunMode::Global).is_none());
-        assert!(cache.get(&route_key(54), RunMode::Rule).is_none());
+        assert!(cache.get(&route_key(53), RunMode::Rule, &dest).is_some());
+        assert!(cache.get(&route_key(53), RunMode::Global, &dest).is_none());
+        assert!(cache.get(&route_key(54), RunMode::Rule, &dest).is_none());
+        // A fake IP now owned by another domain must be routed again.
+        assert!(cache.get(&route_key(53), RunMode::Rule, &other).is_none());
 
-        // Use refreshes the entry.
-        tokio::time::advance(UDP_SESSION_TIMEOUT / 2).await;
-        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
-        tokio::time::advance(UDP_SESSION_TIMEOUT / 2).await;
-        assert!(cache.get(&route_key(53), RunMode::Rule).is_some());
-
-        tokio::time::advance(UDP_SESSION_TIMEOUT).await;
-        assert!(cache.get(&route_key(53), RunMode::Rule).is_none());
+        // Use does not extend the entry.
+        tokio::time::advance(ROUTE_CACHE_TTL / 2).await;
+        assert!(cache.get(&route_key(53), RunMode::Rule, &dest).is_some());
+        tokio::time::advance(ROUTE_CACHE_TTL / 2).await;
+        assert!(cache.get(&route_key(53), RunMode::Rule, &dest).is_none());
 
         for port in 0..(ROUTE_CACHE_MAX as u16 + 10) {
             cache.insert(route_key(port), cached_route(RunMode::Rule));
