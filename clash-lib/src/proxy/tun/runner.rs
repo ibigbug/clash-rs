@@ -36,7 +36,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
+        net::{InterfaceSelection, OutboundBinding, SharedOutboundInterface},
     },
     config::config::{TunConfig, TunDnsHijack},
     proxy::tun::{
@@ -455,7 +455,7 @@ async fn tun_to_stack(
 async fn accept_tcp(
     mut listener: watfaq_netstack::TcpListener,
     dispatcher: Arc<Dispatcher>,
-    default_interface: Option<OutboundInterface>,
+    default_interface: Option<OutboundBinding>,
     so_mark: Option<crate::app::net::SocketMark>,
     resolver: &ThreadSafeDNSResolver,
     dns_hijack: &TunDnsHijack,

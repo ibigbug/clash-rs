@@ -80,8 +80,8 @@ set, omitting `tun.auto-detect-interface` selects the outbound interface during
 setup. Setting it to `false` disables fallback interface detection.
 
 On Windows, set `tun.auto-detect-interface: true` to follow the current default
-route for new connections. ClashRS checks IPv4 and IPv6 separately and caches
-each result for up to one second. If ClashRS starts offline, new connections
+route for new connections. ClashRS caches the IPv4 and IPv6 default interfaces
+together for up to one second. If ClashRS starts offline, new connections
 can use the interface once a default route appears. Existing TCP streams stay
 on their original interface.
 

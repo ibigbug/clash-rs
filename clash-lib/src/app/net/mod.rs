@@ -3,6 +3,8 @@ mod socket_mark;
 #[cfg(windows)]
 mod windows_route;
 pub use socket_mark::SocketMark;
+#[cfg(windows)]
+pub(crate) use windows_route::DefaultRoutes;
 #[cfg(all(windows, feature = "tun"))]
 pub(crate) use windows_route::ReceivingTun;
 
@@ -19,8 +21,7 @@ use serde::{Deserialize, Serialize};
 use tracing::trace;
 
 /// An outbound interface that can be replaced while the runtime is active.
-pub type SharedOutboundInterface =
-    Arc<tokio::sync::RwLock<Option<OutboundInterface>>>;
+pub type SharedOutboundInterface = Arc<tokio::sync::RwLock<Option<OutboundBinding>>>;
 
 pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
     LazyLock::new(Default::default);
@@ -38,12 +39,14 @@ pub enum InterfaceSelection {
 }
 
 impl InterfaceSelection {
-    pub fn resolve(&self) -> Option<OutboundInterface> {
+    pub fn resolve(&self) -> Option<OutboundBinding> {
         match self {
-            Self::Explicit(interface) => interface.resolve(),
-            Self::Detect => get_outbound_interface(),
+            Self::Explicit(interface) => {
+                interface.resolve().map(OutboundBinding::Fixed)
+            }
+            Self::Detect => get_outbound_interface().map(OutboundBinding::Fixed),
             #[cfg(windows)]
-            Self::FollowDefaultRoute => Some(OutboundInterface::auto_detect()),
+            Self::FollowDefaultRoute => Some(OutboundBinding::FollowDefaultRoute),
             Self::Disabled => None,
         }
     }
@@ -54,11 +57,15 @@ pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
 /// Detect the outbound interface and set the process defaults for standalone
 /// users.
 pub async fn init_net_config(tun_somark: Option<SocketMark>) {
-    set_net_config(get_outbound_interface(), tun_somark).await;
+    set_net_config(
+        get_outbound_interface().map(OutboundBinding::Fixed),
+        tun_somark,
+    )
+    .await;
 }
 
 pub(crate) async fn set_net_config(
-    iface: Option<OutboundInterface>,
+    iface: Option<OutboundBinding>,
     tun_somark: Option<SocketMark>,
 ) {
     trace!(
@@ -69,6 +76,28 @@ pub(crate) async fn set_net_config(
     let mut mark = TUN_SOMARK.write().await;
     *default_interface = iface;
     *mark = tun_somark;
+}
+
+/// Binding carried by a session until the socket's address family is known.
+#[derive(Serialize, Debug, Clone)]
+pub enum OutboundBinding {
+    #[cfg(windows)]
+    #[serde(rename = "follow-default-route")]
+    FollowDefaultRoute,
+    #[serde(untagged)]
+    Fixed(OutboundInterface),
+}
+
+impl OutboundBinding {
+    /// The concrete interface, when this binding was pinned during
+    /// configuration or routing.
+    pub fn fixed(&self) -> Option<&OutboundInterface> {
+        match self {
+            Self::Fixed(iface) => Some(iface),
+            #[cfg(windows)]
+            Self::FollowDefaultRoute => None,
+        }
+    }
 }
 
 /// Represents a parsed outbound interface for use in runtime.
@@ -83,9 +112,6 @@ pub struct OutboundInterface {
     pub broadcast_v6: Option<Ipv6Addr>,
     pub index: u32,
     pub mac_addr: Option<String>,
-    #[cfg(windows)]
-    #[serde(skip)]
-    pub follow_default_route: bool,
 }
 
 impl From<NetworkInterface> for OutboundInterface {
@@ -143,8 +169,6 @@ impl From<NetworkInterface> for OutboundInterface {
             broadcast_v6: addr.1.and_then(|x| x.broadcast),
             index: iface.index,
             mac_addr: iface.mac_addr,
-            #[cfg(windows)]
-            follow_default_route: false,
         }
     }
 }
@@ -272,89 +296,6 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
     );
 
     all_outbounds.into_iter().next()
-}
-
-#[cfg(windows)]
-impl OutboundInterface {
-    pub(crate) fn auto_detect() -> Self {
-        Self {
-            follow_default_route: true,
-            ..Self::default()
-        }
-    }
-
-    // Resolve again for each new flow. This also handles starting offline.
-    pub(crate) fn index_for_family(
-        &self,
-        family: socket2::Domain,
-    ) -> std::io::Result<u32> {
-        if !self.follow_default_route {
-            return Ok(self.index);
-        }
-        current_default_interface(family)
-            .map(|i| i.index)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NetworkUnreachable,
-                    "no Windows default outbound interface",
-                )
-            })
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn current_default_interface(
-    family: socket2::Domain,
-) -> Option<Arc<OutboundInterface>> {
-    cached_default_route(family).0
-}
-
-#[cfg(windows)]
-pub(crate) fn default_route_generations() -> [u64; 2] {
-    [socket2::Domain::IPV4, socket2::Domain::IPV6]
-        .map(|family| cached_default_route(family).1)
-}
-
-#[cfg(windows)]
-fn cached_default_route(
-    family: socket2::Domain,
-) -> (Option<Arc<OutboundInterface>>, u64) {
-    use std::{
-        sync::Mutex,
-        time::{Duration, Instant},
-    };
-    // A single DNS lookup can open several sockets. Share the OS snapshot
-    // briefly while still picking up a changed route on the next connection.
-    type Cache = Mutex<Option<(Instant, Option<Arc<OutboundInterface>>, u64)>>;
-    static IPV4: Cache = Mutex::new(None);
-    static IPV6: Cache = Mutex::new(None);
-    let (cache, family) = match family {
-        socket2::Domain::IPV4 => {
-            (&IPV4, windows::Win32::Networking::WinSock::AF_INET)
-        }
-        socket2::Domain::IPV6 => {
-            (&IPV6, windows::Win32::Networking::WinSock::AF_INET6)
-        }
-        _ => return (None, 0),
-    };
-    let mut cache = cache.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some((when, iface, generation)) = &*cache
-        && when.elapsed() < Duration::from_secs(1)
-    {
-        return (iface.clone(), *generation);
-    }
-    let iface = windows_route::default_interface_index(family)
-        .and_then(|index| find_interface(|iface| iface.index == index))
-        .map(Arc::new);
-    // A socket can be bound between two observations of the same interface.
-    let generation = cache.as_ref().map_or(0, |(_, old, generation)| {
-        generation
-            + u64::from(
-                old.as_ref().map(|i| i.index) != iface.as_ref().map(|i| i.index),
-            )
-    });
-    *cache = Some((Instant::now(), iface.clone(), generation));
-    (iface, generation)
 }
 
 #[cfg(all(test, windows))]

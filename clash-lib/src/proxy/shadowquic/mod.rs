@@ -57,8 +57,11 @@ impl SocketFactory for MarkedSocketFactory {
 }
 
 #[cfg(windows)]
+use crate::{app::net::DefaultRoutes, proxy::utils::SocketBinding};
+
+#[cfg(windows)]
 struct WindowsDefaultSocket {
-    iface: Option<crate::app::net::OutboundInterface>,
+    routes: Arc<DefaultRoutes>,
     peer: SocketAddr,
 }
 
@@ -66,9 +69,9 @@ struct WindowsDefaultSocket {
 #[async_trait]
 impl shadowquic::utils::socket_opt::SocketFactory for WindowsDefaultSocket {
     async fn create_socket(&self) -> io::Result<socket2::Socket> {
-        super::utils::new_udp_socket_blocking(
+        super::utils::udp_socket_with_binding(
             None,
-            self.iface.as_ref(),
+            Some(SocketBinding::Default(self.routes.clone())),
             None,
             Some(self.peer),
         )
@@ -85,12 +88,17 @@ struct CachedConnection {
 }
 
 #[cfg(windows)]
-fn interface_index(sess: &Session, peer: SocketAddr) -> io::Result<Option<u32>> {
-    sess.iface
-        .as_ref()
-        .filter(|iface| !(iface.follow_default_route && peer.ip().is_loopback()))
-        .map(|iface| iface.index_for_family(socket2::Domain::for_address(peer)))
-        .transpose()
+fn peer_index(
+    binding: Option<&SocketBinding<'_>>,
+    peer: SocketAddr,
+) -> io::Result<Option<u32>> {
+    match binding {
+        Some(SocketBinding::Fixed(iface)) => Ok(Some(iface.index)),
+        Some(SocketBinding::Default(routes)) if !peer.ip().is_loopback() => Ok(
+            Some(routes.interface(socket2::Domain::for_address(peer))?.index),
+        ),
+        _ => Ok(None),
+    }
 }
 
 impl CachedConnection {
@@ -99,7 +107,13 @@ impl CachedConnection {
             return None;
         }
         #[cfg(windows)]
-        if interface_index(_sess, self.peer).ok()? != self.interface {
+        if peer_index(
+            _sess.iface.as_ref().map(SocketBinding::from).as_ref(),
+            self.peer,
+        )
+        .ok()?
+            != self.interface
+        {
             return None;
         }
         Some(self.connection.clone())
@@ -157,7 +171,7 @@ impl Handler {
         &self,
         sess: &Session,
         addr: SocketAddr,
-        #[cfg(windows)] interface: Option<u32>,
+        #[cfg(windows)] binding: Option<SocketBinding<'_>>,
     ) -> ShadowQuicClient {
         let mut cfg = self.opts.clone();
         // ShadowQUIC writes fw_mark verbatim. Keep marking under
@@ -167,22 +181,16 @@ impl Handler {
         cfg.socket_opt.bind_interface = sess
             .iface
             .as_ref()
+            .and_then(|binding| binding.fixed())
             .map(|iface| config::Interface::Device(iface.name.clone()));
         cfg.addr = addr.to_string();
         let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
         #[cfg(any(windows, socket_mark))]
         let mut ep = ep;
         #[cfg(windows)]
-        if let Some(iface) = &sess.iface
-            && iface.follow_default_route
-        {
-            ep.socket_factory = Arc::new(WindowsDefaultSocket {
-                iface: interface.map(|index| crate::app::net::OutboundInterface {
-                    index,
-                    ..Default::default()
-                }),
-                peer: addr,
-            });
+        if let Some(SocketBinding::Default(routes)) = binding {
+            ep.socket_factory =
+                Arc::new(WindowsDefaultSocket { routes, peer: addr });
         }
         #[cfg(socket_mark)]
         if let Some(mark) = sess.so_mark {
@@ -216,12 +224,14 @@ impl Handler {
             .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
             .await?;
         #[cfg(windows)]
-        let interface = interface_index(sess, addr)?;
+        let binding = sess.iface.as_ref().map(SocketBinding::from);
+        #[cfg(windows)]
+        let index = peer_index(binding.as_ref(), addr)?;
         let ep = self.prepare_endpoint(
             sess,
             addr,
             #[cfg(windows)]
-            interface,
+            binding,
         );
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
@@ -231,7 +241,7 @@ impl Handler {
             peer: addr,
             connection: newconn.clone(),
             #[cfg(windows)]
-            interface,
+            interface: index,
         });
         Ok(newconn)
     }
@@ -626,10 +636,11 @@ mod connection_tests {
     #[tokio::test]
     #[ignore = "requires an IPv4-routed Windows guest with a local IPv6 address"]
     async fn shadowquic_rechecks_the_default_route() {
-        use crate::app::net::{OutboundInterface, current_default_interface};
+        use crate::app::net::{DefaultRoutes, OutboundBinding};
         use std::{net::IpAddr, time::Duration};
-        let iface = current_default_interface(socket2::Domain::IPV4).unwrap();
-        assert!(current_default_interface(socket2::Domain::IPV6).is_none());
+        let routes = DefaultRoutes::current();
+        let iface = routes.ipv4.as_ref().unwrap();
+        assert!(routes.ipv6.is_none());
         let added = crate::app::net::temporary_ipv6_default_route(iface.index);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let ip = IpAddr::V6(iface.addr_v6.unwrap());
@@ -640,7 +651,7 @@ mod connection_tests {
         );
         let handler = Handler::new("test".into(), opts);
         let sess = Session {
-            iface: Some(OutboundInterface::auto_detect()),
+            iface: Some(OutboundBinding::FollowDefaultRoute),
             ..Default::default()
         };
         let mut resolver = MockClashResolver::new();
@@ -659,7 +670,7 @@ mod connection_tests {
         );
         drop(added);
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(current_default_interface(socket2::Domain::IPV6).is_none());
+        assert!(DefaultRoutes::current().ipv6.is_none());
         assert!(conn.close_reason().is_none());
         assert!(
             handler.prepare_conn(&sess, resolver).await.is_err(),

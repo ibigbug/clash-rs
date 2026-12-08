@@ -1,4 +1,4 @@
-use crate::app::net::{OutboundInterface, SocketMark};
+use crate::app::net::{OutboundBinding, SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
@@ -464,7 +464,7 @@ pub struct Session {
     /// The packet mark SO_MARK
     pub so_mark: Option<SocketMark>,
     /// The bind interface
-    pub iface: Option<OutboundInterface>,
+    pub iface: Option<OutboundBinding>,
     /// ISO 3166-1 alpha-2 country code from country mmdb. Only for display.
     pub country: Option<String>,
     /// ASN org name from ASN mmdb. Only for display.

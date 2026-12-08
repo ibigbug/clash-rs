@@ -1,7 +1,7 @@
 use crate::{
     app::{
         dns::ClashResolver,
-        net::get_interface_by_name,
+        net::{OutboundBinding, get_interface_by_name},
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
@@ -367,7 +367,7 @@ impl Dispatcher {
                 let handlers = UdpSessionHandlers::new(
                     &handler,
                     active_proxy.as_ref(),
-                    sess.iface.as_ref(),
+                    route.sess.iface.as_ref(),
                 );
                 let dest = route.dest.clone();
 
@@ -450,7 +450,7 @@ async fn route_session<'a>(
 
     if let Some(interface) = rule.and_then(|rule| rule.interface()) {
         match get_interface_by_name(interface) {
-            Some(iface) => sess.iface = Some(iface),
+            Some(iface) => sess.iface = Some(OutboundBinding::Fixed(iface)),
             None => warn!(
                 "rule-selected interface `{}` was not found; using the default \
                  interface",
@@ -949,37 +949,46 @@ struct OutboundHandleKey {
     src_addr: SocketAddr,
 }
 
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum UdpBinding {
+    Fixed(u32),
+    DefaultRoutes([u64; 2]),
+}
+
 // A provider refresh can replace an outbound or a group's active member under
 // the same name. Weak references identify those instances without keeping them
 // alive.
 struct UdpSessionHandlers {
     outbound: Weak<dyn OutboundHandler>,
     active_proxy: Option<Weak<dyn OutboundHandler>>,
-    /// Windows: the default-route generations the cached sender was built
-    /// for. A changed default route invalidates the association.
+    /// The binding selected after applying any per-rule interface override.
     #[cfg(windows)]
-    default_routes: Option<[u64; 2]>,
+    binding: Option<UdpBinding>,
 }
 
 impl UdpSessionHandlers {
     fn new(
         outbound: &AnyOutboundHandler,
         active_proxy: Option<&AnyOutboundHandler>,
-        _iface: Option<&crate::app::net::OutboundInterface>,
+        _iface: Option<&OutboundBinding>,
     ) -> Self {
         Self {
             outbound: Arc::downgrade(outbound),
             active_proxy: active_proxy.map(Arc::downgrade),
             #[cfg(windows)]
-            default_routes: _iface
-                .filter(|iface| iface.follow_default_route)
-                .map(|_| crate::app::net::default_route_generations()),
+            binding: _iface.map(|binding| match binding {
+                OutboundBinding::Fixed(iface) => UdpBinding::Fixed(iface.index),
+                OutboundBinding::FollowDefaultRoute => UdpBinding::DefaultRoutes(
+                    crate::app::net::DefaultRoutes::current().generations,
+                ),
+            }),
         }
     }
 
     fn matches(&self, other: &Self) -> bool {
         #[cfg(windows)]
-        if self.default_routes != other.default_routes {
+        if self.binding != other.binding {
             return false;
         }
         self.outbound.ptr_eq(&other.outbound)
@@ -1075,25 +1084,52 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn udp_associations_respect_rule_interface_overrides() {
+        let handler = outbound("DIRECT");
+        let route = |index| {
+            let binding =
+                OutboundBinding::Fixed(crate::app::net::OutboundInterface {
+                    index,
+                    ..Default::default()
+                });
+            UdpSessionHandlers::new(&handler, None, Some(&binding))
+        };
+        assert!(route(6).matches(&route(6)));
+        assert!(!route(6).matches(&route(10)));
+        assert!(!route(6).matches(&UdpSessionHandlers::new(&handler, None, None)));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     #[ignore = "changes the default route; run in an IPv4-only Windows guest"]
     async fn direct_udp_refreshes_after_ipv6_appears() -> std::io::Result<()> {
-        use crate::app::net::{OutboundInterface, current_default_interface};
-        use socket2::Domain;
-        let auto = OutboundInterface::auto_detect();
-        let v4 = current_default_interface(Domain::IPV4).unwrap();
-        assert!(current_default_interface(Domain::IPV6).is_none());
+        use crate::app::net::DefaultRoutes;
+        let auto = OutboundBinding::FollowDefaultRoute;
+        let initial = DefaultRoutes::current();
+        let v4 = initial.ipv4.as_ref().unwrap();
+        assert!(initial.ipv6.is_none());
         let handler = outbound("DIRECT");
         let route = || UdpSessionHandlers::new(&handler, None, Some(&auto));
+        let socket_addr = || {
+            crate::proxy::utils::new_dual_stack_udp_socket(Some(&auto), None)?
+                .local_addr()
+        };
         let before = route();
+        assert!(socket_addr()?.is_ipv4());
         let added = crate::app::net::temporary_ipv6_default_route(v4.index);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let dual_stack = route();
+        assert!(socket_addr()?.is_ipv6());
         assert!(
-            !before.matches(&route()),
+            !before.matches(&dual_stack),
             "cached UDP sender survived a default route change"
         );
         drop(added);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert!(!before.matches(&route()));
+        let after = route();
+        assert!(socket_addr()?.is_ipv4());
+        assert!(!dual_stack.matches(&after));
+        assert!(!before.matches(&after));
         Ok(())
     }
 

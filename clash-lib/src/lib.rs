@@ -10,7 +10,7 @@ use crate::{
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
         net::{
-            InterfaceSelection, OutboundInterface, SharedOutboundInterface,
+            InterfaceSelection, OutboundBinding, SharedOutboundInterface,
             SocketMark, set_net_config,
         },
         outbound::manager::OutboundManager,
@@ -742,15 +742,15 @@ fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection
 
 fn resolve_interface_selection(
     selection: &InterfaceSelection,
-) -> Result<Option<OutboundInterface>> {
+) -> Result<Option<OutboundBinding>> {
     match selection {
-        InterfaceSelection::Explicit(interface) => {
-            Ok(Some(interface.resolve().ok_or_else(|| {
+        InterfaceSelection::Explicit(interface) => Ok(Some(OutboundBinding::Fixed(
+            interface.resolve().ok_or_else(|| {
                 Error::InvalidConfig(format!(
                     "outbound interface {interface} not found"
                 ))
-            })?))
-        }
+            })?,
+        ))),
         selection => Ok(selection.resolve()),
     }
 }
@@ -758,7 +758,7 @@ fn resolve_interface_selection(
 #[cfg(test)]
 fn tun_outbound_interface(
     config: &InternalConfig,
-) -> Result<Option<OutboundInterface>> {
+) -> Result<Option<OutboundBinding>> {
     resolve_interface_selection(&tun_interface_selection(config)?)
 }
 
@@ -1280,19 +1280,24 @@ mod tests {
         };
         let detected = crate::app::net::get_outbound_interface().map(|i| i.index);
         assert_eq!(
-            selected("tun: {enable: true}").unwrap().map(|i| i.index),
+            selected("tun: {enable: true}")
+                .unwrap()
+                .map(|i| i.fixed().unwrap().index),
             detected
         );
         let enabled =
             selected("tun: {enable: true, auto-detect-interface: true}").unwrap();
         #[cfg(windows)]
-        assert!(enabled.unwrap().follow_default_route);
+        assert!(matches!(
+            enabled,
+            Some(crate::app::net::OutboundBinding::FollowDefaultRoute)
+        ));
         #[cfg(not(windows))]
-        assert_eq!(enabled.map(|i| i.index), detected);
+        assert_eq!(enabled.map(|i| i.fixed().unwrap().index), detected);
         assert_eq!(
             selected("tun: {enable: true, auto-detect-interface: false}")
                 .unwrap()
-                .map(|i| i.index),
+                .map(|i| i.fixed().unwrap().index),
             None
         );
         assert!(

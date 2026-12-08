@@ -1,4 +1,9 @@
-use std::{ptr::NonNull, sync::Mutex};
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+use std::{
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use windows::Win32::{
     NetworkManagement::IpHelper::{
@@ -45,7 +50,82 @@ pub(super) fn default_interface() -> Option<OutboundInterface> {
     })
 }
 
-pub(super) fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {
+/// One immutable observation for both sides of a dual-stack socket.
+#[derive(Default)]
+pub(crate) struct DefaultRoutes {
+    pub(crate) ipv4: Option<OutboundInterface>,
+    pub(crate) ipv6: Option<OutboundInterface>,
+    pub(crate) generations: [u64; 2],
+}
+
+impl DefaultRoutes {
+    pub(crate) fn current() -> Arc<Self> {
+        static CACHE: Mutex<Option<(Instant, Arc<DefaultRoutes>)>> =
+            Mutex::new(None);
+        let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((when, routes)) = &*cache
+            && when.elapsed() < Duration::from_secs(1)
+        {
+            return routes.clone();
+        }
+
+        let indices = [AF_INET, AF_INET6].map(default_interface_index);
+        let interfaces = NetworkInterface::show().unwrap_or_default();
+        let [ipv4, ipv6] = indices.map(|index| {
+            index
+                .and_then(|idx| interfaces.iter().find(|i| i.index == idx).cloned())
+                .map(Into::into)
+        });
+        let previous = cache.as_ref().map(|(_, routes)| routes.as_ref());
+        let routes = Arc::new(Self::updated(previous, ipv4, ipv6));
+        *cache = Some((Instant::now(), routes.clone()));
+        routes
+    }
+
+    fn updated(
+        previous: Option<&Self>,
+        ipv4: Option<OutboundInterface>,
+        ipv6: Option<OutboundInterface>,
+    ) -> Self {
+        let generations = previous.map_or([0; 2], |old| {
+            let changed =
+                |old: &Option<OutboundInterface>,
+                 new: &Option<OutboundInterface>| {
+                    old.as_ref().map(|i| i.index) != new.as_ref().map(|i| i.index)
+                };
+            [
+                old.generations[0]
+                    .wrapping_add(u64::from(changed(&old.ipv4, &ipv4))),
+                old.generations[1]
+                    .wrapping_add(u64::from(changed(&old.ipv6, &ipv6))),
+            ]
+        });
+        Self {
+            ipv4,
+            ipv6,
+            generations,
+        }
+    }
+
+    pub(crate) fn interface(
+        &self,
+        family: socket2::Domain,
+    ) -> std::io::Result<&OutboundInterface> {
+        match family {
+            socket2::Domain::IPV4 => self.ipv4.as_ref(),
+            socket2::Domain::IPV6 => self.ipv6.as_ref(),
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "no Windows default outbound interface",
+            )
+        })
+    }
+}
+
+fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {
     let mut table = std::ptr::null_mut();
     if unsafe { GetIpForwardTable2(family, &mut table) }.is_err() {
         return None;
@@ -96,6 +176,32 @@ fn best_default_route(
 mod tests {
     use super::*;
     use windows::Win32::NetworkManagement::IpHelper::IP_ADDRESS_PREFIX;
+
+    #[test]
+    fn snapshots_track_each_family_independently() {
+        use socket2::Domain;
+        let iface = |index| {
+            Some(OutboundInterface {
+                index,
+                ..Default::default()
+            })
+        };
+        let first = DefaultRoutes::updated(None, iface(3), iface(7));
+        let same = DefaultRoutes::updated(Some(&first), iface(3), iface(7));
+        let moved = DefaultRoutes::updated(Some(&same), iface(5), iface(7));
+        let offline = DefaultRoutes::updated(Some(&moved), iface(5), None);
+        let restored = DefaultRoutes::updated(Some(&offline), iface(5), iface(7));
+        assert_eq!(first.interface(Domain::IPV4).unwrap().index, 3);
+        assert_eq!(first.interface(Domain::IPV6).unwrap().index, 7);
+        assert_eq!(same.generations, first.generations);
+        assert_eq!(moved.generations, [1, 0]);
+        assert_eq!(offline.generations, [1, 1]);
+        assert_eq!(
+            offline.interface(Domain::IPV6).unwrap_err().kind(),
+            std::io::ErrorKind::NetworkUnreachable
+        );
+        assert_eq!(restored.generations, [1, 2]);
+    }
 
     fn route(index: u32, prefix: u8, metric: u32) -> MIB_IPFORWARD_ROW2 {
         MIB_IPFORWARD_ROW2 {

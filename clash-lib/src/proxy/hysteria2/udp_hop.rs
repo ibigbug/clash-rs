@@ -12,7 +12,7 @@ use std::{
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller, udp::Transmit};
 
 use crate::{
-    app::net::OutboundInterface, proxy::converters::hysteria2::PortGenerator,
+    app::net::OutboundBinding, proxy::converters::hysteria2::PortGenerator,
 };
 
 struct HopState {
@@ -57,7 +57,7 @@ pub struct UdpHop {
     server_addr: SocketAddr,
     port_range: PortGenerator,
     interval: Duration,
-    iface: Option<OutboundInterface>,
+    iface: Option<OutboundBinding>,
     so_mark: Option<SocketMark>,
 }
 
@@ -68,7 +68,7 @@ impl UdpHop {
         server_addr: SocketAddr,
         port_range: PortGenerator,
         interval: Option<Duration>,
-        iface: Option<OutboundInterface>,
+        iface: Option<OutboundBinding>,
         so_mark: Option<SocketMark>,
     ) -> io::Result<Self> {
         let bind_addr = if server_addr.is_ipv6() {

@@ -68,16 +68,14 @@ impl EngineBinding {
             Self::Fixed(policy) => Ok(Some(policy.clone())),
             #[cfg(windows)]
             Self::WindowsDefault => {
-                use crate::app::net::current_default_interface;
+                use crate::app::net::DefaultRoutes;
                 use socket2::Domain;
+                let routes = DefaultRoutes::current();
                 let interface = match _peer {
-                    Some(ip) => current_default_interface(Domain::for_address(
-                        (ip, 0).into(),
-                    )),
-                    None => match (
-                        current_default_interface(Domain::IPV4),
-                        current_default_interface(Domain::IPV6),
-                    ) {
+                    Some(ip) => {
+                        Some(routes.interface(Domain::for_address((ip, 0).into()))?)
+                    }
+                    None => match (routes.ipv4.as_ref(), routes.ipv6.as_ref()) {
                         (Some(v4), Some(v6)) if v4.index != v6.index => {
                             return Err(io::Error::new(
                                 io::ErrorKind::AddrNotAvailable,
@@ -96,7 +94,7 @@ impl EngineBinding {
                     )
                 })?;
                 Ok(Some(SocketPolicy {
-                    interface: Some(socket_interface(&interface)),
+                    interface: Some(socket_interface(interface)),
                     so_mark: None,
                 }))
             }
@@ -181,17 +179,15 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<Arc<CachedEngine>> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-        if let Some(policy) = session_socket_policy(sess)? {
-            #[cfg(windows)]
-            if sess.iface.as_ref().is_some_and(|i| i.follow_default_route) {
-                return self
-                    .cached_engine(
-                        &self.auto_outbound,
-                        EngineBinding::WindowsDefault,
-                        resolver,
-                    )
-                    .await;
-            }
+        let binding = session_binding(sess)?;
+        #[cfg(windows)]
+        if matches!(binding, EngineBinding::WindowsDefault) {
+            return self
+                .cached_engine(&self.auto_outbound, binding, resolver)
+                .await;
+        }
+        #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+        if let EngineBinding::Fixed(policy) = binding {
             let (cell, evicted) = self.policy_engines.claim(&policy).await;
             retire_engine(evicted);
             return self
@@ -354,14 +350,18 @@ fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-fn session_socket_policy(sess: &Session) -> io::Result<Option<SocketPolicy>> {
+fn session_binding(sess: &Session) -> io::Result<EngineBinding> {
     #[cfg(target_os = "linux")]
     {
         if sess.iface.is_none() && sess.so_mark.is_none() {
-            return Ok(None);
+            return Ok(EngineBinding::Unbound);
         }
-        Ok(Some(SocketPolicy {
-            interface: sess.iface.as_ref().map(socket_interface),
+        Ok(EngineBinding::Fixed(SocketPolicy {
+            interface: sess
+                .iface
+                .as_ref()
+                .and_then(|binding| binding.fixed())
+                .map(socket_interface),
             so_mark: sess.so_mark.map(u32::from),
         }))
     }
@@ -379,16 +379,22 @@ fn session_socket_policy(sess: &Session) -> io::Result<Option<SocketPolicy>> {
             });
         }
         match &sess.iface {
-            Some(interface) => Ok(Some(SocketPolicy {
-                interface: Some(socket_interface(interface)),
-                so_mark: None,
-            })),
+            #[cfg(windows)]
+            Some(crate::app::net::OutboundBinding::FollowDefaultRoute) => {
+                Ok(EngineBinding::WindowsDefault)
+            }
+            Some(crate::app::net::OutboundBinding::Fixed(interface)) => {
+                Ok(EngineBinding::Fixed(SocketPolicy {
+                    interface: Some(socket_interface(interface)),
+                    so_mark: None,
+                }))
+            }
             None if sess.typ == crate::session::Type::Tun => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Naive TUN session has no outbound interface to bind; refusing to \
                  follow the default route back into the TUN",
             )),
-            None => Ok(None),
+            None => Ok(EngineBinding::Unbound),
         }
     }
 }
@@ -554,8 +560,6 @@ mod tests {
             broadcast_v6: None,
             index,
             mac_addr: None,
-            #[cfg(windows)]
-            follow_default_route: false,
         }
     }
 
@@ -563,11 +567,17 @@ mod tests {
     #[test]
     fn linux_policy_carries_the_interface_and_mark() {
         let session = Session {
-            iface: Some(interface("eth0", 2)),
+            iface: Some(crate::app::net::OutboundBinding::Fixed(interface(
+                "eth0", 2,
+            ))),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_socket_policy(&session).unwrap().unwrap();
+        let policy = session_binding(&session)
+            .unwrap()
+            .policy(None)
+            .unwrap()
+            .unwrap();
         let iface = policy.interface.unwrap();
         assert_eq!(iface.name, "eth0");
         assert_eq!(iface.index, 2);
@@ -577,22 +587,27 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_policy_is_absent_without_socket_options() {
-        assert!(
-            session_socket_policy(&Session::default())
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            session_binding(&Session::default()),
+            Ok(EngineBinding::Unbound)
+        ));
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
     #[test]
     fn apple_and_windows_policy_use_the_interface_index_only() {
         let session = Session {
-            iface: Some(interface("en0", 4)),
+            iface: Some(crate::app::net::OutboundBinding::Fixed(interface(
+                "en0", 4,
+            ))),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_socket_policy(&session).unwrap().unwrap();
+        let policy = session_binding(&session)
+            .unwrap()
+            .policy(None)
+            .unwrap()
+            .unwrap();
         let iface = policy.interface.unwrap();
         assert_eq!(iface.name, "en0");
         assert_eq!(iface.index, 4);
@@ -606,7 +621,10 @@ mod tests {
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        assert!(session_socket_policy(&session).unwrap().is_none());
+        assert!(matches!(
+            session_binding(&session),
+            Ok(EngineBinding::Unbound)
+        ));
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
@@ -618,7 +636,9 @@ mod tests {
             typ: Type::Tun,
             ..Default::default()
         };
-        let error = session_socket_policy(&session).unwrap_err();
+        let Err(error) = session_binding(&session) else {
+            panic!("expected a missing binding error")
+        };
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

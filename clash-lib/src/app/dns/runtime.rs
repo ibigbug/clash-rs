@@ -11,7 +11,7 @@ use crate::{
     app::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::{RuleDispatch, ThreadSafeDNSResolver},
-        net::{OutboundInterface, get_interface_by_name},
+        net::{OutboundBinding, get_interface_by_name},
     },
     common::errors::new_io_error,
     proxy::{AnyOutboundHandler, datagram::UdpPacket},
@@ -30,7 +30,7 @@ pub struct DnsRuntimeProvider {
     handle: TokioHandle,
     outbound: AnyOutboundHandler,
     dns_resolver: ThreadSafeDNSResolver,
-    iface: Option<OutboundInterface>,
+    iface: Option<OutboundBinding>,
     so_mark: Option<SocketMark>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
 }
@@ -39,7 +39,7 @@ impl DnsRuntimeProvider {
     pub fn new(
         outbound: AnyOutboundHandler,
         dns_resolver: ThreadSafeDNSResolver,
-        iface: Option<OutboundInterface>,
+        iface: Option<OutboundBinding>,
         so_mark: Option<SocketMark>,
         rule_dispatch: Option<Arc<RuleDispatch>>,
     ) -> Self {
@@ -55,7 +55,7 @@ impl DnsRuntimeProvider {
 
     #[cfg(test)]
     pub fn new_direct(
-        iface: Option<OutboundInterface>,
+        iface: Option<OutboundBinding>,
         so_mark: Option<SocketMark>,
     ) -> Self {
         use crate::{app::dns, config::proxy::PROXY_DIRECT, proxy::direct};
@@ -85,7 +85,7 @@ impl DnsRuntimeProvider {
         if let Some(interface) = rule.and_then(|rule| rule.interface())
             && let Some(iface) = get_interface_by_name(interface)
         {
-            sess.iface = Some(iface);
+            sess.iface = Some(OutboundBinding::Fixed(iface));
         }
         mgr.get_outbound(name)
             .await

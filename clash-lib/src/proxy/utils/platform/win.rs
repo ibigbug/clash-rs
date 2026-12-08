@@ -14,21 +14,29 @@ pub(crate) fn must_bind_socket_on_interface(
     iface: &OutboundInterface,
     family: Domain,
 ) -> io::Result<()> {
-    bind_family(socket, family, iface.index_for_family(family)?)?;
+    bind_family(socket, family, iface.index)?;
+    if family == Domain::IPV6
+        && !socket.only_v6()?
+        && let Err(error) = bind_family(socket, Domain::IPV4, iface.index)
+    {
+        tracing::warn!(
+            "could not bind the IPv4 side of the explicit interface: {error}"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_default_routes(
+    socket: &Socket,
+    routes: &crate::app::net::DefaultRoutes,
+    family: Domain,
+) -> io::Result<()> {
+    bind_family(socket, family, routes.interface(family)?.index)?;
     if family == Domain::IPV6 && !socket.only_v6()? {
-        // Mapped destinations use the IPv4 routing table.
-        if iface.follow_default_route {
-            if let Some(v4) =
-                crate::app::net::current_default_interface(Domain::IPV4)
-            {
-                bind_family(socket, Domain::IPV4, v4.index)?;
-            } else {
-                socket.set_only_v6(true)?;
-            }
-        } else if let Err(error) = bind_family(socket, Domain::IPV4, iface.index) {
-            tracing::warn!(
-                "could not bind the IPv4 side of the explicit interface: {error}"
-            );
+        if let Some(v4) = &routes.ipv4 {
+            bind_family(socket, Domain::IPV4, v4.index)?;
+        } else {
+            socket.set_only_v6(true)?;
         }
     }
     Ok(())
@@ -135,13 +143,14 @@ mod tests {
     }
 
     fn check_socket_bindings([v4, v6]: [Option<u32>; 2]) -> anyhow::Result<()> {
-        let auto = OutboundInterface::auto_detect();
+        let auto = crate::app::net::OutboundBinding::FollowDefaultRoute;
+        let routes = crate::app::net::DefaultRoutes::current();
         for (domain, expected, level, option) in [
             (Domain::IPV4, v4, IPPROTO_IP.0, IP_UNICAST_IF),
             (Domain::IPV6, v6, IPPROTO_IPV6.0, IPV6_UNICAST_IF),
         ] {
             let socket = Socket::new(domain, Type::STREAM, None)?;
-            let bound = must_bind_socket_on_interface(&socket, &auto, domain);
+            let bound = bind_default_routes(&socket, &routes, domain);
             if let Some(index) = expected {
                 bound?;
                 anyhow::ensure!(

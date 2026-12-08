@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::debug;
 
 use crate::{
-    app::{dispatcher::Dispatcher, net::OutboundInterface},
+    app::{dispatcher::Dispatcher, net::OutboundBinding},
     session::{Network, Session, Type},
 };
 
@@ -12,7 +12,7 @@ pub(crate) async fn handle_inbound_stream(
     stream: watfaq_netstack::TcpStream,
 
     dispatcher: Arc<Dispatcher>,
-    interface: Option<OutboundInterface>,
+    interface: Option<OutboundBinding>,
     so_mark: Option<SocketMark>,
 ) {
     let sess = Session {
