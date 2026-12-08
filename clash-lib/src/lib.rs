@@ -729,6 +729,10 @@ fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection
             )));
         }
         Some(interface) => InterfaceSelection::Explicit(interface.clone()),
+        #[cfg(windows)]
+        None if config.tun.auto_detect_interface == Some(true) => {
+            InterfaceSelection::FollowDefaultRoute
+        }
         None if config.tun.auto_detect_interface == Some(false) => {
             InterfaceSelection::Disabled
         }
@@ -1273,16 +1277,22 @@ mod tests {
         let selected = |yaml: &str| {
             let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
             super::tun_outbound_interface(&config)
-                .map(|iface| iface.map(|i| i.index))
         };
         let detected = crate::app::net::get_outbound_interface().map(|i| i.index);
-        assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
         assert_eq!(
-            selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
+            selected("tun: {enable: true}").unwrap().map(|i| i.index),
             detected
         );
+        let enabled =
+            selected("tun: {enable: true, auto-detect-interface: true}").unwrap();
+        #[cfg(windows)]
+        assert!(enabled.unwrap().follow_default_route);
+        #[cfg(not(windows))]
+        assert_eq!(enabled.map(|i| i.index), detected);
         assert_eq!(
-            selected("tun: {enable: true, auto-detect-interface: false}").unwrap(),
+            selected("tun: {enable: true, auto-detect-interface: false}")
+                .unwrap()
+                .map(|i| i.index),
             None
         );
         assert!(

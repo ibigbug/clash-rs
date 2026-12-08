@@ -287,9 +287,8 @@ pub fn new_udp_socket_blocking(
     // Determine the socket family based on the source address or interface
     // logic:
     // - If family_hint is provided, use it.
-    // - Use the explicit source family on Windows and Android, or IPv6 for an
-    //   IPv6 source.
-    // - If iface is provided and is IPv6, use IPv6.
+    // - Respect the source family on Windows and Android, or an IPv6 source.
+    // - Consult the outbound interface when the family is still unknown.
     // - Otherwise, default to IPv4.
     let (socket, family) = match (family_hint, src, iface) {
         (Some(family_hint), ..) => {
@@ -306,6 +305,11 @@ pub fn new_udp_socket_blocking(
                 try_create_dualstack_socket(src, socket2::Type::DGRAM)?.0,
                 socket2::Domain::for_address(src),
             )
+        }
+        #[cfg(windows)]
+        (None, None, Some(iface)) if iface.follow_default_route => {
+            let (socket, addr) = unbound_udp_socket(Some(iface))?;
+            (socket, socket2::Domain::for_address(addr))
         }
         (None, _, Some(iface)) if iface.addr_v6.is_some() => (
             socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?,
@@ -411,6 +415,29 @@ pub fn try_create_dualstack_socket(
     Ok((socket, dualstack))
 }
 
+fn unbound_udp_socket(
+    _iface: Option<&OutboundInterface>,
+) -> io::Result<(socket2::Socket, SocketAddr)> {
+    let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    #[cfg(windows)]
+    let try_v6 = !_iface.is_some_and(|i| i.follow_default_route)
+        || crate::app::net::current_default_interface(socket2::Domain::IPV6)
+            .is_some();
+    #[cfg(not(windows))]
+    let try_v6 = true;
+    if try_v6
+        && let Ok((socket, true)) =
+            try_create_dualstack_socket(v6, socket2::Type::DGRAM)
+    {
+        return Ok((socket, v6));
+    }
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    Ok((
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
+        v4,
+    ))
+}
+
 /// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
 /// socket bound to `0.0.0.0` if IPv6 is unavailable.  The resulting socket
 /// can send to both IPv4 and IPv6 destinations without EAFNOSUPPORT, which
@@ -420,21 +447,7 @@ pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<UdpSocket> {
-    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-
-    let (socket, bind_addr) =
-        match try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM) {
-            Ok((s, true)) => (s, dual_stack),
-            Ok((_, false)) | Err(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )?,
-                ipv4_only,
-            ),
-        };
+    let (socket, bind_addr) = unbound_udp_socket(iface)?;
 
     if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
@@ -598,11 +611,7 @@ mod tests {
             addr_v4: Some(Ipv4Addr::LOCALHOST),
             addr_v6: Some(Ipv6Addr::LOCALHOST),
             index: lo.index,
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            mac_addr: None,
+            ..Default::default()
         })
     }
 

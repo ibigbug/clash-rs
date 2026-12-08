@@ -75,10 +75,15 @@ With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
 ## TUN outbound interface
 
-Set `tun.auto-detect-interface: false` to skip fallback outbound interface
-detection when ClashRS loads a TUN profile. If omitted or set to `true`,
-ClashRS detects the interface during setup. An explicit `interface` or
-`interface-name` takes precedence.
+An explicit `interface` or `interface-name` takes precedence. When neither is
+set, omitting `tun.auto-detect-interface` selects the outbound interface during
+setup. Setting it to `false` disables fallback interface detection.
+
+On Windows, set `tun.auto-detect-interface: true` to follow the current default
+route for new connections. ClashRS checks IPv4 and IPv6 separately and caches
+each result for up to one second. If ClashRS starts offline, new connections
+can use the interface once a default route appears. Existing TCP streams stay
+on their original interface.
 
 On macOS, ClashRS also follows network changes while the TUN runs, such as
 waking from sleep or joining another Wi-Fi network. It selects the outbound
