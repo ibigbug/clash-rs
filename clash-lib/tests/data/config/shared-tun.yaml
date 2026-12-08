@@ -6,7 +6,7 @@ dns:
 tun:
   enable: true
   stack: mips
-  device: tun-test
+  device: utun1989
   auto-route: true
   route-exclude-address: []
   auto-detect-interface: true

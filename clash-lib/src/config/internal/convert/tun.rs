@@ -465,7 +465,7 @@ tun: {{enable: true{tun}}}"
             let tun = Config::Str(yaml).try_parse_strict().unwrap().tun;
             assert!(tun.enable && tun.route_all);
             assert_eq!(tun.mtu, Some(1500));
-            assert_eq!(tun.device_id, "tun-test");
+            assert_eq!(tun.device_id, "utun1989");
             assert_eq!(tun.gateway.to_string(), "198.18.0.1/30");
             assert_eq!(tun.gateway_v6.unwrap().to_string(), "fdfe:dcba:9876::1/126");
             assert!(

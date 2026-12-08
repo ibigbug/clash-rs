@@ -19,9 +19,10 @@ use windows::{
             IpHelper::{
                 CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
                 DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-                DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, GetBestInterfaceEx,
-                GetIfEntry2, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
-                MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
+                DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings,
+                GetBestInterfaceEx, GetIfEntry2, GetInterfaceDnsSettings,
+                IP_ADDRESS_PREFIX, InitializeIpForwardEntry, MIB_IF_ROW2,
+                MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
                 SetInterfaceDnsSettings,
             },
             Rras::{
@@ -81,20 +82,23 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
         .map_err(new_io_error)
 }
 
-fn get_guid(iface: &OutboundInterface) -> Option<GUID> {
+fn get_guid(iface: &OutboundInterface) -> io::Result<GUID> {
     let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     if_row.InterfaceIndex = iface.index;
 
     let result = unsafe { GetIfEntry2(&mut if_row) }.to_hresult().ok();
 
     match result {
-        Ok(_) => Some(if_row.InterfaceGuid),
+        Ok(_) => Ok(if_row.InterfaceGuid),
         Err(e) => {
             error!(
                 "failed to get interface row with index: {} due to {}",
                 iface.index, e
             );
-            None
+            Err(io::Error::other(format!(
+                "interface {} not found",
+                iface.name
+            )))
         }
     }
 }
@@ -108,19 +112,21 @@ pub(super) fn configure_dns(
         // Legacy dns-hijack: point the adapter at an address that routes into
         // the TUN so the Windows resolver's queries are intercepted.
         if let Some(server) = adapter_dns_server(cfg, iface.index)
-            && let Err(e) = set_dns(iface, DNS_SETTING_NAMESERVER, &[server])
+            && let Err(e) = get_guid(iface).and_then(|guid| {
+                set_dns(guid, DNS_SETTING_NAMESERVER, &server.to_string())
+            })
         {
             warn!("could not configure TUN DNS: {e}");
         }
         return Ok(());
     };
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
+    let mut v4 = String::new();
+    let mut v6 = String::new();
     if mode != TunDnsMode::Disabled {
         for address in tun_dns_servers(cfg.gateway, cfg.gateway_v6) {
             match address {
-                IpAddr::V4(ip) => v4.push(ip),
-                IpAddr::V6(ip) => v6.push(ip),
+                IpAddr::V4(ip) => v4 = ip.to_string(),
+                IpAddr::V6(ip) => v6 = ip.to_string(),
             }
         }
         if v4.is_empty() && v6.is_empty() {
@@ -130,35 +136,63 @@ pub(super) fn configure_dns(
             ));
         }
     }
-    set_dns(iface, DNS_SETTING_NAMESERVER, &v4)?;
-    if cfg.gateway_v6.is_some() {
-        set_dns(iface, DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6, &v6)?;
+    let guid = get_guid(iface)?;
+    if cfg.gateway_v6.is_none() {
+        return set_dns(guid, DNS_SETTING_NAMESERVER, &v4);
     }
-    Ok(())
+
+    let previous_v4 = ipv4_dns_servers(guid)?;
+    set_dual_stack_dns(&v4, &v6, &previous_v4, |flags, names| {
+        set_dns(guid, flags, names)
+    })
 }
 
-fn set_dns(
-    iface: &OutboundInterface,
-    flags: u32,
-    servers: &[impl ToString],
+fn ipv4_dns_servers(guid: GUID) -> io::Result<String> {
+    // Version 1 with zero flags reads the adapter's IPv4 settings.
+    let mut settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        ..Default::default()
+    };
+    unsafe { GetInterfaceDnsSettings(guid, &mut settings) }
+        .to_hresult()
+        .ok()
+        .map_err(new_io_error)?;
+    let names = settings.NameServer;
+    defer! { unsafe { FreeInterfaceDnsSettings(&mut settings) }; }
+    // No static list means automatic DNS. Restore it with an empty list.
+    if names.is_null() {
+        Ok(String::new())
+    } else {
+        unsafe { names.to_string() }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+fn set_dual_stack_dns(
+    v4: &str,
+    v6: &str,
+    previous_v4: &str,
+    mut set: impl FnMut(u32, &str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut names: Vec<u16> = servers
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    set(DNS_SETTING_NAMESERVER, v4)?;
+    set(DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6, v6).inspect_err(|_| {
+        if let Err(e) = set(DNS_SETTING_NAMESERVER, previous_v4) {
+            error!(
+                "failed to restore IPv4 adapter DNS after IPv6 DNS update failed: \
+                 {e}"
+            );
+        }
+    })
+}
+
+fn set_dns(guid: GUID, flags: u32, servers: &str) -> io::Result<()> {
+    let mut names: Vec<u16> = servers.encode_utf16().chain(Some(0)).collect();
     let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
         Flags: u64::from(flags),
         NameServer: PWSTR(names.as_mut_ptr()),
         ..Default::default()
     };
-    let guid = get_guid(iface).ok_or_else(|| {
-        io::Error::other(format!("interface {} not found", iface.name))
-    })?;
     unsafe { SetInterfaceDnsSettings(guid, &settings) }
         .to_hresult()
         .ok()
@@ -547,6 +581,29 @@ mod tests {
                 AF_INET6 => IpAddr::V6(address.Ipv6.sin6_addr.into()),
                 family => panic!("unexpected address family {family:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn failed_ipv6_dns_update_restores_static_or_automatic_ipv4_dns() {
+        for previous in ["192.0.2.53,192.0.2.54", ""] {
+            let mut ipv4 = previous.to_owned();
+            let result = set_dual_stack_dns(
+                "198.18.0.2",
+                "fd00::2",
+                previous,
+                |flags, servers| {
+                    if flags == DNS_SETTING_NAMESERVER {
+                        servers.clone_into(&mut ipv4);
+                        return Ok(());
+                    }
+                    assert_eq!(flags, DNS_SETTING_NAMESERVER | DNS_SETTING_IPV6);
+                    assert_eq!(ipv4, "198.18.0.2");
+                    Err(io::Error::from_raw_os_error(87))
+                },
+            );
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(87));
+            assert_eq!(ipv4, previous);
         }
     }
 
