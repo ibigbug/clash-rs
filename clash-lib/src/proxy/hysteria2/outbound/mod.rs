@@ -104,7 +104,9 @@ impl FromStr for CcRx {
 pub struct Handler {
     opts: HystOption,
     ep_config: quinn::EndpointConfig,
-    client_config: quinn::ClientConfig,
+    // Each connection wraps these in its own deferred-crypto client config.
+    quic_config: Arc<QuicClientConfig>,
+    transport: Arc<TransportConfig>,
     conn: Mutex<Option<Arc<HysteriaConnection>>>,
     next_session_id: AtomicU32,
     // a send request guard to keep the connection alive
@@ -156,16 +158,22 @@ impl Handler {
             Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
         ));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
+        // at 50 ms RTT; match quic-go's larger windows.
+        transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+        transport.receive_window(quinn::VarInt::from_u32(20 * 1024 * 1024));
+        transport.send_window(20 * 1024 * 1024);
 
-        let quic_config: QuicClientConfig = tls_config.try_into().unwrap();
-        let mut client_config = ClientConfig::new(Arc::new(quic_config));
-        client_config.transport_config(Arc::new(transport));
+        let quic_config: Arc<QuicClientConfig> =
+            Arc::new(tls_config.try_into().unwrap());
+        let transport = Arc::new(transport);
         let ep_config = quinn::EndpointConfig::default();
 
         Ok(Self {
             opts,
             ep_config,
-            client_config,
+            quic_config,
+            transport,
             next_session_id: AtomicU32::new(0),
             conn: Mutex::new(None),
             guard: Mutex::new(None),
@@ -209,66 +217,61 @@ impl Handler {
             .await
         };
 
-        let mut ep = match (self.opts.ports.as_ref(), self.opts.obfs.as_ref()) {
-            (Some(port_gen), Some(Obfs::Salamander(salamander_obfs))) => {
-                let udp_hop = super::udp_hop::UdpHop::new(
-                    server_socket_addr,
-                    port_gen.clone(),
-                    self.opts.hop_interval,
-                    sess.iface.clone(),
-                    sess.so_mark,
-                )?;
-                let obfs = super::salamander::Salamander::from_abstract(
-                    Arc::new(udp_hop),
-                    salamander_obfs.key.to_vec(),
-                );
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(obfs),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (Some(port_gen), None) => {
-                let udp_hop = super::udp_hop::UdpHop::new(
-                    server_socket_addr,
-                    port_gen.clone(),
-                    self.opts.hop_interval,
-                    sess.iface.clone(),
-                    sess.so_mark,
-                )?;
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(udp_hop),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (None, Some(Obfs::Salamander(salamander_obfs))) => {
-                let socket = create_socket().await?;
-                let obfs = super::salamander::Salamander::new(
-                    socket.into_std()?,
-                    salamander_obfs.key.to_vec(),
-                )?;
-                quinn::Endpoint::new_with_abstract_socket(
-                    self.ep_config.clone(),
-                    None,
-                    Arc::new(obfs),
-                    Arc::new(TokioRuntime),
-                )?
-            }
-            (None, None) => {
-                let socket = create_socket().await?;
-                quinn::Endpoint::new(
-                    self.ep_config.clone(),
-                    None,
-                    socket.into_std()?,
-                    Arc::new(TokioRuntime),
-                )?
-            }
-        };
+        let socket: Arc<dyn quinn::AsyncUdpSocket> =
+            match (self.opts.ports.as_ref(), self.opts.obfs.as_ref()) {
+                (Some(port_gen), obfs) => {
+                    let udp_hop = Arc::new(super::udp_hop::UdpHop::new(
+                        server_socket_addr,
+                        port_gen.clone(),
+                        self.opts.hop_interval,
+                        sess.iface.clone(),
+                        sess.so_mark,
+                    )?);
+                    match obfs {
+                        Some(Obfs::Salamander(salamander_obfs)) => {
+                            Arc::new(super::salamander::Salamander::from_abstract(
+                                udp_hop,
+                                salamander_obfs.key.to_vec(),
+                            ))
+                        }
+                        None => udp_hop,
+                    }
+                }
+                (None, Some(Obfs::Salamander(salamander_obfs))) => {
+                    let socket = create_socket().await?;
+                    Arc::new(super::salamander::Salamander::new(
+                        socket.into_std()?,
+                        salamander_obfs.key.to_vec(),
+                    )?)
+                }
+                (None, None) => {
+                    use quinn::Runtime;
+                    let socket = create_socket().await?;
+                    TokioRuntime.wrap_udp_socket(socket.into_std()?)?
+                }
+            };
+        // Sends and 1-RTT packet protection run on a dedicated thread, so the
+        // connection driver only builds packets (see `offload`).
+        let deferral = Arc::new(super::deferred_crypto::Deferral::default());
+        let socket = Arc::new(super::offload::OffloadSocket::new(
+            socket,
+            deferral.clone(),
+        )?);
+        let mut ep = quinn::Endpoint::new_with_abstract_socket(
+            self.ep_config.clone(),
+            None,
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
 
-        ep.set_default_client_config(self.client_config.clone());
+        let mut client_config = ClientConfig::new(Arc::new(
+            super::deferred_crypto::DeferredClientConfig {
+                inner: self.quic_config.clone(),
+                deferral,
+            },
+        ));
+        client_config.transport_config(self.transport.clone());
+        ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
         let session = ep
