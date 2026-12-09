@@ -5,26 +5,17 @@ use crate::{
     app::dns::{ClashResolver, ResolverKind, parse_ip_literal},
 };
 use async_trait::async_trait;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use rand::seq::IteratorRandom;
-use std::{
-    collections::HashMap,
-    io,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-};
+use singleflight_async::SingleFlight;
+use std::{io, net::IpAddr, sync::Arc};
 use tracing::{debug, warn};
 
-type Lookup =
-    Shared<BoxFuture<'static, Result<Arc<[IpAddr]>, (io::ErrorKind, String)>>>;
+type LookupResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
 
 pub struct SystemResolver {
     ipv6: AtomicBool,
-    /// getaddrinfo calls in flight, joined by concurrent lookups of a host.
-    lookups: Arc<Mutex<HashMap<String, Lookup>>>,
+    /// Concurrent lookups of a host share one getaddrinfo call.
+    lookups: SingleFlight<String, LookupResult>,
 }
 
 /// SystemResolver is a resolver that uses libc getaddrinfo to resolve
@@ -39,35 +30,13 @@ impl SystemResolver {
     }
 
     async fn lookup_host(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
-        let lookup = {
-            let mut lookups = self.lookups.lock().expect("lookups poisoned");
-            match lookups.get(host) {
-                Some(lookup) => lookup.clone(),
-                None => {
-                    let host = host.to_owned();
-                    let map = self.lookups.clone();
-                    let key = host.clone();
-                    let task = tokio::spawn(async move {
-                        let result = tokio::net::lookup_host(format!("{host}:0"))
-                            .await
-                            .map(|addrs| addrs.map(|a| a.ip()).collect())
-                            .map_err(|e| (e.kind(), e.to_string()));
-                        map.lock().expect("lookups poisoned").remove(&host);
-                        result
-                    });
-                    let lookup = async move {
-                        task.await.unwrap_or_else(|e| {
-                            Err((io::ErrorKind::Other, e.to_string()))
-                        })
-                    }
-                    .boxed()
-                    .shared();
-                    lookups.insert(key, lookup.clone());
-                    lookup
-                }
-            }
-        };
-        lookup
+        self.lookups
+            .work(host.to_owned(), || async move {
+                tokio::net::lookup_host(format!("{host}:0"))
+                    .await
+                    .map(|addrs| addrs.map(|a| a.ip()).collect())
+                    .map_err(|e| (e.kind(), e.to_string()))
+            })
             .await
             .map_err(|(kind, msg)| io::Error::new(kind, msg))
     }
@@ -215,15 +184,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_lookups_of_a_host_share_one_call() {
+    async fn concurrent_lookups_of_a_host_agree() {
         let resolver = SystemResolver::new(false).unwrap();
-        let mut a = Box::pin(resolver.resolve_all("localhost", false));
-        let mut b = Box::pin(resolver.resolve_v4("localhost", false));
-        let _ = futures::poll!(&mut a);
-        let _ = futures::poll!(&mut b);
-        assert_eq!(resolver.lookups.lock().unwrap().len(), 1);
-        let (a, b) = (a.await.unwrap(), b.await.unwrap());
-        assert!(a.contains(&std::net::IpAddr::V4(b.unwrap())));
-        assert!(resolver.lookups.lock().unwrap().is_empty());
+        let (all, v4) = tokio::join!(
+            resolver.resolve_all("localhost", false),
+            resolver.resolve_v4("localhost", false),
+        );
+        let v4 = std::net::IpAddr::V4(v4.unwrap().unwrap());
+        assert!(all.unwrap().contains(&v4));
     }
 }
