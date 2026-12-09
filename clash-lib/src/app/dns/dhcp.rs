@@ -35,6 +35,8 @@ struct Inner {
     clients: Vec<ThreadSafeDNSClient>,
     /// Bumped by `reset`: servers discovered before it are not kept.
     generation: u64,
+    /// Bumped each time discovered servers are stored.
+    discoveries: u64,
     iface_expires_at: std::time::Instant,
     dns_expires_at: std::time::Instant,
     iface_addr: ipnet::IpNet,
@@ -49,6 +51,8 @@ pub struct DhcpClient {
     fw_mark: Option<SocketMark>,
 
     inner: Mutex<Inner>,
+    /// Lets one caller probe DHCP at a time.
+    probe: Mutex<()>,
 }
 
 impl Debug for DhcpClient {
@@ -107,19 +111,34 @@ impl DhcpClient {
             inner: Mutex::new(Inner {
                 clients: vec![],
                 generation: 0,
+                discoveries: 0,
                 iface_expires_at: Instant::now(),
                 dns_expires_at: Instant::now(),
                 iface_addr: ipnet::IpNet::default(),
             }),
+            probe: Mutex::new(()),
             fw_mark,
         }
     }
 
     async fn resolve(&self) -> io::Result<Vec<ThreadSafeDNSClient>> {
-        let generation = match self.check_lease().await? {
+        let (generation, discoveries) = match self.check_lease().await? {
             Lease::Valid(clients) => return Ok(clients),
-            Lease::Expired { generation } => generation,
+            Lease::Expired {
+                generation,
+                discoveries,
+            } => (generation, discoveries),
         };
+        let _probe = self.probe.lock().await;
+        {
+            let inner = self.inner.lock().await;
+            if inner.discoveries != discoveries
+                && inner.generation == generation
+                && !inner.clients.is_empty()
+            {
+                return Ok(inner.clients.clone());
+            }
+        }
         {
             let dns = probe_dns_server(&self.iface).await?;
             let clients = make_clients(
@@ -157,6 +176,7 @@ impl DhcpClient {
         let current = inner.generation == generation;
         if current {
             inner.clients = clients;
+            inner.discoveries += 1;
         }
         current
     }
@@ -168,6 +188,7 @@ impl DhcpClient {
         let mut inner = self.inner.lock().await;
         let expired = Lease::Expired {
             generation: inner.generation,
+            discoveries: inner.discoveries,
         };
         if inner.clients.is_empty() {
             return Ok(expired);
@@ -217,7 +238,7 @@ enum Lease {
     /// The servers discovered before, still current.
     Valid(Vec<ThreadSafeDNSClient>),
     /// Ask DHCP again; `generation` is the reset count when this was decided.
-    Expired { generation: u64 },
+    Expired { generation: u64, discoveries: u64 },
 }
 
 async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> {
@@ -417,8 +438,27 @@ mod test {
         assert!(matches!(lease, super::Lease::Valid(clients) if clients.len() == 1));
         assert!(matches!(
             client.check_lease().await.unwrap(),
-            super::Lease::Expired { generation: 1 }
+            super::Lease::Expired { generation: 1, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn waiting_caller_reuses_servers_discovered_meanwhile() {
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()
+            .unwrap()
+            .remove(0)
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+
+        let probing = client.probe.lock().await;
+        let mut resolve = Box::pin(client.resolve());
+        assert!(futures::poll!(&mut resolve).is_pending());
+        assert!(client.store_discovered(0, vec![upstream]).await);
+        drop(probing);
+        assert_eq!(resolve.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
