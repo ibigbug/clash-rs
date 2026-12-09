@@ -46,7 +46,8 @@ pub fn find_process(sess: &Session) -> Option<Arc<str>> {
 
 impl RuleMatcher for Process {
     fn apply(&self, sess: &Session) -> bool {
-        sess.process.as_deref().is_some_and(|proc| {
+        let proc = sess.process.get_or_init(|| find_process(sess));
+        proc.as_deref().is_some_and(|proc| {
             tracing::debug!("Matching process name: {} with {}", proc, self.name);
             if self.name_only {
                 proc == self.name
@@ -67,10 +68,6 @@ impl RuleMatcher for Process {
     fn type_name(&self) -> &str {
         "Process"
     }
-
-    fn should_find_process(&self) -> bool {
-        true
-    }
 }
 
 #[cfg(test)]
@@ -78,16 +75,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_the_process_set_by_the_router() {
+    fn matches_the_cached_process() {
         let rule = |name: &str, name_only| Process {
             name: name.to_owned(),
             target: "DIRECT".to_owned(),
             name_only,
         };
-        let mut sess = Session::default();
-        assert!(!rule("curl", true).apply(&sess));
-
-        sess.process = Some("curl".into());
+        let sess = Session::default();
+        sess.process.set(Some("curl".into())).unwrap();
         assert!(rule("curl", true).apply(&sess));
         assert!(!rule("cur", true).apply(&sess));
         assert!(rule("cur", false).apply(&sess));

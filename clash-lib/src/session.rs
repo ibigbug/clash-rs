@@ -475,9 +475,10 @@ pub struct Session {
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
-    /// Set by the router when a rule needs it.
+    /// Looked up by the first process rule a match reaches; the router
+    /// clears it before each match.
     #[serde(skip)]
-    pub process: Option<std::sync::Arc<str>>,
+    pub process: std::sync::OnceLock<Option<std::sync::Arc<str>>>,
 }
 
 impl Session {
@@ -530,7 +531,7 @@ impl Default for Session {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
-            process: None,
+            process: Default::default(),
         }
     }
 }

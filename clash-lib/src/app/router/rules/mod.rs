@@ -37,10 +37,6 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
         false
     }
 
-    fn should_find_process(&self) -> bool {
-        false
-    }
-
     fn size(&self) -> u16 {
         0
     }
