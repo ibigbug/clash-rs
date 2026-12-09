@@ -312,6 +312,35 @@ mod tests {
         assert_eq!(restored.generations, [1, 2]);
     }
 
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    #[ignore = "observes process-wide route subscriptions; run this test by itself"]
+    async fn failed_component_setup_stops_route_monitor() {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = crate::Config::Str(
+            "tun: {enable: true, auto-detect-interface: true}
+dns: {enable: true, respect-rules: true, nameserver: [127.0.0.1]}
+mmdb: missing.mmdb
+mmdb-download-url: invalid-url"
+                .into(),
+        )
+        .try_parse()
+        .unwrap();
+        let result =
+            crate::create_components(cwd.path().into(), "cache.db", config, None)
+                .await;
+        assert!(
+            matches!(result, Err(crate::Error::InvalidConfig(message)) if message.contains("mmdb download failed"))
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ROUTE_CHANGES.closed(),
+        )
+        .await
+        .expect("failed setup left its Windows route monitor running");
+    }
+
     #[tokio::test]
     async fn stopping_monitor_closes_subscriptions() {
         let stop = tokio_util::sync::CancellationToken::new();

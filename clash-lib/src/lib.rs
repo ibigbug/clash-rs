@@ -772,6 +772,8 @@ async fn create_components(
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
     let cancellation_token = tokio_util::sync::CancellationToken::new();
+    #[cfg(windows)]
+    let network_tasks = cancellation_token.clone().drop_guard();
     let (selection, default_interface, tun_mark) = if config.tun.enable {
         let selection = tun_interface_selection(&config, &cancellation_token)?;
         let interface = resolve_interface_selection(&selection)?;
@@ -1016,7 +1018,7 @@ async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         #[cfg(windows)]
-        _network_tasks: cancellation_token.drop_guard(),
+        _network_tasks: network_tasks,
         default_interface,
         tun_mark,
         geo_databases,

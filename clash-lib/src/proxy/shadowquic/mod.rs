@@ -28,6 +28,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
     },
     common::errors::new_io_error,
+    proxy::utils::ToCanonical,
     session::{Session, SocksAddr},
 };
 
@@ -162,6 +163,7 @@ impl Handler {
             }
             SocksAddr::Ip(addr) => Ok(addr),
         }
+        .map(ToCanonical::to_canonical)
     }
 
     fn prepare_endpoint(
@@ -556,6 +558,35 @@ mod connection_tests {
             ..Default::default()
         };
         (server, opts)
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_peers_use_the_ipv4_address() {
+        let expected: SocketAddr = "192.0.2.1:8443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:8443".parse().unwrap();
+        for addr in [mapped.to_string(), "endpoint.test:8443".into()] {
+            let mut resolver = MockClashResolver::new();
+            if addr.starts_with("endpoint.test") {
+                resolver
+                    .expect_resolve()
+                    .once()
+                    .return_once(move |_, _| Ok(Some(mapped.ip())));
+            }
+            let handler = Handler::new(
+                "test".into(),
+                HandlerOptions {
+                    addr,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                handler
+                    .resolve_peer(Arc::new(resolver), None)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
