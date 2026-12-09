@@ -475,19 +475,11 @@ pub struct Session {
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
-    /// Owning process of the inbound socket, looked up on first use by a
-    /// process rule and shared by every later rule that matches this
-    /// session. See [`Session::process_name`].
     #[serde(skip)]
     pub(crate) process: ProcessCache,
 }
 
-/// Process-name lookup cached on a [`Session`].
-///
-/// The key is the socket tuple the lookup was made for, so a session whose
-/// addresses changed after the lookup (e.g. a clone retargeted to another
-/// destination) looks the process up again instead of reusing a stale
-/// answer.
+/// Keyed by the socket tuple, so a retargeted clone doesn't reuse it.
 #[derive(Clone, Default)]
 pub(crate) struct ProcessCache(
     std::sync::OnceLock<(ProcessKey, Option<std::sync::Arc<str>>)>,
@@ -504,11 +496,7 @@ impl Session {
         )
     }
 
-    /// Name (or path) of the process that owns this session's inbound
-    /// socket, as reported by `lookup`. The lookup runs at most once per
-    /// session: finding a process is expensive (on Linux a sock_diag dump
-    /// plus a scan of `/proc/*/fd`), and every process rule needs the same
-    /// answer.
+    /// Owning process of the inbound socket; `lookup` runs once per session.
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
         allow(dead_code)
@@ -524,8 +512,6 @@ impl Session {
             return name.clone();
         }
         let name: Option<std::sync::Arc<str>> = lookup(&key).map(Into::into);
-        // Only the first lookup is cached: a session retargeted afterwards
-        // keeps looking up its new tuple rather than evicting the original.
         let _ = self.process.0.set((key, name.clone()));
         name
     }
@@ -667,16 +653,13 @@ mod tests {
 
         assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
-        // A clone of the same connection reuses the answer.
         let mut retargeted = sess.clone();
         assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(calls.get(), 1);
 
-        // Once retargeted to another destination it looks up its own tuple.
         retargeted.destination = "8.8.8.8:53".parse().unwrap();
         assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(calls.get(), 2);
-        // The original session still has its cached answer.
         assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(calls.get(), 2);
     }
