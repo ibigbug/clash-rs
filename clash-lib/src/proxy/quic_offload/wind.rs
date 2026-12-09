@@ -9,6 +9,7 @@ use std::{
     io::{self, IoSliceMut},
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -43,7 +44,7 @@ fn transmit(queued: &Queued<Meta>) -> Transmit<'_> {
 pub struct OffloadSocket {
     inner: Box<dyn AsyncUdpSocket>,
     sender: Arc<Sender<Meta>>,
-    max_transmit_segments: usize,
+    max_transmit_segments: Arc<AtomicUsize>,
 }
 
 impl OffloadSocket {
@@ -52,9 +53,15 @@ impl OffloadSocket {
         deferral: Arc<Deferral>,
     ) -> io::Result<Self> {
         let mut udp = inner.create_sender();
-        let max_transmit_segments = udp.max_transmit_segments();
+        // quinn-udp lowers its GSO limit to 1 when the kernel rejects a
+        // segmented send; mirror the live value so quinn stops batching.
+        let max_transmit_segments =
+            Arc::new(AtomicUsize::new(udp.max_transmit_segments()));
+        let limit = max_transmit_segments.clone();
         let sender = Sender::spawn(deferral, move |queued, cx| {
-            udp.as_mut().poll_send(&transmit(queued), cx)
+            let result = udp.as_mut().poll_send(&transmit(queued), cx);
+            limit.store(udp.max_transmit_segments(), Ordering::Relaxed);
+            result
         })?;
         Ok(Self {
             inner,
@@ -76,7 +83,7 @@ impl AsyncUdpSocket for OffloadSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
         Box::pin(OffloadSender {
             sender: self.sender.clone(),
-            max_transmit_segments: self.max_transmit_segments,
+            max_transmit_segments: self.max_transmit_segments.clone(),
         })
     }
 
@@ -104,7 +111,7 @@ impl AsyncUdpSocket for OffloadSocket {
 
 struct OffloadSender {
     sender: Arc<Sender<Meta>>,
-    max_transmit_segments: usize,
+    max_transmit_segments: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for OffloadSender {
@@ -138,6 +145,6 @@ impl UdpSender for OffloadSender {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.max_transmit_segments
+        self.max_transmit_segments.load(Ordering::Relaxed)
     }
 }
