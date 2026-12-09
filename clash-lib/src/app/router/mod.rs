@@ -113,6 +113,7 @@ impl Router {
         // Resolve at most once per call: after a failure, later IP rules
         // must not retry, or a DNS outage costs one timeout per rule.
         let mut resolve_attempted = false;
+        let mut process_attempted = false;
 
         for r in self.rules.iter() {
             // Resolve IP when needed
@@ -135,6 +136,11 @@ impl Router {
                     &self.asn_mmdb,
                     sess,
                 );
+            }
+
+            if !process_attempted && r.matcher.should_find_process() {
+                process_attempted = true;
+                sess.process = rules::process::find_process(sess);
             }
 
             if r.matcher.apply(sess) {
@@ -665,6 +671,54 @@ mod tests {
         assert_eq!(route("RULE-SET,cidr,PROXY,no-resolve", 0).await, "MATCH");
         // domain rule-sets never trigger a lookup
         assert_eq!(route("RULE-SET,domains,PROXY", 0).await, "MATCH");
+    }
+
+    #[tokio::test]
+    async fn test_should_find_process() {
+        use crate::{
+            app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
+            config::internal::config::{InlineRuleProvider, RuleProviderDef},
+        };
+        use std::collections::HashMap;
+
+        let provider = |rules: &[&str]| {
+            RuleProviderDef::Inline(InlineRuleProvider {
+                path: String::new(),
+                behavior: RuleSetBehavior::Classical,
+                inline_rules: rules.iter().map(|r| r.to_string()).collect(),
+            })
+        };
+        let router = super::Router::new(
+            [
+                "DOMAIN,example.com,A",
+                "AND,((NETWORK,TCP),(PROCESS-NAME,curl)),B",
+                "RULE-SET,apps,C",
+                "RULE-SET,sites,D",
+            ]
+            .into_iter()
+            .map(|r| RuleType::try_from(r.to_owned()).unwrap())
+            .collect(),
+            HashMap::from([
+                ("apps".to_owned(), provider(&["PROCESS-NAME,curl"])),
+                ("sites".to_owned(), provider(&["DOMAIN,example.org"])),
+            ]),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )
+        .await;
+        for p in router.get_rule_providers().values() {
+            p.initialize().await.unwrap();
+        }
+
+        let found: Vec<_> = router
+            .rules
+            .iter()
+            .map(|r| r.matcher.should_find_process())
+            .collect();
+        assert_eq!(found, [false, true, true, false]);
     }
 
     /// With DNS down, a connection must pay for one failed lookup, not one

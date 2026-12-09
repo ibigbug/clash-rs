@@ -84,6 +84,7 @@ pub struct FastClassicalRules {
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
     other_rules: Vec<Box<dyn RuleMatcher>>,
+    find_process: bool,
 }
 
 impl Default for FastClassicalRules {
@@ -101,6 +102,7 @@ impl FastClassicalRules {
             domain_keywords_ac: None,
             ip_cidr: CidrTrie::new(),
             other_rules: Vec::new(),
+            find_process: false,
         }
     }
 
@@ -149,6 +151,9 @@ pub(super) struct RuleSet {
 pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool;
     fn behavior(&self) -> RuleSetBehavior;
+    fn should_find_process(&self) -> bool {
+        false
+    }
     fn format(&self) -> RuleSetFormat;
     /// Returns up to `limit` rules as strings. Only Classical providers return
     /// non-empty results; Domain/IPCIDR data structures don't support
@@ -344,6 +349,10 @@ impl RuleProvider for RuleProviderImpl {
 
     fn behavior(&self) -> RuleSetBehavior {
         self.behavior
+    }
+
+    fn should_find_process(&self) -> bool {
+        matches!(&self.inner.load().content, RuleContent::Classical(fast) if fast.find_process)
     }
 
     fn format(&self) -> RuleSetFormat {
@@ -584,6 +593,7 @@ fn make_classical_rules(
     };
 
     Ok(FastClassicalRules {
+        find_process: other_rules.iter().any(|r| r.should_find_process()),
         raw_rules,
         exact_domains,
         domain_suffix_trie,

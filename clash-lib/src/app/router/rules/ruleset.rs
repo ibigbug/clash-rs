@@ -62,4 +62,8 @@ impl RuleMatcher for RuleSet {
         !self.no_resolve
             && !matches!(self.rule_provider.behavior(), RuleSetBehavior::Domain)
     }
+
+    fn should_find_process(&self) -> bool {
+        self.rule_provider.should_find_process()
+    }
 }

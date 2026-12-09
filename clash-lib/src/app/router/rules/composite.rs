@@ -49,6 +49,16 @@ impl RuleExpression {
             RuleExpression::Not(expr) => expr.should_resolve_ip(),
         }
     }
+
+    fn should_find_process(&self) -> bool {
+        match self {
+            RuleExpression::Rule(matcher) => matcher.should_find_process(),
+            RuleExpression::And(exprs) | RuleExpression::Or(exprs) => {
+                exprs.iter().any(|e| e.should_find_process())
+            }
+            RuleExpression::Not(expr) => expr.should_find_process(),
+        }
+    }
 }
 
 /// Split trailing rule options (`no-resolve`, `interface=...`) off a sub-rule
@@ -335,6 +345,10 @@ impl RuleMatcher for CompositeRule {
 
     fn should_resolve_ip(&self) -> bool {
         self.expression.should_resolve_ip()
+    }
+
+    fn should_find_process(&self) -> bool {
+        self.expression.should_find_process()
     }
 }
 
