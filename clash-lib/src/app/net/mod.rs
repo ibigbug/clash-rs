@@ -140,15 +140,11 @@ impl OutboundInterface {
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
     pub fn same_binding(&self, other: &Self) -> bool {
-        // Windows binds sockets by interface index, so only whether each
-        // family is available matters, not the addresses themselves.
-        #[cfg(windows)]
-        let same_addrs = self.addr_v4.is_some() == other.addr_v4.is_some()
+        // Sockets are bound by interface index or name, never by address, so
+        // only whether each family is available matters.
+        let same_families = self.addr_v4.is_some() == other.addr_v4.is_some()
             && self.addr_v6.is_some() == other.addr_v6.is_some();
-        #[cfg(not(windows))]
-        let same_addrs =
-            self.addr_v4 == other.addr_v4 && self.addr_v6 == other.addr_v6;
-        self.index == other.index && self.name == other.name && same_addrs
+        self.index == other.index && self.name == other.name && same_families
     }
 }
 
@@ -332,7 +328,7 @@ mod tests {
     use super::OutboundInterface;
 
     #[test]
-    fn same_binding_compares_addresses_where_sockets_bind_to_them() {
+    fn same_binding_ignores_renumbering() {
         let iface = |v4: &str, v6: Option<&str>| OutboundInterface {
             name: "eth0".into(),
             addr_v4: Some(v4.parse().unwrap()),
@@ -346,7 +342,7 @@ mod tests {
         };
         let current = iface("192.0.2.10", Some("2001:db8::10"));
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
-        assert_eq!(current.same_binding(&renumbered), cfg!(windows));
+        assert!(current.same_binding(&renumbered));
         assert!(!current.same_binding(&iface("192.0.2.10", None)));
     }
 
