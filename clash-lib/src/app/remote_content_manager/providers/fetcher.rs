@@ -7,7 +7,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, trace, warn};
 
@@ -23,12 +23,18 @@ struct Inner {
     stale: bool,
 }
 
+struct State {
+    inner: RwLock<Inner>,
+    /// Serializes updates without blocking readers during a download.
+    updating: Mutex<()>,
+}
+
 pub struct Fetcher<U, P> {
     name: String,
     interval: Duration,
     vehicle: ThreadSafeProviderVehicle,
     ticker_interval: Duration,
-    inner: Arc<RwLock<Inner>>,
+    state: Arc<State>,
     parser: Arc<P>,
     pub on_update: Option<Arc<U>>,
     /// Aborts the polling and file-watch tasks on drop so config reloads don't
@@ -60,11 +66,14 @@ where
             interval,
             vehicle,
             ticker_interval: interval,
-            inner: Arc::new(tokio::sync::RwLock::new(Inner {
-                updated_at: SystemTime::UNIX_EPOCH,
-                hash: [0; 16],
-                stale: false,
-            })),
+            state: Arc::new(State {
+                inner: RwLock::new(Inner {
+                    updated_at: SystemTime::UNIX_EPOCH,
+                    hash: [0; 16],
+                    stale: false,
+                }),
+                updating: Mutex::new(()),
+            }),
             parser: Arc::new(parser),
             on_update: on_update.map(|f| Arc::new(f)),
             cancel_token: CancellationToken::new(),
@@ -87,7 +96,7 @@ where
     }
 
     pub async fn updated_at(&self) -> DateTime<Utc> {
-        self.inner.read().await.updated_at.into()
+        self.state.inner.read().await.updated_at.into()
     }
 
     pub async fn initial(&self) -> anyhow::Result<T> {
@@ -96,7 +105,7 @@ where
 
         let vehicle_path = self.vehicle.path().to_owned();
 
-        let mut inner = self.inner.write().await;
+        let mut inner = self.state.inner.write().await;
 
         // Whether `content` came from the network rather than the cache.
         let mut downloaded = false;
@@ -171,14 +180,14 @@ where
         if self.ticker_interval.is_zero() {
             return;
         }
-        let stale = self.inner.read().await.stale;
+        let stale = self.state.inner.read().await.stale;
         self.pull_loop(stale, tokio::time::interval(self.ticker_interval))
             .await;
     }
 
     pub async fn update(&self) -> anyhow::Result<(T, bool)> {
         Fetcher::<U, P>::update_inner(
-            self.inner.clone(),
+            self.state.clone(),
             self.vehicle.clone(),
             self.parser.clone(),
         )
@@ -186,11 +195,11 @@ where
     }
 
     async fn update_inner(
-        inner: Arc<RwLock<Inner>>,
+        state: Arc<State>,
         vehicle: ThreadSafeProviderVehicle,
         parser: Arc<P>,
     ) -> anyhow::Result<(T, bool)> {
-        let mut this = inner.write().await;
+        let _updating = state.updating.lock().await;
         let content = vehicle.read().await?;
         let proxies = parser(&content)?;
 
@@ -199,6 +208,7 @@ where
             .try_into()
             .expect("md5 must be 16 bytes");
 
+        let mut this = state.inner.write().await;
         if hash == this.hash {
             this.updated_at = now;
             // Only bump the mtime of an http cache file (for the staleness
@@ -238,14 +248,14 @@ where
     /// Run one update cycle, invoking `on_update` when the content changed.
     /// Shared by the polling loop and the file watcher so they can't diverge.
     async fn run_update(
-        inner: Arc<RwLock<Inner>>,
+        state: Arc<State>,
         vehicle: ThreadSafeProviderVehicle,
         parser: Arc<P>,
         on_update: Option<Arc<U>>,
         name: &str,
     ) {
         let (elm, same) =
-            match Fetcher::<U, P>::update_inner(inner, vehicle, parser).await {
+            match Fetcher::<U, P>::update_inner(state, vehicle, parser).await {
                 Ok(result) => result,
                 Err(e) => {
                     warn!("{} update failed: {}", name, e);
@@ -287,7 +297,7 @@ where
             .unwrap_or_else(|| file_path.clone());
         let watch_name = file_path.file_name().map(ToOwned::to_owned);
 
-        let inner = self.inner.clone();
+        let state = self.state.clone();
         let vehicle = self.vehicle.clone();
         let parser = self.parser.clone();
         let on_update = self.on_update.clone();
@@ -351,7 +361,7 @@ where
                         while rx.try_recv().is_ok() {}
 
                         Fetcher::<U, P>::run_update(
-                            inner.clone(),
+                            state.clone(),
                             vehicle.clone(),
                             parser.clone(),
                             on_update.clone(),
@@ -371,7 +381,7 @@ where
         immediately_update: bool,
         mut ticker: tokio::time::Interval,
     ) {
-        let inner = self.inner.clone();
+        let state = self.state.clone();
         let vehicle = self.vehicle.clone();
         let parser = self.parser.clone();
         let on_update = self.on_update.clone();
@@ -382,7 +392,7 @@ where
         tokio::spawn(async move {
             let run = |()| {
                 Fetcher::<U, P>::run_update(
-                    inner.clone(),
+                    state.clone(),
                     vehicle.clone(),
                     parser.clone(),
                     on_update.clone(),
@@ -533,7 +543,7 @@ mod tests {
         assert_eq!(f.initial().await.unwrap(), "good");
         assert_eq!(std::fs::read(&cache).unwrap(), b"good");
         assert!(f.updated_at().await > recent);
-        assert!(!f.inner.read().await.stale);
+        assert!(!f.state.inner.read().await.stale);
     }
 
     /// With a stale cache, the immediate refresh must not run before the
@@ -596,5 +606,47 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(*installed.lock().unwrap(), ["old", "new"]);
+    }
+
+    #[tokio::test]
+    async fn updated_at_does_not_wait_for_a_download() {
+        use crate::app::remote_content_manager::providers::ProviderVehicle;
+
+        struct SlowVehicle(String, Arc<tokio::sync::Notify>);
+
+        #[async_trait::async_trait]
+        impl ProviderVehicle for SlowVehicle {
+            async fn read(&self) -> std::io::Result<Vec<u8>> {
+                self.1.notified().await;
+                Ok(b"x".to_vec())
+            }
+
+            fn path(&self) -> &str {
+                &self.0
+            }
+
+            fn typ(&self) -> ProviderVehicleType {
+                ProviderVehicleType::Http
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.yaml").to_str().unwrap().to_owned();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let f = Fetcher::new(
+            "p".into(),
+            Duration::ZERO,
+            Arc::new(SlowVehicle(path, release.clone())),
+            |_: &[u8]| Ok(()),
+            None::<fn(()) -> BoxFuture<'static, ()>>,
+        );
+
+        let mut update = Box::pin(f.update());
+        assert!(futures::poll!(&mut update).is_pending());
+        tokio::time::timeout(Duration::from_secs(1), f.updated_at())
+            .await
+            .expect("updated_at blocked by the download");
+        release.notify_one();
+        update.await.unwrap();
     }
 }
