@@ -383,19 +383,22 @@ mod tests {
             "-DestinationPrefix 198.51.100.0/24 -InterfaceIndex {LOOPBACK} \
              -PolicyStore ActiveStore"
         );
+        let expected = LinkEvent {
+            index: LOOPBACK,
+            kind: LinkEventKind::Route,
+        };
         let mut source = NotifySource::open().unwrap();
         powershell(&format!("New-NetRoute {route} | Out-Null"));
-        let event =
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    let event = source.next().await.unwrap();
-                    if event.kind == LinkEventKind::Route {
-                        return event;
-                    }
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = source.next().await.unwrap();
+                if event == expected {
+                    return;
                 }
-            })
-            .await;
+            }
+        })
+        .await;
         powershell(&format!("Remove-NetRoute {route} -Confirm:$false"));
-        assert_eq!(event.unwrap().index, LOOPBACK);
+        seen.expect("no route event for the loopback interface");
     }
 }
