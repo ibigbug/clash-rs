@@ -277,14 +277,28 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "{command}");
         }
-        // The IPv4 loopback pseudo-interface.
-        const LOOPBACK: u32 = 1;
+        // The IPv4 loopback pseudo-interface; its index differs between
+        // installs.
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-NetRoute -DestinationPrefix 127.0.0.1/32 | Select-Object \
+                 -First 1).ifIndex",
+            ])
+            .output()
+            .unwrap();
+        let loopback: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("loopback interface index");
         let route = format!(
-            "-DestinationPrefix 0.0.0.0/0 -InterfaceIndex {LOOPBACK} -RouteMetric \
+            "-DestinationPrefix 0.0.0.0/0 -InterfaceIndex {loopback} -RouteMetric \
              9999 -PolicyStore ActiveStore"
         );
         let expected = LinkEvent {
-            index: LOOPBACK,
+            index: loopback,
             kind: LinkEventKind::Route,
         };
         let mut source = NotifySource::open().unwrap();
