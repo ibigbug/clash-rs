@@ -11,18 +11,25 @@ use std::{
 use async_trait::async_trait;
 
 use hickory_net::{
-    DnsHandle, client, h2::HttpsClientStream, tcp::TcpClientStream,
-    tls::tls_client_connect, udp::UdpClientStream, xfer::FirstAnswer,
+    BufDnsStreamHandle, DnsHandle, client,
+    h2::HttpsClientStream,
+    tcp::TcpClientStream,
+    tls::tls_client_connect,
+    udp::UdpClientStream,
+    xfer::{DnsClientStream, DnsMultiplexer, FirstAnswer},
 };
 use hickory_proto::{
-    op::{self, DnsRequest, DnsRequestOptions, Message},
+    op::{DnsRequest, DnsRequestOptions, Message},
     rr::{
         RecordType,
         rdata::opt::{ClientSubnet, EdnsCode, EdnsOption},
     },
 };
 use rustls::{ClientConfig, pki_types::ServerName};
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{
+    sync::{RwLock, Semaphore},
+    task::JoinHandle,
+};
 use tracing::{info, instrument, warn};
 
 use crate::{
@@ -70,6 +77,7 @@ mod tests {
         let proxy = Arc::new(proxy::direct::Handler::new("test-proxy"));
         let addr = net::SocketAddr::new(net::IpAddr::from([127, 0, 0, 1]), 53);
         DnsClient {
+            stream_slots: None,
             inner: Arc::new(RwLock::new(Inner {
                 c: None,
                 bg_handle: None,
@@ -149,6 +157,154 @@ mod tests {
         query.set_query_type(record_type);
         msg.add_query(query);
         msg
+    }
+
+    #[tokio::test]
+    async fn full_stream_batch_fits_while_old_queries_await_cleanup() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Withhold replies until both batches have reached the upstream.
+            let mut replies = Vec::new();
+            for _ in 0..2 * STREAM_QUERY_LIMIT {
+                let len = socket.read_u16().await.unwrap();
+                let mut bytes = vec![0; usize::from(len)];
+                socket.read_exact(&mut bytes).await.unwrap();
+                let mut msg = Message::from_vec(&bytes).unwrap();
+                msg.metadata.message_type = op::MessageType::Response;
+                let bytes = msg.to_vec().unwrap();
+                replies.extend_from_slice(
+                    &u16::try_from(bytes.len()).unwrap().to_be_bytes(),
+                );
+                replies.extend(bytes);
+            }
+            socket.write_all(&replies).await.unwrap();
+        });
+
+        let mut client = client_with_ecs(None);
+        client.cfg = DnsConfig::Tcp(addr, None, client.proxy.clone(), None);
+        client.net = DNSNetMode::Tcp;
+        client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
+        let handle = client.connect().await.unwrap();
+        let mut msg = Message::query();
+        msg.add_query(op::Query::query(
+            Name::from_ascii("batch.test.").unwrap(),
+            RecordType::A,
+        ));
+        // Keep the old response streams alive to make delayed cleanup
+        // deterministic, independent of how the executor schedules the server.
+        let old: Vec<_> = (0..STREAM_QUERY_LIMIT)
+            .map(|_| handle.send(DnsRequest::new(msg.clone(), Default::default())))
+            .collect();
+        let replies = futures::future::try_join_all(
+            (0..STREAM_QUERY_LIMIT).map(|_| client.exchange(&msg)),
+        )
+        .await
+        .unwrap();
+        for reply in replies {
+            assert_eq!(reply.queries, msg.queries);
+        }
+        drop(old);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_exchange_queues_until_a_query_completes_or_is_cancelled() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+        use tokio_util::codec::LengthDelimitedCodec;
+
+        fn reply(bytes: &[u8]) -> bytes::Bytes {
+            let mut msg = Message::from_vec(bytes).unwrap();
+            msg.metadata.message_type = op::MessageType::Response;
+            msg.to_vec().unwrap().into()
+        }
+
+        let check_queue = |cancel: bool| async move {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let client = DnsClient::new_client(Opts {
+                host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
+                port: listener.local_addr().unwrap().port(),
+                net: DNSNetMode::Tcp,
+                proxy: Arc::new(proxy::direct::Handler::new("test-proxy")),
+                father: None,
+                iface: None,
+                default_iface: None,
+                ecs: None,
+                fw_mark: None,
+                rule_dispatch: None,
+            })
+            .await
+            .unwrap();
+            let exchange = || {
+                let client = client.clone();
+                async move { client.exchange(&build_message(RecordType::A)).await }
+            };
+            let mut active = JoinSet::new();
+            let to_cancel = active.spawn(exchange());
+            for _ in 1..STREAM_QUERY_LIMIT {
+                active.spawn(exchange());
+            }
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut wire = LengthDelimitedCodec::builder()
+                .length_field_length(2)
+                .new_framed(socket);
+            let first = wire.next().await.unwrap().unwrap();
+            for _ in 1..STREAM_QUERY_LIMIT {
+                wire.next().await.unwrap().unwrap();
+            }
+
+            let mut request = Message::query();
+            request.add_query(op::Query::query(
+                Name::from_ascii("queued.test.").unwrap(),
+                RecordType::AAAA,
+            ));
+            let mut queued = Box::pin(client.exchange(&request));
+            tokio::select! {
+                res = &mut queued => panic!("queued query finished early: {res:?}"),
+                frame = timeout(Duration::from_millis(100), wire.next()) => {
+                    assert!(frame.is_err(), "extra query reached a saturated upstream");
+                }
+            }
+
+            if cancel {
+                to_cancel.abort();
+                assert!(
+                    active
+                        .join_next()
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .is_cancelled()
+                );
+            } else {
+                wire.send(reply(&first)).await.unwrap();
+                active.join_next().await.unwrap().unwrap().unwrap();
+            }
+
+            let upstream = async {
+                let next = wire.next().await.unwrap().unwrap();
+                assert_eq!(
+                    Message::from_vec(&next).unwrap().queries,
+                    request.queries
+                );
+                wire.send(reply(&next)).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(queued, upstream);
+            assert_eq!(response.unwrap().queries, request.queries);
+        };
+        for cancel in [false, true] {
+            timeout(Duration::from_secs(10), check_queue(cancel))
+                .await
+                .expect("TCP queue did not make progress");
+        }
     }
 
     #[test]
@@ -335,8 +491,11 @@ struct Inner {
     generation: u64,
 }
 
+const STREAM_QUERY_LIMIT: usize = 32;
+
 /// DnsClient
 pub struct DnsClient {
+    stream_slots: Option<Semaphore>,
     inner: Arc<RwLock<Inner>>,
     /// Serializes (re)connects so concurrent queries don't each rebuild the
     /// stream, without holding `inner` across the connect and its retries.
@@ -521,6 +680,7 @@ impl DnsClient {
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
+                    stream_slots: None,
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
@@ -546,6 +706,7 @@ impl DnsClient {
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
+                    stream_slots: Some(Semaphore::new(STREAM_QUERY_LIMIT)),
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
@@ -573,6 +734,7 @@ impl DnsClient {
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
+                    stream_slots: Some(Semaphore::new(STREAM_QUERY_LIMIT)),
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
@@ -599,6 +761,7 @@ impl DnsClient {
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
+                    stream_slots: None,
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
@@ -704,6 +867,10 @@ impl Client for DnsClient {
 
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+        let _permit = match &self.stream_slots {
+            Some(slots) => Some(slots.acquire().await?),
+            None => None,
+        };
         // Neither lock is held across the upstream query: the client handle
         // is cloned out, and (re)connects run under `rebuild_lock` only.
         let client = match self.live_client().await {
@@ -730,18 +897,30 @@ impl Client for DnsClient {
 
         let mut outbound = msg.clone();
         self.apply_edns_client_subnet(&mut outbound);
-
-        let mut req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        if req.metadata.id == 0 {
-            req.metadata.id = rand::random::<u16>();
+        if outbound.metadata.id == 0 {
+            outbound.metadata.id = rand::random();
         }
-        client
+        let req = DnsRequest::new(outbound, DnsRequestOptions::default());
+        let response = client
             .send(req)
             .first_answer()
             .await
-            .map_err(|x| Error::DNSError(x.to_string()).into())
-            .map(|x: op::DnsResponse| x.into_message())
+            .map_err(|err| Error::DNSError(err.to_string()))?;
+        Ok(response.into_message())
     }
+}
+
+fn multiplexed_client(
+    stream: impl DnsClientStream,
+    sender: BufDnsStreamHandle,
+) -> (client::Client<DnsRuntimeProvider>, JoinHandle<()>) {
+    // Completed or cancelled queries can still occupy slots until the next
+    // multiplexer poll. Leave room for a full batch of replacements.
+    let mux = DnsMultiplexer::new(stream, sender)
+        .with_timeout(Duration::from_secs(5))
+        .with_max_active_requests(2 * STREAM_QUERY_LIMIT);
+    let (client, bg) = client::Client::from_sender(mux);
+    (client, tokio::spawn(bg))
 }
 
 async fn dns_stream_builder(
@@ -785,8 +964,7 @@ async fn dns_stream_builder(
             let stream = stream_future
                 .await
                 .map_err(|x| Error::DNSError(x.to_string()))?;
-            let (x, y) = client::Client::<DnsRuntimeProvider>::new(stream, sender);
-            Ok((x, tokio::spawn(y)))
+            Ok(multiplexed_client(stream, sender))
         }
         DnsConfig::Tls(addr, host, _, proxy, fw_mark) => {
             let mut tls_config = ClientConfig::builder()
@@ -815,12 +993,7 @@ async fn dns_stream_builder(
             let stream = stream_future
                 .await
                 .map_err(|x| Error::DNSError(x.to_string()))?;
-            let (x, y) = client::Client::<DnsRuntimeProvider>::with_timeout(
-                stream,
-                sender,
-                Duration::from_secs(5),
-            );
-            Ok((x, tokio::spawn(y)))
+            Ok(multiplexed_client(stream, sender))
         }
         DnsConfig::Https(addr, host, _, proxy, fw_mark) => {
             let mut tls_config = ClientConfig::builder()
