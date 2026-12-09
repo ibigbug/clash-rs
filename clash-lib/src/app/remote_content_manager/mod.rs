@@ -1,6 +1,6 @@
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface, SocketMark},
+    app::net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface, SocketMark},
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         timed_future::TimedFuture,
@@ -124,7 +124,7 @@ struct ProxyState {
 #[derive(Clone)]
 pub struct ProxyManager {
     pub(crate) unified_delay: Arc<AtomicBool>,
-    default_interface: SharedOutboundInterface,
+    default_interface: Arc<RwLock<Option<OutboundInterface>>>,
     proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
@@ -173,7 +173,7 @@ impl ProxyManager {
         dns_resolver: ThreadSafeDNSResolver,
         fw_mark: Option<SocketMark>,
         unified_delay: bool,
-        default_interface: SharedOutboundInterface,
+        default_interface: Arc<RwLock<Option<OutboundInterface>>>,
     ) -> Self {
         let backoff_rounds = std::env::var("CLASH_RS_BACKOFF_ROUNDS")
             .ok()

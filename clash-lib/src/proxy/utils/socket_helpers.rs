@@ -1,10 +1,9 @@
 use super::platform::must_bind_socket_on_interface;
-use crate::app::net::{OutboundBinding, OutboundInterface, SocketMark};
+use crate::app::net::{OutboundInterface, SocketMark};
 
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
-    borrow::Cow,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
@@ -13,64 +12,6 @@ use tokio::{
     time::timeout,
 };
 use tracing::{debug, error, instrument, trace};
-
-/// Freeze the binding once, before choosing a socket family and setting its
-/// options.
-pub(crate) enum SocketBinding<'a> {
-    Fixed(Cow<'a, OutboundInterface>),
-    #[cfg(windows)]
-    Default(std::sync::Arc<crate::app::net::DefaultRoutes>),
-}
-
-impl<'a> From<&'a OutboundBinding> for SocketBinding<'a> {
-    fn from(binding: &'a OutboundBinding) -> Self {
-        match binding {
-            OutboundBinding::Fixed(iface) => Self::Fixed(Cow::Borrowed(iface)),
-            #[cfg(windows)]
-            OutboundBinding::FollowDefaultRoute(rx) => {
-                Self::Default(rx.borrow().clone())
-            }
-        }
-    }
-}
-
-impl SocketBinding<'_> {
-    pub(crate) fn into_owned(self) -> SocketBinding<'static> {
-        match self {
-            Self::Fixed(iface) => {
-                SocketBinding::Fixed(Cow::Owned(iface.into_owned()))
-            }
-            #[cfg(windows)]
-            Self::Default(routes) => SocketBinding::Default(routes),
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn interface_index(&self, peer: SocketAddr) -> io::Result<u32> {
-        match self {
-            Self::Fixed(iface) => Ok(iface.index),
-            Self::Default(routes) => {
-                Ok(routes.interface(socket2::Domain::for_address(peer))?.index)
-            }
-        }
-    }
-
-    fn bind(
-        &self,
-        socket: &socket2::Socket,
-        family: socket2::Domain,
-    ) -> io::Result<()> {
-        match self {
-            Self::Fixed(iface) => {
-                must_bind_socket_on_interface(socket, iface, family)
-            }
-            #[cfg(windows)]
-            Self::Default(routes) => {
-                super::platform::win::bind_default_routes(socket, routes, family)
-            }
-        }
-    }
-}
 
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
@@ -115,7 +56,7 @@ fn outbound_tcp_keepalive() -> TcpKeepalive {
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
     let (socket, family) = match endpoint {
@@ -142,7 +83,7 @@ pub async fn new_tcp_stream(
         && let Some(iface) = iface
         && !endpoint.ip().is_loopback()
     {
-        SocketBinding::from(iface).bind(&socket, family)?;
+        must_bind_socket_on_interface(&socket, iface, family)?;
         trace!("tcp socket bound to interface: {socket:?}");
     }
 
@@ -232,7 +173,7 @@ pub fn sort_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream_happy_eyeballs(
     endpoints: &[SocketAddr],
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
     if endpoints.is_empty() {
@@ -244,7 +185,7 @@ pub async fn new_tcp_stream_happy_eyeballs(
 
     async fn connect_candidate(
         addr: SocketAddr,
-        iface: Option<OutboundBinding>,
+        iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> (std::io::Result<TcpStream>, SocketAddr) {
         let res = new_tcp_stream(addr, iface.as_ref(), so_mark).await;
@@ -329,7 +270,7 @@ pub async fn new_tcp_stream_happy_eyeballs(
 #[instrument(skip(so_mark))]
 pub fn new_std_udp_socket(
     src: Option<SocketAddr>,
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::UdpSocket> {
@@ -339,31 +280,18 @@ pub fn new_std_udp_socket(
 /// Synchronous core of [`new_udp_socket`], for callers that cannot await
 pub fn new_udp_socket_blocking(
     src: Option<SocketAddr>,
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::UdpSocket> {
-    udp_socket_with_binding(
-        src,
-        iface.map(SocketBinding::from).as_ref(),
-        so_mark,
-        family_hint,
-    )
-}
-
-pub(crate) fn udp_socket_with_binding(
-    src: Option<SocketAddr>,
-    binding: Option<&SocketBinding<'_>>,
-    so_mark: Option<SocketMark>,
-    family_hint: Option<SocketAddr>,
-) -> io::Result<std::net::UdpSocket> {
     // Determine the socket family based on the source address or interface
     // logic:
     // - If family_hint is provided, use it.
-    // - Respect the source family on Windows and Android, or an IPv6 source.
-    // - Consult the outbound interface when the family is still unknown.
+    // - Use the explicit source family on Windows and Android, or IPv6 for an
+    //   IPv6 source.
+    // - If iface is provided and is IPv6, use IPv6.
     // - Otherwise, default to IPv4.
-    let (socket, family) = match (family_hint, src, binding) {
+    let (socket, family) = match (family_hint, src, iface) {
         (Some(family_hint), ..) => {
             let domain = socket2::Domain::for_address(family_hint);
             (
@@ -379,12 +307,7 @@ pub(crate) fn udp_socket_with_binding(
                 socket2::Domain::for_address(src),
             )
         }
-        #[cfg(windows)]
-        (None, None, Some(SocketBinding::Default(routes))) => {
-            let (socket, addr) = unbound_udp_socket(routes.ipv6.is_some())?;
-            (socket, socket2::Domain::for_address(addr))
-        }
-        (None, _, Some(SocketBinding::Fixed(iface))) if iface.addr_v6.is_some() => (
+        (None, _, Some(iface)) if iface.addr_v6.is_some() => (
             socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?,
             socket2::Domain::IPV6,
         ),
@@ -399,11 +322,13 @@ pub(crate) fn udp_socket_with_binding(
     // also prevent reaching loopback destinations on other platforms.
     let dst_is_loopback = family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
     let bind_iface =
-        binding.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
+        iface.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
     if let Some(iface) = bind_iface {
-        iface.bind(&socket, family).inspect_err(|error| {
-            error!("failed to bind socket to interface: {error}");
-        })?;
+        must_bind_socket_on_interface(&socket, iface, family).inspect_err(
+            |error| {
+                error!("failed to bind socket to interface: {error}");
+            },
+        )?;
     }
 
     // Winsock interface options do not assign a local port. QUIC needs a
@@ -436,7 +361,7 @@ pub(crate) fn udp_socket_with_binding(
 #[instrument(skip(so_mark))]
 pub async fn new_udp_socket(
     src: Option<SocketAddr>,
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
     // Optional family hint for the socket.
     // If not provided, the family will be determined based on the source
@@ -486,40 +411,34 @@ pub fn try_create_dualstack_socket(
     Ok((socket, dualstack))
 }
 
-fn unbound_udp_socket(try_v6: bool) -> io::Result<(socket2::Socket, SocketAddr)> {
-    let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    if try_v6
-        && let Ok((socket, true)) =
-            try_create_dualstack_socket(v6, socket2::Type::DGRAM)
-    {
-        return Ok((socket, v6));
-    }
-    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-    Ok((
-        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
-        v4,
-    ))
-}
-
 /// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
 /// socket bound to `0.0.0.0` if IPv6 is unavailable.  The resulting socket
 /// can send to both IPv4 and IPv6 destinations without EAFNOSUPPORT, which
 /// is required when one outbound socket is reused across destinations with
 /// different address families (e.g. in the DIRECT handler).
 pub fn new_dual_stack_udp_socket(
-    iface: Option<&OutboundBinding>,
+    iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<UdpSocket> {
-    let binding = iface.map(SocketBinding::from);
-    #[cfg(windows)]
-    let try_v6 = !matches!(&binding, Some(SocketBinding::Default(routes)) if routes.ipv6.is_none());
-    #[cfg(not(windows))]
-    let try_v6 = true;
-    let (socket, bind_addr) = unbound_udp_socket(try_v6)?;
+    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
 
-    if let Some(iface) = binding {
+    let (socket, bind_addr) =
+        match try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM) {
+            Ok((s, true)) => (s, dual_stack),
+            Ok((_, false)) | Err(_) => (
+                socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    None,
+                )?,
+                ipv4_only,
+            ),
+        };
+
+    if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
-        iface.bind(&socket, family).inspect_err(|x| {
+        must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
             error!("failed to bind socket to interface: {}", x);
         })?;
     }
@@ -665,7 +584,7 @@ mod tests {
 
     /// Locate the loopback network interface on the current host.
     /// Returns `None` if the interface cannot be found or enumeration fails.
-    fn find_loopback_iface() -> Option<OutboundBinding> {
+    fn find_loopback_iface() -> Option<OutboundInterface> {
         use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
         let ifaces = NetworkInterface::show().ok()?;
         let lo = ifaces.into_iter().find(|iface| {
@@ -674,13 +593,17 @@ mod tests {
                 _ => false,
             })
         })?;
-        Some(OutboundBinding::Fixed(OutboundInterface {
+        Some(OutboundInterface {
             name: lo.name,
             addr_v4: Some(Ipv4Addr::LOCALHOST),
             addr_v6: Some(Ipv6Addr::LOCALHOST),
             index: lo.index,
-            ..Default::default()
-        }))
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            mac_addr: None,
+        })
     }
 
     // Regression test for https://github.com/Watfaq/clash-rs/issues/1399.

@@ -14,7 +14,8 @@
 //!   network changes again;
 //! - otherwise (other interfaces) nothing happens.
 //!
-//! Only macOS has an event source so far.
+//! macOS and Windows have event sources so far. Windows has no scoped default
+//! route to repair: sockets bind to the interface with `IP_UNICAST_IF`.
 
 use std::{
     future::Future,
@@ -32,9 +33,8 @@ use tracing::{error, info, warn};
 use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
-        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundBinding,
-        OutboundInterface, SharedOutboundInterface, get_interface_by_name,
-        link_monitor::LinkEvent,
+        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
+        SharedOutboundInterface, get_interface_by_name, link_monitor::LinkEvent,
     },
 };
 
@@ -67,6 +67,20 @@ impl LinkEvents for crate::app::net::link_monitor::RouteSocket {
         loop {
             let event = Self::next(self).await?;
             if !is_tunnel(event.index) {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl LinkEvents for crate::app::net::link_monitor::NotifySource {
+    async fn next(&mut self) -> io::Result<LinkEvent> {
+        loop {
+            let event = Self::next(self).await?;
+            // Our own TUN adapter, including the routes it installs, never
+            // carries outbound traffic.
+            if !crate::app::net::is_receiving_tun(event.index) {
                 return Ok(event);
             }
         }
@@ -231,7 +245,6 @@ impl NetworkWatch {
             .read()
             .await
             .as_ref()
-            .and_then(OutboundBinding::fixed)
             .is_none_or(|iface| iface.index == event.index)
     }
 
@@ -264,7 +277,7 @@ impl NetworkWatch {
     }
 
     async fn refresh(&self, affected: bool) -> Outcome {
-        let Some(OutboundBinding::Fixed(next)) = self.selection.resolve() else {
+        let Some(next) = self.selection.resolve() else {
             if affected {
                 warn!("no outbound interface available, keeping the current one");
             }
@@ -275,7 +288,6 @@ impl NetworkWatch {
             .read()
             .await
             .as_ref()
-            .and_then(OutboundBinding::fixed)
             .is_some_and(|current| current.same_binding(&next));
         if !rebound && !affected {
             return Outcome::Unchanged;
@@ -286,9 +298,8 @@ impl NetworkWatch {
             // Same lock order as publishing at activation: the handle, then
             // the process default.
             let mut iface = self.iface.write().await;
-            *iface = Some(OutboundBinding::Fixed(next.clone()));
-            *self.process_default.write().await =
-                Some(OutboundBinding::Fixed(next.clone()));
+            *iface = Some(next.clone());
+            *self.process_default.write().await = Some(next.clone());
             drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
@@ -319,11 +330,14 @@ pub(crate) struct NetworkWatcher {
 #[cfg(target_os = "macos")]
 type Source = crate::app::net::link_monitor::RouteSocket;
 
+#[cfg(windows)]
+type Source = crate::app::net::link_monitor::NotifySource;
+
 /// No event source on this platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) enum Source {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl LinkEvents for Source {
     async fn next(&mut self) -> io::Result<LinkEvent> {
         match *self {}
@@ -335,7 +349,7 @@ impl NetworkWatcher {
         if matches!(watch.selection, InterfaceSelection::Disabled) {
             return Self { watching: None };
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         match Source::open() {
             Ok(source) => {
                 return Self {
@@ -411,7 +425,7 @@ mod tests {
             .return_const(());
         let selection =
             InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
-        let iface = Arc::new(RwLock::new(Some(OutboundBinding::Fixed(current))));
+        let iface = Arc::new(RwLock::new(Some(current)));
         let mut watch =
             NetworkWatch::new(iface.clone(), selection, Arc::new(resolver), false);
         // Leave the real process default to the tests that run beside these.
@@ -438,16 +452,7 @@ mod tests {
         let (watch, iface) = watch(&local, local.clone(), 0);
         assert_eq!(watch.refresh(false).await, Outcome::Unchanged);
         assert!(!watch.affects_outbound(event(local.index + 1)).await);
-        assert!(
-            iface
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .fixed()
-                .unwrap()
-                .same_binding(&local)
-        );
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
     }
 
     #[tokio::test]
@@ -612,18 +617,9 @@ mod tests {
         watch.until_rebound(&mut events).await.unwrap();
         dns_reset_done(&watch).await;
         assert!(started.elapsed() >= QUIET);
-        assert!(
-            iface
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .fixed()
-                .unwrap()
-                .same_binding(&local)
-        );
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
         let published = watch.process_default.read().await.clone();
-        assert!(published.unwrap().fixed().unwrap().same_binding(&local));
+        assert!(published.unwrap().same_binding(&local));
     }
 
     #[tokio::test(start_paused = true)]

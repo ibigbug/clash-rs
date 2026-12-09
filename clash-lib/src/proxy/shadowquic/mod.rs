@@ -28,7 +28,6 @@ use crate::{
         dns::ThreadSafeDNSResolver,
     },
     common::errors::new_io_error,
-    proxy::utils::ToCanonical,
     session::{Session, SocksAddr},
 };
 
@@ -57,64 +56,18 @@ impl SocketFactory for MarkedSocketFactory {
     }
 }
 
-#[cfg(windows)]
-use crate::{app::net::DefaultRoutes, proxy::utils::SocketBinding};
-
-#[cfg(windows)]
-struct WindowsDefaultSocket {
-    routes: Arc<DefaultRoutes>,
-    peer: SocketAddr,
-}
-
-#[cfg(windows)]
-#[async_trait]
-impl shadowquic::utils::socket_opt::SocketFactory for WindowsDefaultSocket {
-    async fn create_socket(&self) -> io::Result<socket2::Socket> {
-        super::utils::udp_socket_with_binding(
-            None,
-            Some(&SocketBinding::Default(self.routes.clone())),
-            None,
-            Some(self.peer),
-        )
-        .map(Into::into)
-    }
-}
-
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
     connection: SQConn,
-    #[cfg(windows)]
-    interface: Option<u32>,
-}
-
-#[cfg(windows)]
-fn peer_index(
-    binding: Option<&SocketBinding<'_>>,
-    peer: SocketAddr,
-) -> io::Result<Option<u32>> {
-    binding
-        .filter(|b| matches!(b, SocketBinding::Fixed(_)) || !peer.ip().is_loopback())
-        .map(|b| b.interface_index(peer))
-        .transpose()
 }
 
 impl CachedConnection {
-    fn reusable(&self, _sess: &Session) -> Option<SQConn> {
-        if self.connection.close_reason().is_some() {
-            return None;
-        }
-        #[cfg(windows)]
-        if peer_index(
-            _sess.iface.as_ref().map(SocketBinding::from).as_ref(),
-            self.peer,
-        )
-        .ok()?
-            != self.interface
-        {
-            return None;
-        }
-        Some(self.connection.clone())
+    fn live(&self) -> Option<SQConn> {
+        self.connection
+            .close_reason()
+            .is_none()
+            .then(|| self.connection.clone())
     }
 }
 
@@ -163,14 +116,12 @@ impl Handler {
             }
             SocksAddr::Ip(addr) => Ok(addr),
         }
-        .map(ToCanonical::to_canonical)
     }
 
     fn prepare_endpoint(
         &self,
         sess: &Session,
         addr: SocketAddr,
-        #[cfg(windows)] binding: Option<SocketBinding<'_>>,
     ) -> ShadowQuicClient {
         let mut cfg = self.opts.clone();
         // ShadowQUIC writes fw_mark verbatim. Keep marking under
@@ -180,17 +131,11 @@ impl Handler {
         cfg.socket_opt.bind_interface = sess
             .iface
             .as_ref()
-            .and_then(|binding| binding.fixed())
             .map(|iface| config::Interface::Device(iface.name.clone()));
         cfg.addr = addr.to_string();
         let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
-        #[cfg(any(windows, socket_mark))]
+        #[cfg(socket_mark)]
         let mut ep = ep;
-        #[cfg(windows)]
-        if let Some(SocketBinding::Default(routes)) = binding {
-            ep.socket_factory =
-                Arc::new(WindowsDefaultSocket { routes, peer: addr });
-        }
         #[cfg(socket_mark)]
         if let Some(mark) = sess.so_mark {
             ep.socket_factory = Arc::new(MarkedSocketFactory {
@@ -211,27 +156,18 @@ impl Handler {
             .read()
             .await
             .as_ref()
-            .and_then(|c| c.reusable(sess))
+            .and_then(CachedConnection::live)
         {
             return Ok(conn);
         }
         let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.as_ref().and_then(|c| c.reusable(sess)) {
+        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
             return Ok(conn);
         }
         let addr = self
             .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
             .await?;
-        #[cfg(windows)]
-        let binding = sess.iface.as_ref().map(SocketBinding::from);
-        #[cfg(windows)]
-        let index = peer_index(binding.as_ref(), addr)?;
-        let ep = self.prepare_endpoint(
-            sess,
-            addr,
-            #[cfg(windows)]
-            binding,
-        );
+        let ep = self.prepare_endpoint(sess, addr);
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
@@ -239,8 +175,6 @@ impl Handler {
             _endpoint: ep,
             peer: addr,
             connection: newconn.clone(),
-            #[cfg(windows)]
-            interface: index,
         });
         Ok(newconn)
     }
@@ -528,14 +462,14 @@ mod connection_tests {
     use crate::app::dns::MockClashResolver;
     use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
 
-    async fn server_on(bind_addr: SocketAddr) -> (ShadowQuicServer, HandlerOptions) {
+    async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
         crate::setup_default_crypto_provider();
         let user = config::AuthUser {
             username: "test".into(),
             password: uuid::Uuid::new_v4().to_string(),
         };
         let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
-            bind_addr,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
             users: vec![user.clone()],
             jls_upstream: config::JlsUpstream {
                 addr: "localhost:443".into(),
@@ -561,37 +495,8 @@ mod connection_tests {
     }
 
     #[tokio::test]
-    async fn ipv4_mapped_peers_use_the_ipv4_address() {
-        let expected: SocketAddr = "192.0.2.1:8443".parse().unwrap();
-        let mapped: SocketAddr = "[::ffff:192.0.2.1]:8443".parse().unwrap();
-        for addr in [mapped.to_string(), "endpoint.test:8443".into()] {
-            let mut resolver = MockClashResolver::new();
-            if addr.starts_with("endpoint.test") {
-                resolver
-                    .expect_resolve()
-                    .once()
-                    .return_once(move |_, _| Ok(Some(mapped.ip())));
-            }
-            let handler = Handler::new(
-                "test".into(),
-                HandlerOptions {
-                    addr,
-                    ..Default::default()
-                },
-            );
-            assert_eq!(
-                handler
-                    .resolve_peer(Arc::new(resolver), None)
-                    .await
-                    .unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn concurrent_dials_share_one_connection() {
-        let (_server, opts) = server_on(([127, 0, 0, 1], 0).into()).await;
+        let (_server, opts) = loopback_server().await;
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
@@ -627,7 +532,7 @@ mod connection_tests {
             Arc::new(resolver)
         }
 
-        let (server, mut opts) = server_on(([127, 0, 0, 1], 0).into()).await;
+        let (server, mut opts) = loopback_server().await;
         let addr = server.endpoint.local_addr().unwrap();
         opts.addr = format!("endpoint.test:{}", addr.port());
         let handler = Handler::new("test".into(), opts);
@@ -656,67 +561,5 @@ mod connection_tests {
         );
         let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
         assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "requires an IPv4-routed Windows guest with a local IPv6 address"]
-    async fn shadowquic_rechecks_the_default_route() {
-        use crate::app::net::{DefaultRoutes, OutboundBinding};
-        use std::net::IpAddr;
-        let mut rx = DefaultRoutes::watch(Default::default()).unwrap();
-        let routes = rx.borrow().clone();
-        let iface = routes.ipv4.as_ref().unwrap();
-        assert!(routes.ipv6.is_none());
-        let added = crate::app::net::temporary_ipv6_default_route(iface.index);
-        drop(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                rx.wait_for(|routes| routes.ipv6.is_some()),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-        );
-        let ip = IpAddr::V6(iface.addr_v6.unwrap());
-        let (server, mut opts) = server_on((ip, 0).into()).await;
-        opts.addr = format!(
-            "endpoint.test:{}",
-            server.endpoint.local_addr().unwrap().port()
-        );
-        let handler = Handler::new("test".into(), opts);
-        let sess = Session {
-            iface: Some(OutboundBinding::FollowDefaultRoute(rx.clone())),
-            ..Default::default()
-        };
-        let mut resolver = MockClashResolver::new();
-        resolver
-            .expect_resolve()
-            .returning(move |_, _| Ok(Some(ip)));
-        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-        let conn = handler.prepare_conn(&sess, resolver.clone()).await.unwrap();
-        assert_eq!(
-            handler
-                .prepare_conn(&sess, resolver.clone())
-                .await
-                .unwrap()
-                .stable_id(),
-            conn.stable_id()
-        );
-        drop(added);
-        drop(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                rx.wait_for(|routes| routes.ipv6.is_none()),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-        );
-        assert!(conn.close_reason().is_none());
-        assert!(
-            handler.prepare_conn(&sess, resolver).await.is_err(),
-            "reused the old interface"
-        );
     }
 }

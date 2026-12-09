@@ -228,7 +228,7 @@ async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> 
 
     new_udp_socket(
         Some(listen_addr.parse().expect("must parse")),
-        Some(&crate::app::net::OutboundBinding::Fixed(iface.clone())),
+        Some(iface),
         None,
         None,
     )

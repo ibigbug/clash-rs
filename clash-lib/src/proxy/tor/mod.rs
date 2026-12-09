@@ -1,4 +1,4 @@
-use crate::app::net::{OutboundBinding, SocketMark};
+use crate::app::net::SocketMark;
 mod stream;
 
 use arti_client::{StreamPrefs, TorClientConfig};
@@ -30,7 +30,7 @@ use tor_rtcompat::RuntimeSubstExt as _;
 #[derive(Clone)]
 struct CustomTcpProvider<T> {
     inner: T,
-    iface: Option<OutboundBinding>,
+    iface: Option<crate::app::net::OutboundInterface>,
     #[allow(dead_code)]
     so_mark: Option<SocketMark>,
 }
@@ -103,7 +103,7 @@ impl Handler {
             tor_rtcompat::PreferredRuntime::current().map_err(crate::Error::Io)?;
         let iface = match opts.interface.as_deref() {
             Some(name) => match crate::app::net::get_interface_by_name(name) {
-                Some(iface) => Some(OutboundBinding::Fixed(iface)),
+                Some(iface) => Some(iface),
                 None if cfg!(target_os = "android") => None,
                 None => {
                     return Err(crate::Error::Operation(format!(

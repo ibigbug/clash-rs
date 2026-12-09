@@ -16,36 +16,26 @@ pub struct HystStream {
     /// Bytes read past the framed header that must be delivered before reading
     /// further from the QUIC stream. Empty for the client side.
     prefix: Bytes,
-    // Retain the authenticated connection while an outbound stream is in use.
-    _connection: Option<std::sync::Arc<super::outbound::HysteriaConnection>>,
 }
 
 impl HystStream {
-    pub fn outbound(
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-        connection: std::sync::Arc<super::outbound::HysteriaConnection>,
-    ) -> Self {
+    pub fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
             send,
             recv,
             prefix: Bytes::new(),
-            _connection: Some(connection),
         }
     }
 
-    /// Preserve inbound payload bytes pipelined into the request frame.
+    /// Like [`new`](Self::new) but delivers `prefix` before the stream — used
+    /// by the server to preserve payload bytes pipelined into the request
+    /// frame.
     pub fn with_prefix(
         send: quinn::SendStream,
         recv: quinn::RecvStream,
         prefix: Bytes,
     ) -> Self {
-        Self {
-            send,
-            recv,
-            prefix,
-            _connection: None,
-        }
+        Self { send, recv, prefix }
     }
 }
 

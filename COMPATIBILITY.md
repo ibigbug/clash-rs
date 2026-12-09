@@ -75,22 +75,19 @@ With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
 ## TUN outbound interface
 
-An explicit `interface` or `interface-name` takes precedence. When neither is
-set, omitting `tun.auto-detect-interface` selects the outbound interface during
-setup. Setting it to `false` disables fallback interface detection.
+Set `tun.auto-detect-interface: false` to skip fallback outbound interface
+detection when ClashRS loads a TUN profile. If omitted or set to `true`,
+ClashRS detects the interface during setup. An explicit `interface` or
+`interface-name` takes precedence.
 
-On Windows, set `tun.auto-detect-interface: true` to follow the current default
-route for new connections. Windows route and IP interface notifications update
-a shared snapshot of the IPv4 and IPv6 default interfaces, including when a
-default route first appears after offline startup. Hysteria2 checks the exit for
-its proxy server before reusing a QUIC connection. Existing streams keep their
-original connection when the exit changes.
-
-On macOS, ClashRS also follows network changes while the TUN runs, such as
-waking from sleep or joining another Wi-Fi network. It selects the outbound
-interface again by the same rules and repairs the scoped default route. It
-also reconnects DNS upstreams. With `auto-detect-interface: false` and no
-explicit interface, it does not follow network changes.
+On macOS and Windows, ClashRS also follows network changes while the TUN runs,
+such as waking from sleep, joining another Wi-Fi network, or a default route
+appearing after an offline start. It selects the outbound interface again by
+the same rules and reconnects DNS upstreams. On macOS it also repairs the
+scoped default route. When the outbound interface changes, ClashRS rebuilds
+the TUN stack so new connections use the new interface, and TCP connections
+accepted before the change are closed. With `auto-detect-interface: false` and
+no explicit interface, it does not follow network changes.
 
 ## TUN DNS
 

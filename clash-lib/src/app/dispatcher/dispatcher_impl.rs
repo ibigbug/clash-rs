@@ -1,7 +1,7 @@
 use crate::{
     app::{
         dns::ClashResolver,
-        net::{OutboundBinding, get_interface_by_name},
+        net::get_interface_by_name,
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
@@ -360,16 +360,12 @@ impl Dispatcher {
                     } else {
                         None
                     };
-                let key = OutboundHandleKey::new(
-                    route.outbound_name.clone(),
+                let key = OutboundHandleKey {
+                    outbound_name: route.outbound_name.clone(),
                     src_addr,
-                    route.sess.iface.as_ref(),
-                );
-                let handlers = UdpSessionHandlers::new(
-                    &handler,
-                    active_proxy.as_ref(),
-                    route.sess.iface.as_ref(),
-                );
+                };
+                let handlers =
+                    UdpSessionHandlers::new(&handler, active_proxy.as_ref());
                 let dest = route.dest.clone();
 
                 // Never waits on the outbound: a slow connect or a congested
@@ -451,7 +447,7 @@ async fn route_session<'a>(
 
     if let Some(interface) = rule.and_then(|rule| rule.interface()) {
         match get_interface_by_name(interface) {
-            Some(iface) => sess.iface = Some(OutboundBinding::Fixed(iface)),
+            Some(iface) => sess.iface = Some(iface),
             None => warn!(
                 "rule-selected interface `{}` was not found; using the default \
                  interface",
@@ -943,40 +939,11 @@ impl TimeoutUdpSessionManager {
 }
 
 /// Key identifying a unique UDP NAT session.
-/// Destinations share a full-cone socket when their outbound and binding agree.
+/// Scoped to (outbound, client source) — one socket per client, full cone NAT.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct OutboundHandleKey {
     outbound_name: String,
     src_addr: SocketAddr,
-    #[cfg(windows)]
-    binding: Option<UdpBinding>,
-}
-
-impl OutboundHandleKey {
-    fn new(
-        outbound_name: String,
-        src_addr: SocketAddr,
-        _iface: Option<&OutboundBinding>,
-    ) -> Self {
-        Self {
-            outbound_name,
-            src_addr,
-            #[cfg(windows)]
-            binding: _iface.map(|binding| match binding {
-                OutboundBinding::Fixed(iface) => UdpBinding::Fixed(iface.index),
-                OutboundBinding::FollowDefaultRoute(_) => {
-                    UdpBinding::FollowDefaultRoute
-                }
-            }),
-        }
-    }
-}
-
-#[cfg(windows)]
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum UdpBinding {
-    Fixed(u32),
-    FollowDefaultRoute,
 }
 
 // A provider refresh can replace an outbound or a group's active member under
@@ -985,34 +952,20 @@ enum UdpBinding {
 struct UdpSessionHandlers {
     outbound: Weak<dyn OutboundHandler>,
     active_proxy: Option<Weak<dyn OutboundHandler>>,
-    #[cfg(windows)]
-    route_generations: Option<[u64; 2]>,
 }
 
 impl UdpSessionHandlers {
     fn new(
         outbound: &AnyOutboundHandler,
         active_proxy: Option<&AnyOutboundHandler>,
-        _iface: Option<&OutboundBinding>,
     ) -> Self {
         Self {
             outbound: Arc::downgrade(outbound),
             active_proxy: active_proxy.map(Arc::downgrade),
-            #[cfg(windows)]
-            route_generations: match _iface {
-                Some(OutboundBinding::FollowDefaultRoute(rx)) => {
-                    Some(rx.borrow().generations)
-                }
-                _ => None,
-            },
         }
     }
 
     fn matches(&self, other: &Self) -> bool {
-        #[cfg(windows)]
-        if self.route_generations != other.route_generations {
-            return false;
-        }
         self.outbound.ptr_eq(&other.outbound)
             && match (&self.active_proxy, &other.active_proxy) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
@@ -1094,124 +1047,14 @@ mod tests {
     }
 
     fn udp_key() -> OutboundHandleKey {
-        OutboundHandleKey::new("proxy".to_owned(), src(), None)
+        OutboundHandleKey {
+            outbound_name: "proxy".to_owned(),
+            src_addr: src(),
+        }
     }
 
     fn outbound(name: &str) -> AnyOutboundHandler {
         Arc::new(crate::proxy::direct::Handler::new(name))
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn udp_associations_respect_rule_interface_overrides() {
-        let handler = outbound("DIRECT");
-        let fixed = |index| {
-            OutboundBinding::Fixed(crate::app::net::OutboundInterface {
-                index,
-                ..Default::default()
-            })
-        };
-        let (routes, rx) = tokio::sync::watch::channel(Arc::new(
-            crate::app::net::DefaultRoutes::default(),
-        ));
-        let auto = OutboundBinding::FollowDefaultRoute(rx);
-        let a = fixed(6);
-        let b = fixed(10);
-        let policies = [Some(&a), Some(&b), Some(&auto), None];
-        let key = |iface| OutboundHandleKey::new("DIRECT".to_owned(), src(), iface);
-        let handlers = |iface| UdpSessionHandlers::new(&handler, None, iface);
-        let mut map = OutboundHandleMap::new();
-        let mut receivers = Vec::new();
-        for iface in policies {
-            assert!(
-                map.get_outbound_sender_mut(&key(iface), &handlers(iface))
-                    .is_none()
-            );
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            map.insert(
-                key(iface),
-                handlers(iface),
-                tokio::spawn(std::future::pending()),
-                tx,
-                Activity::new(),
-            );
-            receivers.push(rx);
-        }
-        for (iface, rx) in policies.into_iter().zip(&mut receivers) {
-            let sender = map
-                .get_outbound_sender_mut(&key(iface), &handlers(iface))
-                .unwrap();
-            sender.try_send(packet()).unwrap();
-            assert!(rx.try_recv().is_ok());
-        }
-
-        routes.send_modify(|snapshot| {
-            *snapshot = Arc::new(crate::app::net::DefaultRoutes {
-                generations: [1, 0],
-                ..Default::default()
-            });
-        });
-        assert!(
-            map.get_outbound_sender_mut(&key(Some(&auto)), &handlers(Some(&auto)))
-                .is_none()
-        );
-        for iface in [Some(&a), Some(&b), None] {
-            assert!(
-                map.get_outbound_sender_mut(&key(iface), &handlers(iface))
-                    .is_some()
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "changes the default route; run in an IPv4-only Windows guest"]
-    async fn direct_udp_refreshes_after_ipv6_appears() -> std::io::Result<()> {
-        use crate::app::net::DefaultRoutes;
-        let mut rx = DefaultRoutes::watch(Default::default())?;
-        let auto = OutboundBinding::FollowDefaultRoute(rx.clone());
-        let initial = rx.borrow().clone();
-        let v4 = initial.ipv4.as_ref().unwrap();
-        assert!(initial.ipv6.is_none());
-        let handler = outbound("DIRECT");
-        let route = || UdpSessionHandlers::new(&handler, None, Some(&auto));
-        let socket_addr = || {
-            crate::proxy::utils::new_dual_stack_udp_socket(Some(&auto), None)?
-                .local_addr()
-        };
-        let before = route();
-        assert!(socket_addr()?.is_ipv4());
-        let added = crate::app::net::temporary_ipv6_default_route(v4.index);
-        drop(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                rx.wait_for(|routes| routes.ipv6.is_some()),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-        );
-        let dual_stack = route();
-        assert!(socket_addr()?.is_ipv6());
-        assert!(
-            !before.matches(&dual_stack),
-            "cached UDP sender survived a default route change"
-        );
-        drop(added);
-        drop(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                rx.wait_for(|routes| routes.ipv6.is_none()),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-        );
-        let after = route();
-        assert!(socket_addr()?.is_ipv4());
-        assert!(!dual_stack.matches(&after));
-        assert!(!before.matches(&after));
-        Ok(())
     }
 
     #[tokio::test]
@@ -1220,7 +1063,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
         let handle = tokio::spawn(async {});
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None, None);
+        let route = || UdpSessionHandlers::new(&handler, None);
         map.insert(udp_key(), route(), handle, tx, Activity::new());
 
         // Receiver alive: the cached sender is reused.
@@ -1242,7 +1085,7 @@ mod tests {
         let group = outbound("group");
         let member = outbound("proxy");
         let route = |member: &AnyOutboundHandler| {
-            UdpSessionHandlers::new(&group, Some(member), None)
+            UdpSessionHandlers::new(&group, Some(member))
         };
         map.insert(udp_key(), route(&member), handle, tx, Activity::new());
 
@@ -1388,7 +1231,7 @@ mod tests {
     async fn reply_only_udp_session_stays_alive() {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None, None);
+        let route = || UdpSessionHandlers::new(&handler, None);
         let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
         let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(8);
         let sess = Session {
@@ -1422,7 +1265,7 @@ mod tests {
         let handler = outbound("proxy");
         mgr.dispatch(
             udp_key(),
-            UdpSessionHandlers::new(&handler, None, None),
+            UdpSessionHandlers::new(&handler, None),
             packet(),
             |forwarder, _| {
                 tokio::spawn(async move {
@@ -1443,8 +1286,11 @@ mod tests {
     async fn pending_udp_connect_does_not_block_other_flows() {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None, None);
-        let slow_key = || OutboundHandleKey::new("slow".to_owned(), src(), None);
+        let route = || UdpSessionHandlers::new(&handler, None);
+        let slow_key = || OutboundHandleKey {
+            outbound_name: "slow".to_owned(),
+            src_addr: src(),
+        };
 
         for _ in 0..UDP_SESSION_QUEUE * 2 {
             tokio::time::timeout(

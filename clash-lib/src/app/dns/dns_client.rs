@@ -29,7 +29,7 @@ use crate::{
     Error,
     app::{
         dns::{self, RuleDispatch},
-        net::{OutboundBinding, OutboundInterface, SharedOutboundInterface},
+        net::{OutboundInterface, SharedOutboundInterface},
     },
     common::tls::{self, GLOBAL_ROOT_STORE},
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
@@ -100,45 +100,17 @@ mod tests {
 
     #[tokio::test]
     async fn clients_follow_the_shared_interface_unless_pinned() {
-        let shared: SharedOutboundInterface = Arc::new(RwLock::new(Some(
-            OutboundBinding::Fixed(interface("en0", 4)),
-        )));
+        let shared: SharedOutboundInterface =
+            Arc::new(RwLock::new(Some(interface("en0", 4))));
         let mut client = client_with_ecs(None);
         client.default_iface = Some(shared.clone());
-        assert_eq!(
-            client
-                .effective_iface()
-                .await
-                .unwrap()
-                .fixed()
-                .unwrap()
-                .name,
-            "en0"
-        );
+        assert_eq!(client.effective_iface().await.unwrap().name, "en0");
 
-        *shared.write().await = Some(OutboundBinding::Fixed(interface("en7", 9)));
-        assert_eq!(
-            client
-                .effective_iface()
-                .await
-                .unwrap()
-                .fixed()
-                .unwrap()
-                .index,
-            9
-        );
+        *shared.write().await = Some(interface("en7", 9));
+        assert_eq!(client.effective_iface().await.unwrap().index, 9);
 
         client.iface = Some(interface("utun9", 30));
-        assert_eq!(
-            client
-                .effective_iface()
-                .await
-                .unwrap()
-                .fixed()
-                .unwrap()
-                .name,
-            "utun9"
-        );
+        assert_eq!(client.effective_iface().await.unwrap().name, "utun9");
     }
 
     #[tokio::test]
@@ -384,9 +356,9 @@ pub struct DnsClient {
 }
 
 impl DnsClient {
-    async fn effective_iface(&self) -> Option<OutboundBinding> {
+    async fn effective_iface(&self) -> Option<OutboundInterface> {
         match (&self.iface, &self.default_iface) {
-            (Some(iface), _) => Some(OutboundBinding::Fixed(iface.clone())),
+            (Some(iface), _) => Some(iface.clone()),
             (None, Some(default)) => default.read().await.clone(),
             (None, None) => None,
         }
@@ -774,7 +746,7 @@ impl Client for DnsClient {
 
 async fn dns_stream_builder(
     cfg: &DnsConfig,
-    iface: Option<OutboundBinding>,
+    iface: Option<OutboundInterface>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
     let dns_resolver = Arc::new(dns::SystemResolver::new(false)?);

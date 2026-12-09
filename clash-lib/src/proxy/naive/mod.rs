@@ -1,7 +1,7 @@
 mod datagram;
 mod stream;
 
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -40,8 +40,6 @@ pub struct HandlerOptions {
 struct CachedEngine {
     outbound: Arc<NaiveOutbound>,
     resolver_rule: Option<String>,
-    peer: Option<IpAddr>,
-    policy: Option<SocketPolicy>,
     // Late failures only invalidate this engine's DNS pin.
     check_dns: AtomicBool,
 }
@@ -49,55 +47,6 @@ struct CachedEngine {
 impl CachedEngine {
     fn dial_failed(&self) {
         self.check_dns.store(true, Ordering::Relaxed);
-    }
-}
-
-enum EngineBinding {
-    Unbound,
-    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-    Fixed(SocketPolicy),
-    #[cfg(windows)]
-    WindowsDefault(crate::app::net::DefaultRouteReceiver),
-}
-
-impl EngineBinding {
-    fn policy(&self, _peer: Option<IpAddr>) -> io::Result<Option<SocketPolicy>> {
-        match self {
-            Self::Unbound => Ok(None),
-            #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-            Self::Fixed(policy) => Ok(Some(policy.clone())),
-            #[cfg(windows)]
-            Self::WindowsDefault(rx) => {
-                use socket2::Domain;
-                let routes = rx.borrow();
-                let interface = match _peer {
-                    Some(ip) => {
-                        Some(routes.interface(Domain::for_address((ip, 0).into()))?)
-                    }
-                    None => match (routes.ipv4.as_ref(), routes.ipv6.as_ref()) {
-                        (Some(v4), Some(v6)) if v4.index != v6.index => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "cannot select a Windows interface for an \
-                                 unresolved Naive server with separate IPv4 and \
-                                 IPv6 routes",
-                            ));
-                        }
-                        (v4, v6) => v4.or(v6),
-                    },
-                }
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NetworkUnreachable,
-                        "no default route for the Naive server",
-                    )
-                })?;
-                Ok(Some(SocketPolicy {
-                    interface: Some(socket_interface(interface)),
-                    so_mark: None,
-                }))
-            }
-        }
     }
 }
 
@@ -149,8 +98,6 @@ fn retire_engine<T: Send + 'static>(evicted: Option<T>) {
 pub struct Handler {
     opts: HandlerOptions,
     outbound: EngineCell,
-    #[cfg(windows)]
-    auto_outbound: EngineCell,
     #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     policy_engines: PolicyEngines,
     cancel: CancellationToken,
@@ -163,8 +110,6 @@ impl Handler {
         Self {
             opts,
             outbound: EngineCell::default(),
-            #[cfg(windows)]
-            auto_outbound: EngineCell::default(),
             #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             policy_engines: Default::default(),
             cancel: CancellationToken::new(),
@@ -178,20 +123,10 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<Arc<CachedEngine>> {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-        let binding = session_binding(sess)?;
-        #[cfg(windows)]
-        if matches!(binding, EngineBinding::WindowsDefault(_)) {
-            return self
-                .cached_engine(&self.auto_outbound, binding, resolver)
-                .await;
-        }
-        #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-        if let EngineBinding::Fixed(policy) = binding {
+        if let Some(policy) = session_socket_policy(sess)? {
             let (cell, evicted) = self.policy_engines.claim(&policy).await;
             retire_engine(evicted);
-            return self
-                .cached_engine(&cell, EngineBinding::Fixed(policy), resolver)
-                .await;
+            return self.cached_engine(&cell, Some(policy), resolver).await;
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
         if sess.iface.is_some() || sess.so_mark.is_some() {
@@ -204,14 +139,13 @@ impl Handler {
                 );
             });
         }
-        self.cached_engine(&self.outbound, EngineBinding::Unbound, resolver)
-            .await
+        self.cached_engine(&self.outbound, None, resolver).await
     }
 
     async fn cached_engine(
         &self,
         cell: &EngineCell,
-        binding: EngineBinding,
+        policy: Option<SocketPolicy>,
         resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<Arc<CachedEngine>> {
         // Each policy refreshes independently; active sessions retain their
@@ -219,24 +153,19 @@ impl Handler {
         let mut cached = cell.lock().await;
         if let Some(engine) = cached.as_ref()
             && !engine.check_dns.load(Ordering::Relaxed)
-            && binding
-                .policy(engine.peer)
-                .is_ok_and(|policy| policy == engine.policy)
         {
             return Ok(engine.clone());
         }
-        let (opts, peer, policy) = self
-            .wind_opts(resolver, &binding, cached.as_deref())
-            .await?;
+        let opts = self.wind_opts(resolver).await;
         let resolver_rule = opts.host_resolver_rules.clone();
         if let Some(engine) = cached.as_ref()
-            && resolver_rule == engine.resolver_rule
-            && policy == engine.policy
+            && (resolver_rule.is_none() || resolver_rule == engine.resolver_rule)
         {
+            // A temporary DNS failure must not discard a usable pin.
             engine.check_dns.store(false, Ordering::Relaxed);
             return Ok(engine.clone());
         }
-        let outbound = match policy.clone() {
+        let outbound = match policy {
             Some(policy) => {
                 NaiveOutbound::new_with_socket_policy(
                     opts,
@@ -251,8 +180,6 @@ impl Handler {
         let engine = Arc::new(CachedEngine {
             outbound: Arc::new(outbound),
             resolver_rule,
-            peer,
-            policy,
             check_dns: AtomicBool::new(false),
         });
         retire_engine(cached.replace(engine.clone()));
@@ -264,34 +191,29 @@ impl Handler {
     async fn wind_opts(
         &self,
         resolver: &ThreadSafeDNSResolver,
-        binding: &EngineBinding,
-        cached: Option<&CachedEngine>,
-    ) -> io::Result<(NaiveOutboundOpts, Option<IpAddr>, Option<SocketPolicy>)> {
+    ) -> NaiveOutboundOpts {
         let mut wind = self.opts.wind.clone();
-        let mut peer = self.opts.server.parse::<IpAddr>().ok();
-        if wind.host_resolver_rules.is_none() && peer.is_none() {
-            // Leave time for engine startup after a slow lookup.
-            let timeout = (self.opts.request_timeout / 2)
-                .min(Duration::from_secs(3))
-                .max(Duration::from_millis(100));
-            let selected =
-                resolve_server_ip(&self.opts.server, resolver, timeout, |ip| {
-                    binding.policy(Some(ip)).ok().map(|policy| (ip, policy))
-                })
-                .await;
-            if let Some((ip, policy)) = selected {
-                wind.host_resolver_rules =
-                    Some(host_resolver_rule(&self.opts.server, ip));
-                return Ok((wind, Some(ip), policy));
-            }
-            if let Some(engine) = cached.filter(|e| e.resolver_rule.is_some()) {
-                wind.host_resolver_rules.clone_from(&engine.resolver_rule);
-                peer = engine.peer;
-            } else {
-                self.warn_unpinned_server();
-            }
+        if wind.host_resolver_rules.is_some()
+            || self.opts.server.parse::<std::net::IpAddr>().is_ok()
+        {
+            return wind;
         }
-        Ok((wind, peer, binding.policy(peer)?))
+
+        // Leave time for engine startup after a slow lookup.
+        let timeout = (self.opts.request_timeout / 2)
+            .min(Duration::from_secs(3))
+            .max(Duration::from_millis(100));
+        match resolve_server_rule(&self.opts.server, resolver, timeout).await {
+            Some(rule) => {
+                tracing::debug!(
+                    "Naive pins server {} with {rule}",
+                    self.opts.server
+                );
+                wind.host_resolver_rules = Some(rule);
+            }
+            None => self.warn_unpinned_server(),
+        }
+        wind
     }
 
     fn warn_unpinned_server(&self) {
@@ -308,33 +230,34 @@ impl Handler {
     }
 }
 
-/// Resolve the physical server address used for the Cronet DNS pin.
+/// Resolve `server` once into a `HostResolverRules` rule.
 ///
 /// IP literals, failed lookups, and fake-IP answers produce `None`.
-async fn resolve_server_ip<T>(
+async fn resolve_server_rule(
     server: &str,
     resolver: &ThreadSafeDNSResolver,
     timeout: Duration,
-    select: impl Fn(IpAddr) -> Option<T>,
-) -> Option<T> {
+) -> Option<String> {
     if server.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
 
-    let mut ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
+    let ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
         .await
         .ok()?
         .ok()?;
     // A pinned IPv6 address has no Happy Eyeballs fallback.
-    ips.sort_by_key(IpAddr::is_ipv6);
-    for ip in ips {
-        if !resolver.is_fake_ip(ip).await
-            && let Some(selected) = select(ip)
-        {
-            return Some(selected);
-        }
+    let ip = ips
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| ips.first())?
+        .to_owned();
+
+    if resolver.is_fake_ip(ip).await {
+        return None;
     }
-    None
+
+    Some(host_resolver_rule(server, ip))
 }
 
 fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
@@ -349,18 +272,14 @@ fn host_resolver_rule(host: &str, ip: std::net::IpAddr) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
-fn session_binding(sess: &Session) -> io::Result<EngineBinding> {
+fn session_socket_policy(sess: &Session) -> io::Result<Option<SocketPolicy>> {
     #[cfg(target_os = "linux")]
     {
         if sess.iface.is_none() && sess.so_mark.is_none() {
-            return Ok(EngineBinding::Unbound);
+            return Ok(None);
         }
-        Ok(EngineBinding::Fixed(SocketPolicy {
-            interface: sess
-                .iface
-                .as_ref()
-                .and_then(|binding| binding.fixed())
-                .map(socket_interface),
+        Ok(Some(SocketPolicy {
+            interface: sess.iface.as_ref().map(socket_interface),
             so_mark: sess.so_mark.map(u32::from),
         }))
     }
@@ -378,22 +297,16 @@ fn session_binding(sess: &Session) -> io::Result<EngineBinding> {
             });
         }
         match &sess.iface {
-            #[cfg(windows)]
-            Some(crate::app::net::OutboundBinding::FollowDefaultRoute(rx)) => {
-                Ok(EngineBinding::WindowsDefault(rx.clone()))
-            }
-            Some(crate::app::net::OutboundBinding::Fixed(interface)) => {
-                Ok(EngineBinding::Fixed(SocketPolicy {
-                    interface: Some(socket_interface(interface)),
-                    so_mark: None,
-                }))
-            }
+            Some(interface) => Ok(Some(SocketPolicy {
+                interface: Some(socket_interface(interface)),
+                so_mark: None,
+            })),
             None if sess.typ == crate::session::Type::Tun => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Naive TUN session has no outbound interface to bind; refusing to \
                  follow the default route back into the TUN",
             )),
-            None => Ok(EngineBinding::Unbound),
+            None => Ok(None),
         }
     }
 }
@@ -566,17 +479,11 @@ mod tests {
     #[test]
     fn linux_policy_carries_the_interface_and_mark() {
         let session = Session {
-            iface: Some(crate::app::net::OutboundBinding::Fixed(interface(
-                "eth0", 2,
-            ))),
+            iface: Some(interface("eth0", 2)),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_binding(&session)
-            .unwrap()
-            .policy(None)
-            .unwrap()
-            .unwrap();
+        let policy = session_socket_policy(&session).unwrap().unwrap();
         let iface = policy.interface.unwrap();
         assert_eq!(iface.name, "eth0");
         assert_eq!(iface.index, 2);
@@ -586,27 +493,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_policy_is_absent_without_socket_options() {
-        assert!(matches!(
-            session_binding(&Session::default()),
-            Ok(EngineBinding::Unbound)
-        ));
+        assert!(
+            session_socket_policy(&Session::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
     #[test]
     fn apple_and_windows_policy_use_the_interface_index_only() {
         let session = Session {
-            iface: Some(crate::app::net::OutboundBinding::Fixed(interface(
-                "en0", 4,
-            ))),
+            iface: Some(interface("en0", 4)),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_binding(&session)
-            .unwrap()
-            .policy(None)
-            .unwrap()
-            .unwrap();
+        let policy = session_socket_policy(&session).unwrap().unwrap();
         let iface = policy.interface.unwrap();
         assert_eq!(iface.name, "en0");
         assert_eq!(iface.index, 4);
@@ -620,10 +522,7 @@ mod tests {
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        assert!(matches!(
-            session_binding(&session),
-            Ok(EngineBinding::Unbound)
-        ));
+        assert!(session_socket_policy(&session).unwrap().is_none());
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
@@ -635,9 +534,7 @@ mod tests {
             typ: Type::Tun,
             ..Default::default()
         };
-        let Err(error) = session_binding(&session) else {
-            panic!("expected a missing binding error")
-        };
+        let error = session_socket_policy(&session).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }
@@ -673,11 +570,7 @@ mod dns_tests {
             .returning(|_, _| Ok(vec!["203.0.113.7".parse().unwrap()]));
         mock.expect_is_fake_ip().returning(|_| false);
 
-        let (opts, peer, _) = handler("proxy.example")
-            .wind_opts(&resolver(mock), &EngineBinding::Unbound, None)
-            .await
-            .unwrap();
-        assert_eq!(peer, Some("203.0.113.7".parse().unwrap()));
+        let opts = handler("proxy.example").wind_opts(&resolver(mock)).await;
         assert_eq!(
             opts.host_resolver_rules.as_deref(),
             Some("MAP proxy.example 203.0.113.7")
@@ -691,14 +584,7 @@ mod dns_tests {
             Some("MAP proxy.example 203.0.113.9".into());
 
         // No expectations: the preconfigured rule must skip resolution.
-        let (opts, ..) = handler
-            .wind_opts(
-                &resolver(MockClashResolver::new()),
-                &EngineBinding::Unbound,
-                None,
-            )
-            .await
-            .unwrap();
+        let opts = handler.wind_opts(&resolver(MockClashResolver::new())).await;
         assert_eq!(
             opts.host_resolver_rules.as_deref(),
             Some("MAP proxy.example 203.0.113.9")
@@ -708,15 +594,9 @@ mod dns_tests {
     #[tokio::test]
     async fn wind_opts_leaves_ip_literals_alone() {
         // No expectations: an IP literal needs no lookup.
-        let (opts, peer, _) = handler("203.0.113.7")
-            .wind_opts(
-                &resolver(MockClashResolver::new()),
-                &EngineBinding::Unbound,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(peer, Some("203.0.113.7".parse().unwrap()));
+        let opts = handler("203.0.113.7")
+            .wind_opts(&resolver(MockClashResolver::new()))
+            .await;
         assert!(opts.host_resolver_rules.is_none());
     }
 
@@ -737,11 +617,10 @@ mod dns_tests {
         // No expectations: any lookup panics.
         let mock = MockClashResolver::new();
         assert!(
-            resolve_server_ip(
+            resolve_server_rule(
                 "203.0.113.7",
                 &resolver(mock),
                 Duration::from_secs(1),
-                Some,
             )
             .await
             .is_none()
@@ -759,60 +638,14 @@ mod dns_tests {
         });
         mock.expect_is_fake_ip().returning(|_| false);
 
-        let rule = resolve_server_ip(
+        let rule = resolve_server_rule(
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            Some,
         )
         .await
         .expect("real address must be pinned");
-        assert_eq!(rule, "203.0.113.7".parse::<IpAddr>().unwrap());
-    }
-
-    #[tokio::test]
-    async fn chooses_ipv6_when_only_ipv6_has_an_outbound_route() {
-        let mut mock = MockClashResolver::new();
-        mock.expect_resolve_all().returning(|_, _| {
-            Ok(vec![
-                "192.0.2.7".parse().unwrap(),
-                "2001:db8::7".parse().unwrap(),
-            ])
-        });
-        mock.expect_is_fake_ip().returning(|_| false);
-        let peer = resolve_server_ip(
-            "proxy.example",
-            &resolver(mock),
-            Duration::from_secs(1),
-            |ip| ip.is_ipv6().then_some(ip),
-        )
-        .await;
-        assert_eq!(peer, Some("2001:db8::7".parse().unwrap()));
-    }
-
-    #[tokio::test]
-    async fn route_change_during_resolution_uses_remaining_family() {
-        let v4_up = Arc::new(AtomicBool::new(true));
-        let flag = v4_up.clone();
-        let mut mock = MockClashResolver::new();
-        mock.expect_resolve_all().returning(|_, _| {
-            Ok(vec![
-                "192.0.2.1".parse().unwrap(),
-                "2001:db8::1".parse().unwrap(),
-            ])
-        });
-        mock.expect_is_fake_ip().returning(move |_| {
-            flag.store(false, Ordering::Relaxed);
-            false
-        });
-        let peer = resolve_server_ip(
-            "proxy.example",
-            &resolver(mock),
-            Duration::from_secs(1),
-            |ip| (ip.is_ipv6() || v4_up.load(Ordering::Relaxed)).then_some(ip),
-        )
-        .await;
-        assert_eq!(peer, Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(rule, "MAP proxy.example 203.0.113.7");
     }
 
     #[tokio::test]
@@ -822,15 +655,14 @@ mod dns_tests {
             .returning(|_, _| Ok(vec!["2001:db8::7".parse().unwrap()]));
         mock.expect_is_fake_ip().returning(|_| false);
 
-        let rule = resolve_server_ip(
+        let rule = resolve_server_rule(
             "proxy.example",
             &resolver(mock),
             Duration::from_secs(1),
-            Some,
         )
         .await
         .expect("real address must be pinned");
-        assert_eq!(rule, "2001:db8::7".parse::<IpAddr>().unwrap());
+        assert_eq!(rule, "MAP proxy.example [2001:db8::7]");
     }
 
     #[tokio::test]
@@ -841,11 +673,10 @@ mod dns_tests {
         mock.expect_is_fake_ip().returning(|_| true);
 
         assert!(
-            resolve_server_ip(
+            resolve_server_rule(
                 "proxy.example",
                 &resolver(mock),
                 Duration::from_secs(1),
-                Some,
             )
             .await
             .is_none()
@@ -857,11 +688,10 @@ mod dns_tests {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all().returning(|_, _| Ok(vec![]));
         assert!(
-            resolve_server_ip(
+            resolve_server_rule(
                 "proxy.example",
                 &resolver(mock),
                 Duration::from_secs(1),
-                Some,
             )
             .await
             .is_none()
@@ -871,11 +701,10 @@ mod dns_tests {
         mock.expect_resolve_all()
             .returning(|_, _| Err(anyhow::anyhow!("synthetic failure")));
         assert!(
-            resolve_server_ip(
+            resolve_server_rule(
                 "proxy.example",
                 &resolver(mock),
                 Duration::from_secs(1),
-                Some,
             )
             .await
             .is_none()

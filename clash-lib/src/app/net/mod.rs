@@ -3,12 +3,8 @@ mod socket_mark;
 #[cfg(windows)]
 mod windows_route;
 pub use socket_mark::SocketMark;
-#[cfg(windows)]
-pub use windows_route::DefaultRoutes;
-#[cfg(windows)]
-pub type DefaultRouteReceiver = tokio::sync::watch::Receiver<Arc<DefaultRoutes>>;
 #[cfg(all(windows, feature = "tun"))]
-pub(crate) use windows_route::ReceivingTun;
+pub(crate) use windows_route::{ReceivingTun, is_receiving_tun};
 
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
@@ -23,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use tracing::trace;
 
 /// An outbound interface that can be replaced while the runtime is active.
-pub type SharedOutboundInterface = Arc<tokio::sync::RwLock<Option<OutboundBinding>>>;
+pub type SharedOutboundInterface =
+    Arc<tokio::sync::RwLock<Option<OutboundInterface>>>;
 
 pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
     LazyLock::new(Default::default);
@@ -34,23 +31,14 @@ pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
 pub enum InterfaceSelection {
     Explicit(Interface),
     Detect,
-    /// Resolve the default route again for each new flow.
-    #[cfg(windows)]
-    FollowDefaultRoute(DefaultRouteReceiver),
     Disabled,
 }
 
 impl InterfaceSelection {
-    pub fn resolve(&self) -> Option<OutboundBinding> {
+    pub fn resolve(&self) -> Option<OutboundInterface> {
         match self {
-            Self::Explicit(interface) => {
-                interface.resolve().map(OutboundBinding::Fixed)
-            }
-            Self::Detect => get_outbound_interface().map(OutboundBinding::Fixed),
-            #[cfg(windows)]
-            Self::FollowDefaultRoute(rx) => {
-                Some(OutboundBinding::FollowDefaultRoute(rx.clone()))
-            }
+            Self::Explicit(interface) => interface.resolve(),
+            Self::Detect => get_outbound_interface(),
             Self::Disabled => None,
         }
     }
@@ -61,15 +49,11 @@ pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
 /// Detect the outbound interface and set the process defaults for standalone
 /// users.
 pub async fn init_net_config(tun_somark: Option<SocketMark>) {
-    set_net_config(
-        get_outbound_interface().map(OutboundBinding::Fixed),
-        tun_somark,
-    )
-    .await;
+    set_net_config(get_outbound_interface(), tun_somark).await;
 }
 
 pub(crate) async fn set_net_config(
-    iface: Option<OutboundBinding>,
+    iface: Option<OutboundInterface>,
     tun_somark: Option<SocketMark>,
 ) {
     trace!(
@@ -82,30 +66,8 @@ pub(crate) async fn set_net_config(
     *mark = tun_somark;
 }
 
-/// Binding carried by a session until the socket's address family is known.
-#[derive(Serialize, Debug, Clone)]
-pub enum OutboundBinding {
-    #[cfg(windows)]
-    #[serde(rename = "follow-default-route")]
-    FollowDefaultRoute(#[serde(skip)] DefaultRouteReceiver),
-    #[serde(untagged)]
-    Fixed(OutboundInterface),
-}
-
-impl OutboundBinding {
-    /// The concrete interface, when this binding was pinned during
-    /// configuration or routing.
-    pub fn fixed(&self) -> Option<&OutboundInterface> {
-        match self {
-            Self::Fixed(iface) => Some(iface),
-            #[cfg(windows)]
-            Self::FollowDefaultRoute(_) => None,
-        }
-    }
-}
-
 /// Represents a parsed outbound interface for use in runtime.
-#[derive(Default, Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Debug, Clone)]
 pub struct OutboundInterface {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,
@@ -300,31 +262,6 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
     );
 
     all_outbounds.into_iter().next()
-}
-
-#[cfg(all(test, windows))]
-pub(crate) fn temporary_ipv6_default_route(index: u32) -> impl Drop {
-    let route = format!(
-        "-DestinationPrefix '::/0' -InterfaceIndex {index} -NextHop '::' \
-         -PolicyStore ActiveStore"
-    );
-    let run = |command: String| {
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("$ErrorActionPreference='Stop'; {command}"),
-            ])
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(run(format!("New-NetRoute {route} | Out-Null")));
-    crate::common::defer::ScopeCall {
-        c: Some(move || {
-            assert!(run(format!("Remove-NetRoute {route} -Confirm:$false")));
-        }),
-    }
 }
 
 /// Represents a network interface in configuration.

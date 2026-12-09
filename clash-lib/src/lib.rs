@@ -10,7 +10,7 @@ use crate::{
         inbound::manager::InboundManager,
         logging::{self, LogEvent},
         net::{
-            InterfaceSelection, OutboundBinding, SharedOutboundInterface,
+            InterfaceSelection, OutboundInterface, SharedOutboundInterface,
             SocketMark, set_net_config,
         },
         outbound::manager::OutboundManager,
@@ -635,8 +635,6 @@ const SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 pub struct RuntimeComponents {
-    #[cfg(windows)]
-    _network_tasks: tokio_util::sync::DropGuard,
     geo_databases: GeoDatabases,
     geo_client: HttpClient,
     pub cache_store: profile::ThreadSafeCacheFile,
@@ -715,10 +713,7 @@ impl RuntimeComponents {
     }
 }
 
-fn tun_interface_selection(
-    config: &InternalConfig,
-    _stop: &tokio_util::sync::CancellationToken,
-) -> Result<InterfaceSelection> {
+fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection> {
     Ok(match &config.general.interface {
         Some(interface) if cfg!(target_os = "freebsd") => {
             return Err(Error::InvalidConfig(format!(
@@ -727,12 +722,6 @@ fn tun_interface_selection(
             )));
         }
         Some(interface) => InterfaceSelection::Explicit(interface.clone()),
-        #[cfg(windows)]
-        None if config.tun.auto_detect_interface == Some(true) => {
-            InterfaceSelection::FollowDefaultRoute(
-                crate::app::net::DefaultRoutes::watch(_stop.clone())?,
-            )
-        }
         None if config.tun.auto_detect_interface == Some(false) => {
             InterfaceSelection::Disabled
         }
@@ -742,15 +731,15 @@ fn tun_interface_selection(
 
 fn resolve_interface_selection(
     selection: &InterfaceSelection,
-) -> Result<Option<OutboundBinding>> {
+) -> Result<Option<OutboundInterface>> {
     match selection {
-        InterfaceSelection::Explicit(interface) => Ok(Some(OutboundBinding::Fixed(
-            interface.resolve().ok_or_else(|| {
+        InterfaceSelection::Explicit(interface) => {
+            Ok(Some(interface.resolve().ok_or_else(|| {
                 Error::InvalidConfig(format!(
                     "outbound interface {interface} not found"
                 ))
-            })?,
-        ))),
+            })?))
+        }
         selection => Ok(selection.resolve()),
     }
 }
@@ -758,11 +747,8 @@ fn resolve_interface_selection(
 #[cfg(test)]
 fn tun_outbound_interface(
     config: &InternalConfig,
-) -> Result<Option<OutboundBinding>> {
-    resolve_interface_selection(&tun_interface_selection(
-        config,
-        &Default::default(),
-    )?)
+) -> Result<Option<OutboundInterface>> {
+    resolve_interface_selection(&tun_interface_selection(config)?)
 }
 
 async fn create_components(
@@ -771,11 +757,8 @@ async fn create_components(
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
-    let cancellation_token = tokio_util::sync::CancellationToken::new();
-    #[cfg(windows)]
-    let network_tasks = cancellation_token.clone().drop_guard();
     let (selection, default_interface, tun_mark) = if config.tun.enable {
-        let selection = tun_interface_selection(&config, &cancellation_token)?;
+        let selection = tun_interface_selection(&config)?;
         let interface = resolve_interface_selection(&selection)?;
         (selection, interface, config.tun.so_mark)
     } else {
@@ -785,6 +768,8 @@ async fn create_components(
     let _ = selection;
     let default_interface: SharedOutboundInterface =
         Arc::new(tokio::sync::RwLock::new(default_interface));
+
+    let cancellation_token = tokio_util::sync::CancellationToken::new();
 
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
@@ -1017,8 +1002,6 @@ async fn create_components(
 
     info!("all components initialized");
     Ok(RuntimeComponents {
-        #[cfg(windows)]
-        _network_tasks: network_tasks,
         default_interface,
         tun_mark,
         geo_databases,
@@ -1278,32 +1261,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn tun_outbound_interface_detection_respects_profile() {
+    #[test]
+    fn tun_outbound_interface_detection_respects_profile() {
         let selected = |yaml: &str| {
             let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
             super::tun_outbound_interface(&config)
+                .map(|iface| iface.map(|i| i.index))
         };
         let detected = crate::app::net::get_outbound_interface().map(|i| i.index);
+        assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
         assert_eq!(
-            selected("tun: {enable: true}")
-                .unwrap()
-                .map(|i| i.fixed().unwrap().index),
+            selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
             detected
         );
-        let enabled =
-            selected("tun: {enable: true, auto-detect-interface: true}").unwrap();
-        #[cfg(windows)]
-        assert!(matches!(
-            enabled,
-            Some(crate::app::net::OutboundBinding::FollowDefaultRoute(_))
-        ));
-        #[cfg(not(windows))]
-        assert_eq!(enabled.map(|i| i.fixed().unwrap().index), detected);
         assert_eq!(
-            selected("tun: {enable: true, auto-detect-interface: false}")
-                .unwrap()
-                .map(|i| i.fixed().unwrap().index),
+            selected("tun: {enable: true, auto-detect-interface: false}").unwrap(),
             None
         );
         assert!(

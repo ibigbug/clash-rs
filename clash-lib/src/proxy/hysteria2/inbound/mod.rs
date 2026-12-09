@@ -46,9 +46,6 @@ use super::{
     stream::HystStream,
 };
 
-#[cfg(all(test, windows))]
-mod route_tests;
-
 /// The `h3` server connection type over a Quinn transport. Held for the
 /// lifetime of a QUIC connection so its `Drop` (which closes the connection)
 /// does not fire until we are done proxying.

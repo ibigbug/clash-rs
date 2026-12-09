@@ -15,7 +15,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::OutboundBinding,
+        net::OutboundInterface,
     },
     common::errors::new_io_error,
     proxy::{
@@ -33,7 +33,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         resolver: ThreadSafeDNSResolver,
         address: &str,
         port: u16,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream>;
 
@@ -42,7 +42,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         resolver: ThreadSafeDNSResolver,
         src: Option<SocketAddr>,
         destination: SocksAddr,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram>;
 }
@@ -70,7 +70,7 @@ impl RemoteConnector for DirectConnector {
         resolver: ThreadSafeDNSResolver,
         address: &str,
         port: u16,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
         let addrs: Vec<SocketAddr> = if let Some(ip) =
@@ -106,7 +106,7 @@ impl RemoteConnector for DirectConnector {
         resolver: ThreadSafeDNSResolver,
         src: Option<SocketAddr>,
         destination: SocksAddr,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let dgram = new_udp_socket(
@@ -155,7 +155,7 @@ impl RemoteConnector for ProxyConnector {
         resolver: ThreadSafeDNSResolver,
         address: &str,
         port: u16,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
         let sess = Session {
@@ -191,7 +191,7 @@ impl RemoteConnector for ProxyConnector {
         resolver: ThreadSafeDNSResolver,
         _src: Option<SocketAddr>,
         destination: SocksAddr,
-        iface: Option<&OutboundBinding>,
+        iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let sess = Session {

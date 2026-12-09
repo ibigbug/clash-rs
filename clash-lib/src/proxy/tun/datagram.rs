@@ -2,7 +2,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        net::{OutboundBinding, SocketMark},
+        net::{OutboundInterface, SocketMark},
     },
     config::config::TunDnsHijack,
     proxy::{
@@ -18,7 +18,7 @@ pub(crate) async fn handle_inbound_datagram(
     socket: watfaq_netstack::UdpSocket,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
-    interface: Option<OutboundBinding>,
+    interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
 ) {

@@ -1,8 +1,10 @@
-//! Notifications that an interface's link state or addresses changed.
+//! Notifications that an interface's link state, addresses or routes changed.
 //!
-//! Only macOS has an event source so far: a `PF_ROUTE` socket, which the
-//! kernel writes to when an interface goes up or down (including around
-//! sleep) and when addresses are added or removed.
+//! - macOS: a `PF_ROUTE` socket, which the kernel writes to when an interface
+//!   goes up or down (including around sleep) and when addresses are added or
+//!   removed.
+//! - Windows: IP Helper notifications for routes, IP interfaces and unicast
+//!   addresses.
 
 /// An interface's link state or addresses changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,10 +19,14 @@ pub enum LinkEventKind {
     Link,
     /// An address was added or removed.
     Address,
+    /// A route through the interface was added, removed or changed.
+    Route,
 }
 
 #[cfg(target_os = "macos")]
 pub use macos::RouteSocket;
+#[cfg(windows)]
+pub use win::NotifySource;
 
 /// Decodes the interface and address messages a Darwin routing socket
 /// returns, ignoring every other message.
@@ -145,6 +151,163 @@ mod macos {
     }
 }
 
+#[cfg(windows)]
+mod win {
+    use std::{ffi::c_void, io};
+
+    use tokio::sync::mpsc;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+            MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+            NotifyIpInterfaceChange, NotifyRouteChange2,
+            NotifyUnicastIpAddressChange,
+        },
+        Networking::WinSock::AF_UNSPEC,
+    };
+
+    use super::{LinkEvent, LinkEventKind};
+
+    type Sender = mpsc::UnboundedSender<LinkEvent>;
+
+    /// Route, IP interface and unicast address change notifications.
+    pub struct NotifySource {
+        events: mpsc::UnboundedReceiver<LinkEvent>,
+        // Declared before `_sender`: dropping a registration cancels it, and
+        // the callbacks read `_sender` through a raw pointer until then.
+        _registrations: Vec<Registration>,
+        _sender: Box<Sender>,
+    }
+
+    struct Registration(HANDLE);
+
+    // The handle only identifies the registration; any thread may cancel it.
+    unsafe impl Send for Registration {}
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: the handle comes from a successful Notify* call and is
+            // cancelled once.
+            if let Err(e) = unsafe { CancelMibChangeNotify2(self.0) }.ok() {
+                tracing::warn!(
+                    "failed to cancel a network change notification: {e}"
+                );
+            }
+        }
+    }
+
+    /// Forwards one notification. The OS calls this on its own threads.
+    ///
+    /// # Safety
+    /// `context` must be null or point to a live `Sender`.
+    unsafe fn forward(
+        context: *const c_void,
+        index: Option<u32>,
+        kind: LinkEventKind,
+    ) {
+        // SAFETY: the caller guarantees `context`.
+        let (Some(sender), Some(index)) =
+            (unsafe { context.cast::<Sender>().as_ref() }, index)
+        else {
+            return;
+        };
+        // The receiver is gone once the watch has stopped.
+        let _ = sender.send(LinkEvent { index, kind });
+    }
+
+    unsafe extern "system" fn route_changed(
+        context: *const c_void,
+        row: *const MIB_IPFORWARD_ROW2,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the OS passes the registered context and a row or null.
+        unsafe {
+            let index = row.as_ref().map(|row| row.InterfaceIndex);
+            forward(context, index, LinkEventKind::Route);
+        }
+    }
+
+    unsafe extern "system" fn interface_changed(
+        context: *const c_void,
+        row: *const MIB_IPINTERFACE_ROW,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the OS passes the registered context and a row or null.
+        unsafe {
+            let index = row.as_ref().map(|row| row.InterfaceIndex);
+            forward(context, index, LinkEventKind::Link);
+        }
+    }
+
+    unsafe extern "system" fn address_changed(
+        context: *const c_void,
+        row: *const MIB_UNICASTIPADDRESS_ROW,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the OS passes the registered context and a row or null.
+        unsafe {
+            let index = row.as_ref().map(|row| row.InterfaceIndex);
+            forward(context, index, LinkEventKind::Address);
+        }
+    }
+
+    impl NotifySource {
+        pub fn open() -> io::Result<Self> {
+            let (sender, events) = mpsc::unbounded_channel();
+            let sender = Box::new(sender);
+            let context: *const c_void = (&raw const *sender).cast();
+            // A failed registration drops, and so cancels, the earlier ones
+            // before `sender` is freed.
+            let mut registrations = Vec::with_capacity(3);
+            let mut handle = HANDLE::default();
+            // SAFETY: `context` points into `sender`, which outlives every
+            // registration: the returned value drops them first.
+            unsafe {
+                NotifyRouteChange2(
+                    AF_UNSPEC,
+                    Some(route_changed),
+                    context,
+                    false,
+                    &mut handle,
+                )
+                .ok()?;
+                registrations.push(Registration(handle));
+                NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(interface_changed),
+                    Some(context),
+                    false,
+                    &mut handle,
+                )
+                .ok()?;
+                registrations.push(Registration(handle));
+                NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(address_changed),
+                    Some(context),
+                    false,
+                    &mut handle,
+                )
+                .ok()?;
+                registrations.push(Registration(handle));
+            }
+            Ok(Self {
+                events,
+                _registrations: registrations,
+                _sender: sender,
+            })
+        }
+
+        pub async fn next(&mut self) -> io::Result<LinkEvent> {
+            self.events
+                .recv()
+                .await
+                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +353,49 @@ mod tests {
         buf.truncate(50);
         assert!(parse_route_messages(&buf).is_empty());
         assert!(parse_route_messages(&[3, 0, 5]).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_notifications_register_and_cancel() {
+        drop(NotifySource::open().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "adds a route; run as administrator in a disposable Windows guest"]
+    async fn windows_route_change_reports_the_interface() {
+        fn powershell(command: &str) {
+            let status = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("$ErrorActionPreference='Stop'; {command}"),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{command}");
+        }
+        // The IPv4 loopback pseudo-interface.
+        const LOOPBACK: u32 = 1;
+        let route = format!(
+            "-DestinationPrefix 198.51.100.0/24 -InterfaceIndex {LOOPBACK} \
+             -PolicyStore ActiveStore"
+        );
+        let mut source = NotifySource::open().unwrap();
+        powershell(&format!("New-NetRoute {route} | Out-Null"));
+        let event =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let event = source.next().await.unwrap();
+                    if event.kind == LinkEventKind::Route {
+                        return event;
+                    }
+                }
+            })
+            .await;
+        powershell(&format!("Remove-NetRoute {route} -Confirm:$false"));
+        assert_eq!(event.unwrap().index, LOOPBACK);
     }
 }

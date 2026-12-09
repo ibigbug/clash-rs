@@ -11,7 +11,9 @@ use std::{
 
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller, udp::Transmit};
 
-use crate::proxy::{converters::hysteria2::PortGenerator, utils::SocketBinding};
+use crate::{
+    app::net::OutboundInterface, proxy::converters::hysteria2::PortGenerator,
+};
 
 struct HopState {
     prev_conn: Option<Arc<dyn AsyncUdpSocket>>,
@@ -55,7 +57,7 @@ pub struct UdpHop {
     server_addr: SocketAddr,
     port_range: PortGenerator,
     interval: Duration,
-    iface: Option<SocketBinding<'static>>,
+    iface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
 }
 
@@ -66,7 +68,7 @@ impl UdpHop {
         server_addr: SocketAddr,
         port_range: PortGenerator,
         interval: Option<Duration>,
-        iface: Option<SocketBinding<'static>>,
+        iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> io::Result<Self> {
         let bind_addr = if server_addr.is_ipv6() {
@@ -74,7 +76,7 @@ impl UdpHop {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
-        let std_socket = crate::proxy::utils::udp_socket_with_binding(
+        let std_socket = crate::proxy::utils::new_std_udp_socket(
             Some(bind_addr),
             iface.as_ref(),
             so_mark,
@@ -146,7 +148,7 @@ impl UdpHop {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
-        let std_socket = crate::proxy::utils::udp_socket_with_binding(
+        let std_socket = crate::proxy::utils::new_std_udp_socket(
             Some(bind_addr),
             self.iface.as_ref(),
             self.so_mark,
