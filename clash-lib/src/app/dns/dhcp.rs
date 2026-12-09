@@ -130,7 +130,7 @@ impl DhcpClient {
             } => (generation, discoveries),
         };
         let _probe = self.probe.lock().await;
-        {
+        let generation = {
             let inner = self.inner.lock().await;
             if inner.discoveries != discoveries
                 && inner.generation == generation
@@ -138,7 +138,9 @@ impl DhcpClient {
             {
                 return Ok(inner.clients.clone());
             }
-        }
+            // A reset while waiting doesn't affect the probe made from here.
+            inner.generation
+        };
         {
             let dns = probe_dns_server(&self.iface).await?;
             let clients = make_clients(
