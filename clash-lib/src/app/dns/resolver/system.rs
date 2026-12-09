@@ -3,10 +3,10 @@ use std::sync::atomic::AtomicBool;
 use crate::{
     Error,
     app::dns::{ClashResolver, ResolverKind, parse_ip_literal},
+    common::singleflight::SingleFlight,
 };
 use async_trait::async_trait;
 use rand::seq::IteratorRandom;
-use singleflight_async::SingleFlight;
 use std::{io, net::IpAddr, sync::Arc};
 use tracing::{debug, warn};
 

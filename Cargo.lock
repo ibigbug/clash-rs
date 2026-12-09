@@ -1430,7 +1430,6 @@ dependencies = [
  "sha2 0.11.1",
  "shadowquic",
  "shadowsocks",
- "singleflight-async",
  "smoltcp",
  "sock2proc",
  "socket2",
@@ -8731,16 +8730,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
 dependencies = [
  "bstr",
-]
-
-[[package]]
-name = "singleflight-async"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffae0d841b8012a86beec66a3f9c57b7b331a10366c764cd40bd6faebe3ad77c"
-dependencies = [
- "parking_lot",
- "tokio",
 ]
 
 [[package]]

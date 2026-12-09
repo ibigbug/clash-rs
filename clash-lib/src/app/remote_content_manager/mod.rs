@@ -3,6 +3,7 @@ use crate::{
     app::net::{DEFAULT_OUTBOUND_INTERFACE, OutboundInterface, SocketMark},
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
+        singleflight::SingleFlight,
         timed_future::TimedFuture,
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
@@ -19,7 +20,6 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use portable_atomic::AtomicU64;
 use serde::Serialize;
-use singleflight_async::SingleFlight;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
