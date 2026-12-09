@@ -1,38 +1,51 @@
 //! The macOS `PF_ROUTE` event source.
 
 use super::{LinkEvent, LinkEventKind};
+use crate::app::net::route_msg::{
+    RTM_ADD, RTM_CHANGE, RTM_DELADDR, RTM_DELETE, RTM_IFINFO, RTM_NEWADDR,
+    RTM_VERSION, default_route, messages,
+};
 
-/// Decodes the interface and address messages a Darwin routing socket
-/// returns, ignoring every other message.
-pub(super) fn parse_route_messages(mut buf: &[u8]) -> Vec<LinkEvent> {
-    // <net/route.h>
-    const RTM_VERSION: u8 = 5;
-    const RTM_NEWADDR: u8 = 0xc;
-    const RTM_DELADDR: u8 = 0xd;
-    const RTM_IFINFO: u8 = 0xe;
+/// Decodes the interface, address and default route messages a Darwin
+/// routing socket returns, ignoring every other message.
+pub(super) fn parse_route_messages(buf: &[u8]) -> Vec<LinkEvent> {
     // `if_msghdr` and `ifa_msghdr` both start with u16 length, u8 version,
     // u8 type, i32 addrs, i32 flags, u16 index.
     const INDEX_OFFSET: usize = 12;
 
     let mut events = Vec::new();
-    while buf.len() >= 4 {
-        let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
-        if len < 4 || len > buf.len() {
-            break;
-        }
-        let (msg, rest) = buf.split_at(len);
-        buf = rest;
-        if msg[2] != RTM_VERSION || msg.len() < INDEX_OFFSET + 2 {
+    for msg in messages(buf) {
+        if msg[2] != RTM_VERSION {
             continue;
         }
-        let kind = match msg[3] {
-            RTM_IFINFO => LinkEventKind::Link,
-            RTM_NEWADDR | RTM_DELADDR => LinkEventKind::Address,
-            _ => continue,
+        let event = match msg[3] {
+            // The primary interface moves with the unscoped default route,
+            // and sockets bound to an interface go out through its default
+            // routes.
+            RTM_ADD | RTM_DELETE | RTM_CHANGE => {
+                default_route(msg).map(|route| LinkEvent {
+                    index: route.index,
+                    kind: LinkEventKind::Route,
+                })
+            }
+            kind @ (RTM_IFINFO | RTM_NEWADDR | RTM_DELADDR)
+                if msg.len() >= INDEX_OFFSET + 2 =>
+            {
+                Some(LinkEvent {
+                    index: u16::from_ne_bytes([
+                        msg[INDEX_OFFSET],
+                        msg[INDEX_OFFSET + 1],
+                    ]) as u32,
+                    kind: if kind == RTM_IFINFO {
+                        LinkEventKind::Link
+                    } else {
+                        LinkEventKind::Address
+                    },
+                })
+            }
+            _ => None,
         };
-        let index =
-            u16::from_ne_bytes([msg[INDEX_OFFSET], msg[INDEX_OFFSET + 1]]) as u32;
-        events.push(LinkEvent { index, kind });
+        events.extend(event);
     }
     events
 }
@@ -82,6 +95,19 @@ mod socket {
             if !set {
                 return Err(io::Error::last_os_error());
             }
+            // Waking from sleep brings a burst of messages; the default
+            // buffer is small. Best effort: a smaller one still works.
+            let size: libc::c_int = 256 * 1024;
+            // SAFETY: setsockopt with a c_int option value of that size.
+            unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
             // SAFETY: the `OwnedFd` keeps the descriptor open for as long as
             // the `AsyncFd` owns it.
             let fd =
@@ -130,6 +156,9 @@ mod socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::net::route_msg::tests::{
+        DEFAULT_V4, HOST_V4, RTF_GATEWAY, RTF_IFSCOPE, RTF_UP, default_v6, route,
+    };
 
     fn message(version: u8, typ: u8, index: u16, len: u16) -> Vec<u8> {
         let mut msg = vec![0u8; len as usize];
@@ -140,37 +169,52 @@ mod tests {
         msg
     }
 
+    fn event(index: u32, kind: LinkEventKind) -> LinkEvent {
+        LinkEvent { index, kind }
+    }
+
     #[test]
     fn decodes_interface_and_address_messages() {
-        let mut buf = message(5, 0xe, 4, 112);
-        buf.extend(message(5, 0x1, 4, 92)); // RTM_ADD is ignored
-        buf.extend(message(5, 0xc, 7, 20));
-        buf.extend(message(5, 0xd, 7, 20));
-        buf.extend(message(4, 0xe, 9, 112)); // other version is ignored
+        let mut buf = message(5, RTM_IFINFO, 4, 112);
+        buf.extend(message(5, RTM_NEWADDR, 7, 20));
+        buf.extend(message(5, RTM_DELADDR, 7, 20));
+        buf.extend(message(4, RTM_IFINFO, 9, 112)); // other version is ignored
+        let mut short = message(5, RTM_IFINFO, 9, 14);
+        short.truncate(8);
+        short[..2].copy_from_slice(&8u16.to_ne_bytes());
+        buf.extend(short); // too short to hold the index
         assert_eq!(
             parse_route_messages(&buf),
             [
-                LinkEvent {
-                    index: 4,
-                    kind: LinkEventKind::Link
-                },
-                LinkEvent {
-                    index: 7,
-                    kind: LinkEventKind::Address
-                },
-                LinkEvent {
-                    index: 7,
-                    kind: LinkEventKind::Address
-                },
+                event(4, LinkEventKind::Link),
+                event(7, LinkEventKind::Address),
+                event(7, LinkEventKind::Address),
             ]
         );
     }
 
     #[test]
-    fn stops_at_truncated_messages() {
-        let mut buf = message(5, 0xe, 4, 112);
-        buf.truncate(50);
+    fn reports_default_route_changes() {
+        let up = RTF_UP | RTF_GATEWAY;
+        let mut buf = route(RTM_DELETE, 4, up | RTF_IFSCOPE, &DEFAULT_V4);
+        buf.extend(route(RTM_ADD, 4, up, &DEFAULT_V4));
+        buf.extend(route(RTM_CHANGE, 6, up, &default_v6()));
+        assert_eq!(
+            parse_route_messages(&buf),
+            [
+                event(4, LinkEventKind::Route),
+                event(4, LinkEventKind::Route),
+                event(6, LinkEventKind::Route),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_other_routes_and_lookups() {
+        let up = RTF_UP | RTF_GATEWAY;
+        let mut buf = route(RTM_ADD, 4, up, &HOST_V4);
+        buf.extend(route(RTM_DELETE, 4, up, &HOST_V4));
+        buf.extend(route(0x4, 4, up, &DEFAULT_V4)); // RTM_GET
         assert!(parse_route_messages(&buf).is_empty());
-        assert!(parse_route_messages(&[3, 0, 5]).is_empty());
     }
 }

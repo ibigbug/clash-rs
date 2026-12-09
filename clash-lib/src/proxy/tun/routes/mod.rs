@@ -7,12 +7,10 @@ pub use windows::maybe_routes_clean_up;
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(target_os = "macos", test))]
-mod scoped_default;
 #[cfg(target_os = "macos")]
 use macos::add_route;
 #[cfg(target_os = "macos")]
-pub use macos::{maybe_routes_clean_up, repair_default_route};
+pub use macos::maybe_routes_clean_up;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -143,11 +141,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
 
                 for r in default_routes {
                     add_route(&tun_iface, &r)?;
-                }
-
-                #[cfg(target_os = "macos")]
-                {
-                    macos::maybe_add_default_route()?;
                 }
             }
             #[cfg(target_os = "linux")]

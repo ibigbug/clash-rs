@@ -246,11 +246,8 @@ mod desktop {
         wait_until_visible(name).await?;
         info!("setting up routes for tun {}", name);
         if let Err(e) = maybe_add_routes(cfg, name) {
-            // Linux and FreeBSD undo a partial setup themselves.
-            #[cfg(target_os = "macos")]
-            if let Err(e) = crate::proxy::tun::routes::maybe_routes_clean_up(cfg) {
-                tracing::warn!("failed to remove routes: {e}");
-            }
+            // Linux and FreeBSD undo a partial setup themselves; elsewhere
+            // the routes go away with the interface.
             return Err(e.into());
         }
         created.keep();

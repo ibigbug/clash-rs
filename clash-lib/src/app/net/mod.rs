@@ -1,4 +1,8 @@
 pub mod link_monitor;
+#[cfg(target_os = "macos")]
+mod macos_route;
+#[cfg(any(target_os = "macos", test))]
+mod route_msg;
 mod socket_mark;
 #[cfg(windows)]
 mod windows_route;
@@ -195,6 +199,16 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
+
+    #[cfg(target_os = "macos")]
+    if let Some(outbound) = macos_route::default_interface() {
+        trace!(
+            "found macOS default outbound interface: {:?}, took: {}ms",
+            outbound,
+            now.elapsed().as_millis()
+        );
+        return Some(outbound);
+    }
 
     #[cfg(windows)]
     if let Some(outbound) = windows_route::default_interface() {

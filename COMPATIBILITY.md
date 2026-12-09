@@ -83,8 +83,10 @@ ClashRS detects the interface during setup. An explicit `interface` or
 On macOS and Windows, ClashRS also follows network changes while the TUN runs,
 such as waking from sleep, joining another Wi-Fi network, or a default route
 appearing after an offline start. It selects the outbound interface again by
-the same rules and reconnects DNS upstreams. On macOS it also repairs the
-scoped default route. When the outbound interface changes, ClashRS rebuilds
+the same rules and reconnects DNS upstreams. On macOS and Windows, a detected
+outbound interface is the one the system's default route uses. ClashRS adds
+no default route of its own there: sockets bound to that interface use the
+system's. When the outbound interface changes, ClashRS rebuilds
 the TUN stack so new connections use the new interface, and TCP connections
 accepted before the change are closed. With `auto-detect-interface: false` and
 no explicit interface, it does not follow network changes.

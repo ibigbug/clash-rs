@@ -174,7 +174,6 @@ impl TunRunner {
             self.default_interface.clone(),
             self.selection.clone(),
             self.resolver.clone(),
-            self.cfg.route_all,
         ));
         #[cfg(windows)]
         let receiving_tun =

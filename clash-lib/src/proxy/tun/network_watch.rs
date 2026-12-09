@@ -1,40 +1,33 @@
 //! Follows network changes while the TUN forwards traffic.
 //!
 //! The outbound interface is chosen when the profile loads. After sleep, a
-//! new Wi-Fi network or a DHCP change, that choice, the scoped default route
-//! and established DNS connections can all be stale. Interface events are
-//! collected until the network has been quiet for a moment, then:
+//! new Wi-Fi network or a DHCP change, that choice and established DNS
+//! connections can be stale. Interface and default route events are
+//! collected until the network has been quiet for a moment, then the
+//! interface is chosen again from the current state:
 //!
-//! - if the outbound interface now binds differently (another interface or
-//!   address), it is replaced and the TUN stack is rebuilt, so new sessions use
-//!   it;
-//! - if the outbound interface went down or changed address, the scoped default
-//!   route is repaired and DNS connections are reset;
-//! - a failed route repair is retried with backoff until it succeeds or the
-//!   network changes again;
-//! - otherwise (other interfaces) nothing happens.
+//! - if it now binds differently (another interface or address), it is replaced
+//!   and the TUN stack is rebuilt, so new sessions use it;
+//! - if the events concerned it, DNS connections are reset;
+//! - otherwise nothing happens.
 //!
-//! macOS and Windows have event sources so far. Windows has no scoped default
-//! route to repair: sockets bind to the interface with `IP_UNICAST_IF`.
+//! Events that may have been lost, because reading them failed, are treated
+//! as a change of the outbound interface.
+//!
+//! macOS and Windows have event sources so far. Neither needs routes of its
+//! own to be repaired: sockets bind to the interface (`IP_BOUND_IF`,
+//! `IP_UNICAST_IF`) and use the routes the system keeps for it.
 
-use std::{
-    future::Future,
-    io,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, io, sync::Mutex, time::Duration};
 
-use tokio::time::{Instant, sleep_until};
-use tracing::{error, info, warn};
+use tokio::time::{Instant, sleep, sleep_until};
+use tracing::{info, warn};
 
 use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
-        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
-        SharedOutboundInterface, get_interface_by_name, link_monitor::LinkEvent,
+        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, SharedOutboundInterface,
+        link_monitor::LinkEvent,
     },
 };
 
@@ -42,20 +35,9 @@ use crate::app::{
 const QUIET: Duration = Duration::from_secs(1);
 /// The longest a burst of events can delay the inspection.
 const SETTLE_LIMIT: Duration = Duration::from_secs(5);
-/// Delays between attempts to repair the scoped default route.
-const REPAIR_RETRY_FIRST: Duration = Duration::from_secs(1);
-const REPAIR_RETRY_MAX: Duration = Duration::from_secs(60);
-
-/// Points the scoped default route at the given interface.
-type RouteRepair = Arc<dyn Fn(&OutboundInterface) -> io::Result<()> + Send + Sync>;
-
-/// A route repair that failed, and when to try it again. Interface events
-/// in the meantime don't move the retry.
-struct PendingRepair {
-    iface: OutboundInterface,
-    delay: Duration,
-    due: Instant,
-}
+/// Delays between attempts to open the event source again.
+const REOPEN_FIRST: Duration = Duration::from_secs(1);
+const REOPEN_MAX: Duration = Duration::from_secs(60);
 
 pub(crate) trait LinkEvents: Send {
     fn next(&mut self) -> impl Future<Output = io::Result<LinkEvent>> + Send;
@@ -103,7 +85,7 @@ fn is_tunnel(index: u32) -> bool {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
     Unchanged,
-    Repaired,
+    Reset,
     Rebound,
 }
 
@@ -113,19 +95,8 @@ pub(crate) struct NetworkWatch {
     process_default: SharedOutboundInterface,
     selection: InterfaceSelection,
     resolver: ThreadSafeDNSResolver,
-    repair_route: Option<RouteRepair>,
-    pending_repair: Mutex<Option<PendingRepair>>,
-    /// Cleared when the watch ends, so a route repair still running on the
-    /// blocking pool does nothing after the TUN cleaned up its routes.
-    active: Arc<AtomicBool>,
     /// The latest DNS reset, which runs beside the watch.
     dns_reset: Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
-
-impl Drop for NetworkWatch {
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::SeqCst);
-    }
 }
 
 impl NetworkWatch {
@@ -133,109 +104,13 @@ impl NetworkWatch {
         iface: SharedOutboundInterface,
         selection: InterfaceSelection,
         resolver: ThreadSafeDNSResolver,
-        route_all: bool,
     ) -> Self {
-        let active = Arc::new(AtomicBool::new(true));
-        #[cfg(target_os = "macos")]
-        let repair_route = route_all.then(|| {
-            let active = active.clone();
-            Arc::new(move |iface: &OutboundInterface| {
-                super::routes::repair_default_route(iface, &active)
-            }) as RouteRepair
-        });
-        #[cfg(not(target_os = "macos"))]
-        let repair_route = {
-            let _ = route_all;
-            None
-        };
         Self {
             iface,
             process_default: DEFAULT_OUTBOUND_INTERFACE.clone(),
             selection,
             resolver,
-            repair_route,
-            pending_repair: Mutex::new(None),
-            active,
             dns_reset: Mutex::new(None),
-        }
-    }
-
-    /// Repairs the scoped default route for `iface`, or schedules a retry.
-    /// `delay` is how long the previous attempt waited, if any.
-    async fn repair(&self, iface: OutboundInterface, delay: Option<Duration>) {
-        let Some(repair_route) = self.repair_route.clone() else {
-            return;
-        };
-        let target = iface.clone();
-        let result =
-            tokio::task::spawn_blocking(move || repair_route(&target)).await;
-        let failed = match result {
-            Ok(Ok(())) => false,
-            Ok(Err(e)) => {
-                warn!("failed to repair the default route: {e}");
-                true
-            }
-            Err(e) => {
-                error!("default route repair panicked: {e}");
-                true
-            }
-        };
-        *self.pending_repair.lock().unwrap() = failed.then(|| {
-            let delay =
-                delay.map_or(REPAIR_RETRY_FIRST, |d| (d * 2).min(REPAIR_RETRY_MAX));
-            PendingRepair {
-                iface,
-                delay,
-                due: Instant::now() + delay,
-            }
-        });
-    }
-
-    /// Completes when a failed route repair is due to be retried; never if
-    /// there is none.
-    async fn retry_due(&self) {
-        let due = self.pending_repair.lock().unwrap().as_ref().map(|p| p.due);
-        match due {
-            Some(due) => sleep_until(due).await,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// Retries the failed route repair, with the interface's current
-    /// addresses: they decide which routes it needs.
-    async fn retry_repair(&self) {
-        let pending = self.pending_repair.lock().unwrap().take();
-        let Some(PendingRepair { iface, delay, .. }) = pending else {
-            return;
-        };
-        info!("retrying the default route repair for {}", iface.name);
-        match get_interface_by_name(&iface.name) {
-            Some(current) => self.repair(current, Some(delay)).await,
-            // Without its current addresses, the routes it needs are unknown:
-            // try again later.
-            None => {
-                warn!("{} not found, retrying the route repair later", iface.name);
-                let delay = (delay * 2).min(REPAIR_RETRY_MAX);
-                *self.pending_repair.lock().unwrap() = Some(PendingRepair {
-                    iface,
-                    delay,
-                    due: Instant::now() + delay,
-                });
-            }
-        }
-    }
-
-    /// Waits for the next interface event, retrying a failed route repair
-    /// in the meantime.
-    async fn next_event(
-        &self,
-        events: &mut impl LinkEvents,
-    ) -> io::Result<LinkEvent> {
-        loop {
-            tokio::select! {
-                event = events.next() => return event,
-                () = self.retry_due() => self.retry_repair().await,
-            }
         }
     }
 
@@ -255,8 +130,7 @@ impl NetworkWatch {
         events: &mut impl LinkEvents,
     ) -> io::Result<()> {
         loop {
-            let mut affected =
-                self.affects_outbound(self.next_event(events).await?).await;
+            let mut affected = self.affects_outbound(events.next().await?).await;
             let limit = Instant::now() + SETTLE_LIMIT;
             let mut quiet = Instant::now() + QUIET;
             loop {
@@ -266,8 +140,6 @@ impl NetworkWatch {
                         quiet = Instant::now() + QUIET;
                     }
                     () = sleep_until(quiet.min(limit)) => break,
-                    // A retry doesn't restart the quiet period.
-                    () = self.retry_due() => self.retry_repair().await,
                 }
             }
             if self.refresh(affected).await == Outcome::Rebound {
@@ -299,13 +171,11 @@ impl NetworkWatch {
             // the process default.
             let mut iface = self.iface.write().await;
             *iface = Some(next.clone());
-            *self.process_default.write().await = Some(next.clone());
+            *self.process_default.write().await = Some(next);
             drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
         }
-
-        self.repair(next.clone(), None).await;
 
         // A DNS client in the middle of reconnecting holds its lock for
         // seconds; that must not hold up the rebind.
@@ -317,7 +187,37 @@ impl NetworkWatch {
         if rebound {
             Outcome::Rebound
         } else {
-            Outcome::Repaired
+            Outcome::Reset
+        }
+    }
+
+    /// Follows network changes until the outbound interface was replaced.
+    /// When reading events fails, `source` is opened again with `open`, and
+    /// the network is inspected as though the outbound interface changed.
+    async fn follow<S: LinkEvents>(
+        &self,
+        source: &mut S,
+        open: impl Fn() -> io::Result<S>,
+    ) {
+        loop {
+            let Err(e) = self.until_rebound(source).await else {
+                return;
+            };
+            warn!("network change events lost: {e}; listening again");
+            let mut delay = REOPEN_FIRST;
+            *source = loop {
+                sleep(delay).await;
+                match open() {
+                    Ok(source) => break source,
+                    Err(e) => {
+                        warn!("failed to follow network changes again: {e}");
+                        delay = (delay * 2).min(REOPEN_MAX);
+                    }
+                }
+            };
+            if self.refresh(true).await == Outcome::Rebound {
+                return;
+            }
         }
     }
 }
@@ -338,6 +238,13 @@ type Source = crate::app::net::link_monitor::NotifySource;
 pub(crate) enum Source {}
 
 #[cfg(not(any(target_os = "macos", windows)))]
+impl Source {
+    fn open() -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 impl LinkEvents for Source {
     async fn next(&mut self) -> io::Result<LinkEvent> {
         match *self {}
@@ -349,30 +256,24 @@ impl NetworkWatcher {
         if matches!(watch.selection, InterfaceSelection::Disabled) {
             return Self { watching: None };
         }
-        #[cfg(any(target_os = "macos", windows))]
         match Source::open() {
-            Ok(source) => {
-                return Self {
-                    watching: Some((source, watch)),
-                };
+            Ok(source) => Self {
+                watching: Some((source, watch)),
+            },
+            Err(_e) => {
+                #[cfg(any(target_os = "macos", windows))]
+                warn!("not following network changes: {_e}");
+                Self { watching: None }
             }
-            Err(e) => warn!("not following network changes: {e}"),
         }
-        Self { watching: None }
     }
 
     /// Completes once the outbound interface was replaced.
     pub(crate) async fn rebound(&mut self) {
-        if let Some((source, watch)) = &mut self.watching {
-            match watch.until_rebound(source).await {
-                Ok(()) => return,
-                Err(e) => {
-                    error!("stopped following network changes: {e}");
-                    self.watching = None;
-                }
-            }
+        match &mut self.watching {
+            Some((source, watch)) => watch.follow(source, Source::open).await,
+            None => std::future::pending().await,
         }
-        std::future::pending().await
     }
 }
 
@@ -380,10 +281,7 @@ impl NetworkWatcher {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::{
-        sync::{RwLock, mpsc},
-        time::sleep,
-    };
+    use tokio::sync::{RwLock, mpsc};
 
     use super::*;
     use crate::app::{
@@ -427,7 +325,7 @@ mod tests {
             InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
         let iface = Arc::new(RwLock::new(Some(current)));
         let mut watch =
-            NetworkWatch::new(iface.clone(), selection, Arc::new(resolver), false);
+            NetworkWatch::new(iface.clone(), selection, Arc::new(resolver));
         // Leave the real process default to the tests that run beside these.
         watch.process_default = Default::default();
         (watch, iface)
@@ -446,6 +344,13 @@ mod tests {
         }
     }
 
+    fn stale(local: &OutboundInterface) -> OutboundInterface {
+        OutboundInterface {
+            index: local.index + 100,
+            ..local.clone()
+        }
+    }
+
     #[tokio::test]
     async fn other_interfaces_are_ignored() {
         let local = local_interface();
@@ -460,154 +365,14 @@ mod tests {
         let local = local_interface();
         let (watch, _) = watch(&local, local.clone(), 1);
         assert!(watch.affects_outbound(event(local.index)).await);
-        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
+        assert_eq!(watch.refresh(true).await, Outcome::Reset);
         dns_reset_done(&watch).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_route_repair_is_retried_with_backoff() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let local = local_interface();
-        let (mut watch, _) = watch(&local, local.clone(), 1);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let counter = attempts.clone();
-        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
-            if counter.fetch_add(1, Ordering::SeqCst) < 2 {
-                Err(io::Error::other("route add failed"))
-            } else {
-                Ok(())
-            }
-        }));
-        let (_tx, rx) = mpsc::unbounded_channel();
-        let mut events = Channel(rx);
-
-        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
-        dns_reset_done(&watch).await;
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-
-        let started = Instant::now();
-        let waited = tokio::time::timeout(
-            REPAIR_RETRY_FIRST * 3 + QUIET,
-            watch.next_event(&mut events),
-        )
-        .await;
-        assert!(waited.is_err(), "no event was sent");
-        // Retried after 1s and then 2s, and the second retry succeeded.
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert!(watch.pending_repair.lock().unwrap().is_none());
-        assert!(started.elapsed() >= REPAIR_RETRY_FIRST * 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn interface_events_do_not_postpone_a_route_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let local = local_interface();
-        let (mut watch, _) = watch(&local, local.clone(), 1);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let counter = attempts.clone();
-        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::other("route add failed"))
-        }));
-        assert_eq!(watch.refresh(true).await, Outcome::Repaired);
-        dns_reset_done(&watch).await;
-
-        // An unrelated event every 400ms, each one handled as it arrives.
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut events = Channel(rx);
-        let sender = tokio::spawn(async move {
-            while tx.send(event(u32::MAX)).is_ok() {
-                sleep(Duration::from_millis(400)).await;
-            }
-        });
-        // The events keep the watch settling, which must not hold up the
-        // retry either.
-        let waited = tokio::time::timeout(
-            REPAIR_RETRY_FIRST + QUIET / 2,
-            watch.until_rebound(&mut events),
-        )
-        .await;
-        sender.abort();
-        assert!(waited.is_err(), "still settling");
-        assert_eq!(attempts.load(Ordering::SeqCst), 2, "retried after 1s");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_route_retry_uses_the_current_addresses() {
-        let local = local_interface();
-        let (mut watch, _) = watch(&local, local.clone(), 0);
-        let (tx, mut seen) = mpsc::unbounded_channel();
-        watch.repair_route = Some(Arc::new(move |iface: &OutboundInterface| {
-            tx.send(iface.clone()).unwrap();
-            Ok(())
-        }));
-        let stale = OutboundInterface {
-            addr_v4: Some("203.0.113.9".parse().unwrap()),
-            ..local.clone()
-        };
-        *watch.pending_repair.lock().unwrap() = Some(PendingRepair {
-            iface: stale,
-            delay: REPAIR_RETRY_FIRST,
-            due: Instant::now(),
-        });
-        watch.retry_repair().await;
-        assert_eq!(seen.recv().await.unwrap().addr_v4, local.addr_v4);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_retry_waits_while_the_interface_cannot_be_found() {
-        let local = local_interface();
-        let (mut watch, _) = watch(&local, local.clone(), 0);
-        // Counted rather than panicking: `repair` would turn a panic into
-        // another retry.
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = attempts.clone();
-        watch.repair_route = Some(Arc::new(move |_: &OutboundInterface| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }));
-        let gone = OutboundInterface {
-            name: "clash-test-gone0".into(),
-            ..local.clone()
-        };
-        *watch.pending_repair.lock().unwrap() = Some(PendingRepair {
-            iface: gone,
-            delay: REPAIR_RETRY_FIRST,
-            due: Instant::now(),
-        });
-        watch.retry_repair().await;
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            0,
-            "repaired without the current addresses"
-        );
-        let pending = watch.pending_repair.lock().unwrap();
-        let pending = pending.as_ref().expect("still pending");
-        assert_eq!(pending.delay, REPAIR_RETRY_FIRST * 2);
-    }
-
-    #[test]
-    fn ending_the_watch_stops_route_repairs() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let _guard = runtime.enter();
-        let local = local_interface();
-        let (watch, _) = watch(&local, local.clone(), 0);
-        let active = watch.active.clone();
-        assert!(active.load(Ordering::SeqCst));
-        drop(watch);
-        assert!(!active.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_new_binding_replaces_the_interface_after_the_burst() {
         let local = local_interface();
-        let stale = OutboundInterface {
-            index: local.index + 100,
-            ..local.clone()
-        };
-        let (watch, iface) = watch(&local, stale, 1);
+        let (watch, iface) = watch(&local, stale(&local), 1);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut events = Channel(rx);
         for _ in 0..3 {
@@ -625,11 +390,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_burst_is_inspected_within_the_settle_limit() {
         let local = local_interface();
-        let stale = OutboundInterface {
-            index: local.index + 100,
-            ..local.clone()
-        };
-        let (watch, _) = watch(&local, stale, 1);
+        let (watch, _) = watch(&local, stale(&local), 1);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut events = Channel(rx);
         let sender = tokio::spawn(async move {
@@ -645,5 +406,62 @@ mod tests {
         dns_reset_done(&watch).await;
         assert!(started.elapsed() <= SETTLE_LIMIT + QUIET);
         sender.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_events_reopen_the_source_and_inspect_the_network() {
+        let local = local_interface();
+        let (watch, iface) = watch(&local, stale(&local), 1);
+        // The first source fails at once; the second is only opened after
+        // one failed attempt.
+        let (_, rx) = mpsc::unbounded_channel();
+        let mut source = Channel(rx);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let open = || {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(io::Error::other("no route socket"));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            std::mem::forget(tx);
+            Ok(Channel(rx))
+        };
+        let started = Instant::now();
+        watch.follow(&mut source, open).await;
+        dns_reset_done(&watch).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= REOPEN_FIRST * 3);
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_reopening_the_watch_goes_on() {
+        let local = local_interface();
+        let (watch, iface) = watch(&local, local.clone(), 2);
+        let (_, rx) = mpsc::unbounded_channel();
+        let mut source = Channel(rx);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reopened = Mutex::new(Some(Channel(rx)));
+        let open = || {
+            reopened
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(io::Error::other("opened twice"))
+        };
+        // Reopened, nothing changed: DNS is reset and the watch keeps
+        // following, until the next event finds a new binding.
+        let replaced = stale(&local);
+        let follow = watch.follow(&mut source, open);
+        tokio::pin!(follow);
+        tokio::select! {
+            () = &mut follow => panic!("nothing was replaced"),
+            () = sleep(REOPEN_FIRST * 2) => {}
+        }
+        dns_reset_done(&watch).await;
+        *iface.write().await = Some(replaced);
+        tx.send(event(1)).unwrap();
+        follow.await;
+        dns_reset_done(&watch).await;
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
     }
 }

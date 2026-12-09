@@ -1,8 +1,8 @@
 //! Notifications that an interface's link state, addresses or routes changed.
 //!
 //! - macOS: a `PF_ROUTE` socket, which the kernel writes to when an interface
-//!   goes up or down (including around sleep) and when addresses are added or
-//!   removed.
+//!   goes up or down (including around sleep), when addresses are added or
+//!   removed, and when default routes change.
 //! - Windows: IP Helper notifications for routes, IP interfaces and unicast
 //!   addresses.
 
