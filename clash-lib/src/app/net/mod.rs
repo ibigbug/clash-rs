@@ -142,10 +142,15 @@ impl OutboundInterface {
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
     pub fn same_binding(&self, other: &Self) -> bool {
-        self.index == other.index
-            && self.name == other.name
-            && self.addr_v4 == other.addr_v4
-            && self.addr_v6 == other.addr_v6
+        // Windows binds sockets by interface index, so only whether each
+        // family is available matters, not the addresses themselves.
+        #[cfg(windows)]
+        let same_addrs = self.addr_v4.is_some() == other.addr_v4.is_some()
+            && self.addr_v6.is_some() == other.addr_v6.is_some();
+        #[cfg(not(windows))]
+        let same_addrs =
+            self.addr_v4 == other.addr_v4 && self.addr_v6 == other.addr_v6;
+        self.index == other.index && self.name == other.name && same_addrs
     }
 }
 
@@ -329,6 +334,25 @@ mod tests {
     use network_interface::{Addr, NetworkInterface, V6IfAddr};
 
     use super::OutboundInterface;
+
+    #[test]
+    fn same_binding_compares_addresses_where_sockets_bind_to_them() {
+        let iface = |v4: &str, v6: Option<&str>| OutboundInterface {
+            name: "eth0".into(),
+            addr_v4: Some(v4.parse().unwrap()),
+            addr_v6: v6.map(|ip| ip.parse().unwrap()),
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 4,
+            mac_addr: None,
+        };
+        let current = iface("192.0.2.10", Some("2001:db8::10"));
+        let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
+        assert_eq!(current.same_binding(&renumbered), cfg!(windows));
+        assert!(!current.same_binding(&iface("192.0.2.10", None)));
+    }
 
     #[test]
     fn a_global_ipv6_address_beats_a_unique_local_one() {

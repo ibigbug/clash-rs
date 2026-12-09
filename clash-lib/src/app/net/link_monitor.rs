@@ -153,37 +153,58 @@ mod macos {
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::c_void, io};
+    use std::{collections::HashMap, ffi::c_void, io, ptr::NonNull};
 
     use tokio::sync::mpsc;
     use windows::Win32::{
         Foundation::HANDLE,
         NetworkManagement::IpHelper::{
-            CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+            CancelMibChangeNotify2, FreeMibTable, GetIpInterfaceEntry,
+            GetIpInterfaceTable, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
             MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
-            NotifyIpInterfaceChange, NotifyRouteChange2,
+            MibParameterNotification, NotifyIpInterfaceChange, NotifyRouteChange2,
             NotifyUnicastIpAddressChange,
         },
-        Networking::WinSock::AF_UNSPEC,
+        Networking::WinSock::{ADDRESS_FAMILY, AF_UNSPEC},
     };
 
     use super::{LinkEvent, LinkEventKind};
 
-    type Sender = mpsc::UnboundedSender<LinkEvent>;
+    enum Change {
+        Route(u32),
+        Address(u32),
+        Interface(ADDRESS_FAMILY, u32),
+    }
+
+    type Sender = mpsc::UnboundedSender<Change>;
+    type InterfaceKey = (u16, u32);
+    /// The parameters that can change which interface carries outbound traffic.
+    type InterfaceState = (bool, u32);
 
     /// Route, IP interface and unicast address change notifications.
     pub struct NotifySource {
-        events: mpsc::UnboundedReceiver<LinkEvent>,
-        // Declared before `_sender`: dropping a registration cancels it, and
-        // the callbacks read `_sender` through a raw pointer until then.
-        _registrations: Vec<Registration>,
-        _sender: Box<Sender>,
+        changes: mpsc::UnboundedReceiver<Change>,
+        interfaces: HashMap<InterfaceKey, InterfaceState>,
+        registrations: Vec<Registration>,
+        /// Read by the callbacks until the registrations are cancelled.
+        sender: NonNull<Sender>,
+    }
+
+    // SAFETY: `sender` is only read through shared references, and
+    // `UnboundedSender` is `Sync`.
+    unsafe impl Send for NotifySource {}
+
+    impl Drop for NotifySource {
+        fn drop(&mut self) {
+            // Cancelling waits for callbacks in progress.
+            self.registrations.clear();
+            // SAFETY: from `Box::into_raw` in `open`; no callback runs any
+            // more.
+            drop(unsafe { Box::from_raw(self.sender.as_ptr()) });
+        }
     }
 
     struct Registration(HANDLE);
-
-    // The handle only identifies the registration; any thread may cancel it.
-    unsafe impl Send for Registration {}
 
     impl Drop for Registration {
         fn drop(&mut self) {
@@ -197,34 +218,32 @@ mod win {
         }
     }
 
-    /// Forwards one notification. The OS calls this on its own threads.
-    ///
     /// # Safety
     /// `context` must be null or point to a live `Sender`.
-    unsafe fn forward(
-        context: *const c_void,
-        index: Option<u32>,
-        kind: LinkEventKind,
-    ) {
+    unsafe fn send(context: *const c_void, change: Change) {
         // SAFETY: the caller guarantees `context`.
-        let (Some(sender), Some(index)) =
-            (unsafe { context.cast::<Sender>().as_ref() }, index)
-        else {
-            return;
-        };
-        // The receiver is gone once the watch has stopped.
-        let _ = sender.send(LinkEvent { index, kind });
+        if let Some(sender) = unsafe { context.cast::<Sender>().as_ref() } {
+            // The receiver is gone once the watch has stopped.
+            let _ = sender.send(change);
+        }
     }
+
+    // Parameter notifications also report routine updates, such as address
+    // lifetimes refreshed by router advertisements or DHCP renewals.
 
     unsafe extern "system" fn route_changed(
         context: *const c_void,
         row: *const MIB_IPFORWARD_ROW2,
-        _: MIB_NOTIFICATION_TYPE,
+        typ: MIB_NOTIFICATION_TYPE,
     ) {
         // SAFETY: the OS passes the registered context and a row or null.
         unsafe {
-            let index = row.as_ref().map(|row| row.InterfaceIndex);
-            forward(context, index, LinkEventKind::Route);
+            let Some(row) = row.as_ref() else { return };
+            if typ != MibParameterNotification
+                || row.DestinationPrefix.PrefixLength == 0
+            {
+                send(context, Change::Route(row.InterfaceIndex));
+            }
         }
     }
 
@@ -235,34 +254,84 @@ mod win {
     ) {
         // SAFETY: the OS passes the registered context and a row or null.
         unsafe {
-            let index = row.as_ref().map(|row| row.InterfaceIndex);
-            forward(context, index, LinkEventKind::Link);
+            if let Some(row) = row.as_ref() {
+                send(context, Change::Interface(row.Family, row.InterfaceIndex));
+            }
         }
     }
 
     unsafe extern "system" fn address_changed(
         context: *const c_void,
         row: *const MIB_UNICASTIPADDRESS_ROW,
-        _: MIB_NOTIFICATION_TYPE,
+        typ: MIB_NOTIFICATION_TYPE,
     ) {
         // SAFETY: the OS passes the registered context and a row or null.
         unsafe {
-            let index = row.as_ref().map(|row| row.InterfaceIndex);
-            forward(context, index, LinkEventKind::Address);
+            if let Some(row) = row.as_ref()
+                && typ != MibParameterNotification
+            {
+                send(context, Change::Address(row.InterfaceIndex));
+            }
         }
+    }
+
+    fn interface_state(
+        family: ADDRESS_FAMILY,
+        index: u32,
+    ) -> Option<InterfaceState> {
+        let mut row = MIB_IPINTERFACE_ROW {
+            Family: family,
+            InterfaceIndex: index,
+            ..Default::default()
+        };
+        // SAFETY: `row` names the interface to read and receives its entry.
+        unsafe { GetIpInterfaceEntry(&mut row) }
+            .is_ok()
+            .then_some((row.Connected, row.Metric))
+    }
+
+    fn interface_states() -> io::Result<HashMap<InterfaceKey, InterfaceState>> {
+        let mut table = std::ptr::null_mut();
+        // SAFETY: on success `table` points to a table we free below.
+        unsafe { GetIpInterfaceTable(AF_UNSPEC, &mut table) }.ok()?;
+        let Some(table) = NonNull::new(table) else {
+            return Ok(HashMap::new());
+        };
+        let table = table.as_ptr();
+        crate::defer! { unsafe { FreeMibTable(table.cast()); } };
+        // SAFETY: the table holds NumEntries rows.
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast::<MIB_IPINTERFACE_ROW>(),
+                (*table).NumEntries as usize,
+            )
+        };
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    (row.Family.0, row.InterfaceIndex),
+                    (row.Connected, row.Metric),
+                )
+            })
+            .collect())
     }
 
     impl NotifySource {
         pub fn open() -> io::Result<Self> {
-            let (sender, events) = mpsc::unbounded_channel();
-            let sender = Box::new(sender);
-            let context: *const c_void = (&raw const *sender).cast();
-            // A failed registration drops, and so cancels, the earlier ones
-            // before `sender` is freed.
-            let mut registrations = Vec::with_capacity(3);
+            let (sender, changes) = mpsc::unbounded_channel();
+            // On an early return, dropping `source` cancels the registrations
+            // made so far and then frees the sender.
+            let mut source = Self {
+                changes,
+                interfaces: interface_states()?,
+                registrations: Vec::with_capacity(3),
+                sender: NonNull::from(Box::leak(Box::new(sender))),
+            };
+            let context: *const c_void = source.sender.as_ptr().cast_const().cast();
             let mut handle = HANDLE::default();
-            // SAFETY: `context` points into `sender`, which outlives every
-            // registration: the returned value drops them first.
+            // SAFETY: `context` stays valid until the registrations are
+            // cancelled.
             unsafe {
                 NotifyRouteChange2(
                     AF_UNSPEC,
@@ -272,7 +341,7 @@ mod win {
                     &mut handle,
                 )
                 .ok()?;
-                registrations.push(Registration(handle));
+                source.registrations.push(Registration(handle));
                 NotifyIpInterfaceChange(
                     AF_UNSPEC,
                     Some(interface_changed),
@@ -281,7 +350,7 @@ mod win {
                     &mut handle,
                 )
                 .ok()?;
-                registrations.push(Registration(handle));
+                source.registrations.push(Registration(handle));
                 NotifyUnicastIpAddressChange(
                     AF_UNSPEC,
                     Some(address_changed),
@@ -290,20 +359,60 @@ mod win {
                     &mut handle,
                 )
                 .ok()?;
-                registrations.push(Registration(handle));
+                source.registrations.push(Registration(handle));
             }
-            Ok(Self {
-                events,
-                _registrations: registrations,
-                _sender: sender,
-            })
+            Ok(source)
         }
 
         pub async fn next(&mut self) -> io::Result<LinkEvent> {
-            self.events
-                .recv()
-                .await
-                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+            loop {
+                let change = self
+                    .changes
+                    .recv()
+                    .await
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                let (index, kind) = match change {
+                    Change::Route(index) => (index, LinkEventKind::Route),
+                    Change::Address(index) => (index, LinkEventKind::Address),
+                    Change::Interface(family, index) => {
+                        if !self.interface_changed(family, index) {
+                            continue;
+                        }
+                        (index, LinkEventKind::Link)
+                    }
+                };
+                return Ok(LinkEvent { index, kind });
+            }
+        }
+
+        /// Whether the interface appeared, went away, or changed its link
+        /// state or metric.
+        fn interface_changed(&mut self, family: ADDRESS_FAMILY, index: u32) -> bool {
+            let key = (family.0, index);
+            let current = interface_state(family, index);
+            let previous = match current {
+                Some(state) => self.interfaces.insert(key, state),
+                None => self.interfaces.remove(&key),
+            };
+            previous != current
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::Networking::WinSock::AF_INET;
+
+        use super::*;
+
+        #[tokio::test]
+        async fn routine_interface_updates_are_ignored() {
+            // The IPv4 loopback pseudo-interface.
+            const LOOPBACK: u32 = 1;
+            let mut source = NotifySource::open().unwrap();
+            assert!(!source.interface_changed(AF_INET, LOOPBACK));
+            source.interfaces.clear();
+            assert!(source.interface_changed(AF_INET, LOOPBACK));
+            assert!(!source.interface_changed(AF_INET, LOOPBACK));
         }
     }
 }
