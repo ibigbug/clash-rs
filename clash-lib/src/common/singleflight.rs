@@ -81,6 +81,19 @@ impl<K: Hash + Eq + Clone, V: Clone> SingleFlight<K, V> {
     }
 }
 
+impl<K: Hash + Eq, V> SingleFlight<K, V> {
+    /// Later calls start fresh instead of joining running ones, which still
+    /// finish for their own callers.
+    pub fn clear(&self) {
+        lock(&self.table).clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        lock(&self.table).is_empty()
+    }
+}
+
 impl<K: Hash + Eq, V> Default for SingleFlight<K, V> {
     fn default() -> Self {
         Self {
@@ -101,12 +114,6 @@ mod tests {
 
     use super::*;
 
-    impl<K: Hash + Eq, V> SingleFlight<K, V> {
-        fn len(&self) -> usize {
-            lock(&self.table).len()
-        }
-    }
-
     #[tokio::test]
     async fn overlapping_calls_run_once() {
         let sf = SingleFlight::default();
@@ -125,7 +132,7 @@ mod tests {
         });
         assert_eq!((a, b, c), (7, 7, 7));
         assert_eq!(runs.load(SeqCst), 1);
-        assert_eq!(sf.len(), 0);
+        assert!(sf.is_empty());
         assert_eq!(sf.work("k", || async { 8 }).await, 8);
     }
 
@@ -138,7 +145,7 @@ mod tests {
         assert!((&mut second).now_or_never().is_none());
         drop(first);
         assert_eq!(second.await, 2);
-        assert_eq!(sf.len(), 0);
+        assert!(sf.is_empty());
     }
 
     #[tokio::test]
@@ -148,7 +155,7 @@ mod tests {
             let work = sf.work(i, std::future::pending);
             let _ = tokio::time::timeout(Duration::from_millis(1), work).await;
         }
-        assert_eq!(sf.len(), 0);
+        assert!(sf.is_empty());
     }
 
     #[tokio::test]
@@ -161,7 +168,35 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(sf.len(), 0);
+        assert!(sf.is_empty());
         assert_eq!(sf.work("k", || async { 1 }).await, 1);
+    }
+
+    #[tokio::test]
+    async fn clear_detaches_running_calls() {
+        let sf = SingleFlight::default();
+        let old_gate = Notify::new();
+        let mut old = Box::pin(sf.work("k", || async {
+            old_gate.notified().await;
+            1
+        }));
+        assert!((&mut old).now_or_never().is_none());
+        sf.clear();
+
+        let new_gate = Notify::new();
+        let mut new = Box::pin(sf.work("k", || async {
+            new_gate.notified().await;
+            2
+        }));
+        assert!((&mut new).now_or_never().is_none());
+        old_gate.notify_one();
+        assert_eq!(old.await, 1);
+
+        // The old call finishing leaves the new one registered.
+        let mut joined = Box::pin(sf.work("k", || async { 3 }));
+        assert!((&mut joined).now_or_never().is_none());
+        new_gate.notify_one();
+        assert_eq!(tokio::join!(new, joined), (2, 2));
+        assert!(sf.is_empty());
     }
 }

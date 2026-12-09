@@ -5,7 +5,7 @@ use crate::{
         net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface},
         profile::ThreadSafeCacheFile,
     },
-    common::trie,
+    common::{singleflight::SingleFlight, trie},
     config::def::DNSMode,
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, ThreadSafeDNSClient,
@@ -32,7 +32,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
-use tokio_singleflight::SingleFlight;
 use tracing::{debug, error, instrument, trace, warn};
 
 struct ResponseCacheState {
@@ -94,7 +93,7 @@ impl EnhancedResolver {
         use crate::app::dns::config::NameServer;
 
         EnhancedResolver {
-            pending_lookups: SingleFlight::new(),
+            pending_lookups: Default::default(),
             ipv6: AtomicBool::new(false),
             hosts: None,
             main: make_clients(
@@ -163,7 +162,7 @@ impl EnhancedResolver {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
 
         let default_resolver = Arc::new(EnhancedResolver {
-            pending_lookups: SingleFlight::new(),
+            pending_lookups: Default::default(),
             ipv6: AtomicBool::new(false),
             hosts: None,
             main: make_clients(
@@ -241,7 +240,7 @@ impl EnhancedResolver {
         };
 
         Self {
-            pending_lookups: SingleFlight::new(),
+            pending_lookups: Default::default(),
             ipv6: AtomicBool::new(cfg.ipv6),
             main: make_clients(
                 cfg.nameserver.clone(),
@@ -496,7 +495,7 @@ impl EnhancedResolver {
                 result.map_err(|e| e.into_boxed_dyn_error().into())
             })
             .await;
-        Ok(Arc::unwrap_or_clone(result)?)
+        Ok(result?)
     }
 
     #[instrument(skip_all, level = "trace")]
