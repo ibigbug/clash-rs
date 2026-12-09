@@ -57,7 +57,7 @@ enum EngineBinding {
     #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     Fixed(SocketPolicy),
     #[cfg(windows)]
-    WindowsDefault,
+    WindowsDefault(crate::app::net::DefaultRouteReceiver),
 }
 
 impl EngineBinding {
@@ -67,10 +67,9 @@ impl EngineBinding {
             #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             Self::Fixed(policy) => Ok(Some(policy.clone())),
             #[cfg(windows)]
-            Self::WindowsDefault => {
-                use crate::app::net::DefaultRoutes;
+            Self::WindowsDefault(rx) => {
                 use socket2::Domain;
-                let routes = DefaultRoutes::current();
+                let routes = rx.borrow();
                 let interface = match _peer {
                     Some(ip) => {
                         Some(routes.interface(Domain::for_address((ip, 0).into()))?)
@@ -181,7 +180,7 @@ impl Handler {
         #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
         let binding = session_binding(sess)?;
         #[cfg(windows)]
-        if matches!(binding, EngineBinding::WindowsDefault) {
+        if matches!(binding, EngineBinding::WindowsDefault(_)) {
             return self
                 .cached_engine(&self.auto_outbound, binding, resolver)
                 .await;
@@ -380,8 +379,8 @@ fn session_binding(sess: &Session) -> io::Result<EngineBinding> {
         }
         match &sess.iface {
             #[cfg(windows)]
-            Some(crate::app::net::OutboundBinding::FollowDefaultRoute) => {
-                Ok(EngineBinding::WindowsDefault)
+            Some(crate::app::net::OutboundBinding::FollowDefaultRoute(rx)) => {
+                Ok(EngineBinding::WindowsDefault(rx.clone()))
             }
             Some(crate::app::net::OutboundBinding::Fixed(interface)) => {
                 Ok(EngineBinding::Fixed(SocketPolicy {

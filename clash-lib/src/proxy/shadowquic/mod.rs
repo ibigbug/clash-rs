@@ -71,7 +71,7 @@ impl shadowquic::utils::socket_opt::SocketFactory for WindowsDefaultSocket {
     async fn create_socket(&self) -> io::Result<socket2::Socket> {
         super::utils::udp_socket_with_binding(
             None,
-            Some(SocketBinding::Default(self.routes.clone())),
+            Some(&SocketBinding::Default(self.routes.clone())),
             None,
             Some(self.peer),
         )
@@ -92,13 +92,10 @@ fn peer_index(
     binding: Option<&SocketBinding<'_>>,
     peer: SocketAddr,
 ) -> io::Result<Option<u32>> {
-    match binding {
-        Some(SocketBinding::Fixed(iface)) => Ok(Some(iface.index)),
-        Some(SocketBinding::Default(routes)) if !peer.ip().is_loopback() => Ok(
-            Some(routes.interface(socket2::Domain::for_address(peer))?.index),
-        ),
-        _ => Ok(None),
-    }
+    binding
+        .filter(|b| matches!(b, SocketBinding::Fixed(_)) || !peer.ip().is_loopback())
+        .map(|b| b.interface_index(peer))
+        .transpose()
 }
 
 impl CachedConnection {
@@ -637,12 +634,21 @@ mod connection_tests {
     #[ignore = "requires an IPv4-routed Windows guest with a local IPv6 address"]
     async fn shadowquic_rechecks_the_default_route() {
         use crate::app::net::{DefaultRoutes, OutboundBinding};
-        use std::{net::IpAddr, time::Duration};
-        let routes = DefaultRoutes::current();
+        use std::net::IpAddr;
+        let mut rx = DefaultRoutes::watch(Default::default()).unwrap();
+        let routes = rx.borrow().clone();
         let iface = routes.ipv4.as_ref().unwrap();
         assert!(routes.ipv6.is_none());
         let added = crate::app::net::temporary_ipv6_default_route(iface.index);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rx.wait_for(|routes| routes.ipv6.is_some()),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         let ip = IpAddr::V6(iface.addr_v6.unwrap());
         let (server, mut opts) = server_on((ip, 0).into()).await;
         opts.addr = format!(
@@ -651,7 +657,7 @@ mod connection_tests {
         );
         let handler = Handler::new("test".into(), opts);
         let sess = Session {
-            iface: Some(OutboundBinding::FollowDefaultRoute),
+            iface: Some(OutboundBinding::FollowDefaultRoute(rx.clone())),
             ..Default::default()
         };
         let mut resolver = MockClashResolver::new();
@@ -669,8 +675,15 @@ mod connection_tests {
             conn.stable_id()
         );
         drop(added);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(DefaultRoutes::current().ipv6.is_none());
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rx.wait_for(|routes| routes.ipv6.is_none()),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         assert!(conn.close_reason().is_none());
         assert!(
             handler.prepare_conn(&sess, resolver).await.is_err(),

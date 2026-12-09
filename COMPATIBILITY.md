@@ -80,10 +80,11 @@ set, omitting `tun.auto-detect-interface` selects the outbound interface during
 setup. Setting it to `false` disables fallback interface detection.
 
 On Windows, set `tun.auto-detect-interface: true` to follow the current default
-route for new connections. ClashRS caches the IPv4 and IPv6 default interfaces
-together for up to one second. If ClashRS starts offline, new connections
-can use the interface once a default route appears. Existing TCP streams stay
-on their original interface.
+route for new connections. Windows route and IP interface notifications update
+a shared snapshot of the IPv4 and IPv6 default interfaces, including when a
+default route first appears after offline startup. Hysteria2 checks the exit for
+its proxy server before reusing a QUIC connection. Existing streams keep their
+original connection when the exit changes.
 
 On macOS, ClashRS also follows network changes while the TUN runs, such as
 waking from sleep or joining another Wi-Fi network. It selects the outbound

@@ -4,6 +4,7 @@ use crate::app::net::{OutboundBinding, OutboundInterface, SocketMark};
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
+    borrow::Cow,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use tracing::{debug, error, instrument, trace};
 /// Freeze the binding once, before choosing a socket family and setting its
 /// options.
 pub(crate) enum SocketBinding<'a> {
-    Fixed(&'a OutboundInterface),
+    Fixed(Cow<'a, OutboundInterface>),
     #[cfg(windows)]
     Default(std::sync::Arc<crate::app::net::DefaultRoutes>),
 }
@@ -24,16 +25,36 @@ pub(crate) enum SocketBinding<'a> {
 impl<'a> From<&'a OutboundBinding> for SocketBinding<'a> {
     fn from(binding: &'a OutboundBinding) -> Self {
         match binding {
-            OutboundBinding::Fixed(iface) => Self::Fixed(iface),
+            OutboundBinding::Fixed(iface) => Self::Fixed(Cow::Borrowed(iface)),
             #[cfg(windows)]
-            OutboundBinding::FollowDefaultRoute => {
-                Self::Default(crate::app::net::DefaultRoutes::current())
+            OutboundBinding::FollowDefaultRoute(rx) => {
+                Self::Default(rx.borrow().clone())
             }
         }
     }
 }
 
 impl SocketBinding<'_> {
+    pub(crate) fn into_owned(self) -> SocketBinding<'static> {
+        match self {
+            Self::Fixed(iface) => {
+                SocketBinding::Fixed(Cow::Owned(iface.into_owned()))
+            }
+            #[cfg(windows)]
+            Self::Default(routes) => SocketBinding::Default(routes),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn interface_index(&self, peer: SocketAddr) -> io::Result<u32> {
+        match self {
+            Self::Fixed(iface) => Ok(iface.index),
+            Self::Default(routes) => {
+                Ok(routes.interface(socket2::Domain::for_address(peer))?.index)
+            }
+        }
+    }
+
     fn bind(
         &self,
         socket: &socket2::Socket,
@@ -324,7 +345,7 @@ pub fn new_udp_socket_blocking(
 ) -> std::io::Result<std::net::UdpSocket> {
     udp_socket_with_binding(
         src,
-        iface.map(SocketBinding::from),
+        iface.map(SocketBinding::from).as_ref(),
         so_mark,
         family_hint,
     )
@@ -332,7 +353,7 @@ pub fn new_udp_socket_blocking(
 
 pub(crate) fn udp_socket_with_binding(
     src: Option<SocketAddr>,
-    binding: Option<SocketBinding<'_>>,
+    binding: Option<&SocketBinding<'_>>,
     so_mark: Option<SocketMark>,
     family_hint: Option<SocketAddr>,
 ) -> io::Result<std::net::UdpSocket> {
@@ -342,7 +363,7 @@ pub(crate) fn udp_socket_with_binding(
     // - Respect the source family on Windows and Android, or an IPv6 source.
     // - Consult the outbound interface when the family is still unknown.
     // - Otherwise, default to IPv4.
-    let (socket, family) = match (family_hint, src, binding.as_ref()) {
+    let (socket, family) = match (family_hint, src, binding) {
         (Some(family_hint), ..) => {
             let domain = socket2::Domain::for_address(family_hint);
             (
@@ -377,9 +398,8 @@ pub(crate) fn udp_socket_with_binding(
     // Android handles interface routing. Binding to an interface would
     // also prevent reaching loopback destinations on other platforms.
     let dst_is_loopback = family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
-    let bind_iface = binding
-        .as_ref()
-        .filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
+    let bind_iface =
+        binding.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
     if let Some(iface) = bind_iface {
         iface.bind(&socket, family).inspect_err(|error| {
             error!("failed to bind socket to interface: {error}");

@@ -4,7 +4,9 @@ mod socket_mark;
 mod windows_route;
 pub use socket_mark::SocketMark;
 #[cfg(windows)]
-pub(crate) use windows_route::DefaultRoutes;
+pub use windows_route::DefaultRoutes;
+#[cfg(windows)]
+pub type DefaultRouteReceiver = tokio::sync::watch::Receiver<Arc<DefaultRoutes>>;
 #[cfg(all(windows, feature = "tun"))]
 pub(crate) use windows_route::ReceivingTun;
 
@@ -34,7 +36,7 @@ pub enum InterfaceSelection {
     Detect,
     /// Resolve the default route again for each new flow.
     #[cfg(windows)]
-    FollowDefaultRoute,
+    FollowDefaultRoute(DefaultRouteReceiver),
     Disabled,
 }
 
@@ -46,7 +48,9 @@ impl InterfaceSelection {
             }
             Self::Detect => get_outbound_interface().map(OutboundBinding::Fixed),
             #[cfg(windows)]
-            Self::FollowDefaultRoute => Some(OutboundBinding::FollowDefaultRoute),
+            Self::FollowDefaultRoute(rx) => {
+                Some(OutboundBinding::FollowDefaultRoute(rx.clone()))
+            }
             Self::Disabled => None,
         }
     }
@@ -83,7 +87,7 @@ pub(crate) async fn set_net_config(
 pub enum OutboundBinding {
     #[cfg(windows)]
     #[serde(rename = "follow-default-route")]
-    FollowDefaultRoute,
+    FollowDefaultRoute(#[serde(skip)] DefaultRouteReceiver),
     #[serde(untagged)]
     Fixed(OutboundInterface),
 }
@@ -95,13 +99,13 @@ impl OutboundBinding {
         match self {
             Self::Fixed(iface) => Some(iface),
             #[cfg(windows)]
-            Self::FollowDefaultRoute => None,
+            Self::FollowDefaultRoute(_) => None,
         }
     }
 }
 
 /// Represents a parsed outbound interface for use in runtime.
-#[derive(Default, Serialize, Debug, Clone)]
+#[derive(Default, Serialize, Debug, Clone, PartialEq)]
 pub struct OutboundInterface {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,

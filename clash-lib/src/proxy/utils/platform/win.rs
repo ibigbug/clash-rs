@@ -143,8 +143,9 @@ mod tests {
     }
 
     fn check_socket_bindings([v4, v6]: [Option<u32>; 2]) -> anyhow::Result<()> {
-        let auto = crate::app::net::OutboundBinding::FollowDefaultRoute;
-        let routes = crate::app::net::DefaultRoutes::current();
+        let rx = crate::app::net::DefaultRoutes::watch(Default::default())?;
+        let routes = rx.borrow().clone();
+        let auto = crate::app::net::OutboundBinding::FollowDefaultRoute(rx);
         for (domain, expected, level, option) in [
             (Domain::IPV4, v4, IPPROTO_IP.0, IP_UNICAST_IF),
             (Domain::IPV6, v6, IPPROTO_IPV6.0, IPV6_UNICAST_IF),

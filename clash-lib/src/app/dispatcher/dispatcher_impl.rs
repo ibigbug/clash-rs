@@ -979,9 +979,9 @@ impl UdpSessionHandlers {
             #[cfg(windows)]
             binding: _iface.map(|binding| match binding {
                 OutboundBinding::Fixed(iface) => UdpBinding::Fixed(iface.index),
-                OutboundBinding::FollowDefaultRoute => UdpBinding::DefaultRoutes(
-                    crate::app::net::DefaultRoutes::current().generations,
-                ),
+                OutboundBinding::FollowDefaultRoute(rx) => {
+                    UdpBinding::DefaultRoutes(rx.borrow().generations)
+                }
             }),
         }
     }
@@ -1104,8 +1104,9 @@ mod tests {
     #[ignore = "changes the default route; run in an IPv4-only Windows guest"]
     async fn direct_udp_refreshes_after_ipv6_appears() -> std::io::Result<()> {
         use crate::app::net::DefaultRoutes;
-        let auto = OutboundBinding::FollowDefaultRoute;
-        let initial = DefaultRoutes::current();
+        let mut rx = DefaultRoutes::watch(Default::default())?;
+        let auto = OutboundBinding::FollowDefaultRoute(rx.clone());
+        let initial = rx.borrow().clone();
         let v4 = initial.ipv4.as_ref().unwrap();
         assert!(initial.ipv6.is_none());
         let handler = outbound("DIRECT");
@@ -1117,7 +1118,15 @@ mod tests {
         let before = route();
         assert!(socket_addr()?.is_ipv4());
         let added = crate::app::net::temporary_ipv6_default_route(v4.index);
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rx.wait_for(|routes| routes.ipv6.is_some()),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         let dual_stack = route();
         assert!(socket_addr()?.is_ipv6());
         assert!(
@@ -1125,7 +1134,15 @@ mod tests {
             "cached UDP sender survived a default route change"
         );
         drop(added);
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rx.wait_for(|routes| routes.ipv6.is_none()),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         let after = route();
         assert!(socket_addr()?.is_ipv4());
         assert!(!dual_stack.matches(&after));

@@ -642,6 +642,8 @@ const SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 pub struct RuntimeComponents {
+    #[cfg(windows)]
+    _network_tasks: tokio_util::sync::DropGuard,
     geo_databases: GeoDatabases,
     geo_client: HttpClient,
     pub cache_store: profile::ThreadSafeCacheFile,
@@ -720,7 +722,10 @@ impl RuntimeComponents {
     }
 }
 
-fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection> {
+fn tun_interface_selection(
+    config: &InternalConfig,
+    _stop: &tokio_util::sync::CancellationToken,
+) -> Result<InterfaceSelection> {
     Ok(match &config.general.interface {
         Some(interface) if cfg!(target_os = "freebsd") => {
             return Err(Error::InvalidConfig(format!(
@@ -731,7 +736,9 @@ fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection
         Some(interface) => InterfaceSelection::Explicit(interface.clone()),
         #[cfg(windows)]
         None if config.tun.auto_detect_interface == Some(true) => {
-            InterfaceSelection::FollowDefaultRoute
+            InterfaceSelection::FollowDefaultRoute(
+                crate::app::net::DefaultRoutes::watch(_stop.clone())?,
+            )
         }
         None if config.tun.auto_detect_interface == Some(false) => {
             InterfaceSelection::Disabled
@@ -759,7 +766,10 @@ fn resolve_interface_selection(
 fn tun_outbound_interface(
     config: &InternalConfig,
 ) -> Result<Option<OutboundBinding>> {
-    resolve_interface_selection(&tun_interface_selection(config)?)
+    resolve_interface_selection(&tun_interface_selection(
+        config,
+        &Default::default(),
+    )?)
 }
 
 async fn create_components(
@@ -768,8 +778,9 @@ async fn create_components(
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
+    let cancellation_token = tokio_util::sync::CancellationToken::new();
     let (selection, default_interface, tun_mark) = if config.tun.enable {
-        let selection = tun_interface_selection(&config)?;
+        let selection = tun_interface_selection(&config, &cancellation_token)?;
         let interface = resolve_interface_selection(&selection)?;
         (selection, interface, config.tun.so_mark)
     } else {
@@ -779,8 +790,6 @@ async fn create_components(
     let _ = selection;
     let default_interface: SharedOutboundInterface =
         Arc::new(tokio::sync::RwLock::new(default_interface));
-
-    let cancellation_token = tokio_util::sync::CancellationToken::new();
 
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
@@ -1013,6 +1022,8 @@ async fn create_components(
 
     info!("all components initialized");
     Ok(RuntimeComponents {
+        #[cfg(windows)]
+        _network_tasks: cancellation_token.drop_guard(),
         default_interface,
         tun_mark,
         geo_databases,
@@ -1272,8 +1283,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tun_outbound_interface_detection_respects_profile() {
+    #[tokio::test]
+    async fn tun_outbound_interface_detection_respects_profile() {
         let selected = |yaml: &str| {
             let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
             super::tun_outbound_interface(&config)
@@ -1290,7 +1301,7 @@ mod tests {
         #[cfg(windows)]
         assert!(matches!(
             enabled,
-            Some(crate::app::net::OutboundBinding::FollowDefaultRoute)
+            Some(crate::app::net::OutboundBinding::FollowDefaultRoute(_))
         ));
         #[cfg(not(windows))]
         assert_eq!(enabled.map(|i| i.fixed().unwrap().index), detected);
