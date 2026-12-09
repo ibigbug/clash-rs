@@ -99,10 +99,8 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     if let Some(tun) = &mut c.tun {
         set_fake_ip_gateway(tun, &dns)?;
     }
-    let tun = tun::convert(c.tun.take(), dns.fake_ip_range.0)?;
-    if tun.enable && tun.gateway.prefix_len() < 31 {
-        dns.tun_broadcast = Some(tun.gateway.broadcast());
-    }
+    let tun = tun::convert(c.tun.take(), c.ipv6, &dns)?;
+    dns.reserve_tun_addresses(&tun)?;
     config::Config {
         general: general::convert(&c)?,
         dns,

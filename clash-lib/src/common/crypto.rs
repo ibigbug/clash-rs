@@ -1,6 +1,7 @@
 use aes::cipher::KeyIvInit;
+#[cfg(test)]
 use aes_gcm::{AeadInOut as _, KeyInit};
-use anyhow::{Ok, anyhow};
+use anyhow::anyhow;
 
 /// GCM and Poly1305 authentication tag size in bytes
 const AEAD_TAG_SIZE: usize = 16;
@@ -61,75 +62,206 @@ pub fn aes_cfb_decrypt(
     }
 }
 
+/// Size of the nonce used by every AEAD in [`FastAead`].
+pub const AEAD_NONCE_SIZE: usize = 12;
+
+/// AEAD algorithms supported by [`FastAead`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AeadAlgorithm {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl AeadAlgorithm {
+    /// AES-GCM variant matching the key length (16 or 32 bytes).
+    pub fn aes_gcm_for_key(key: &[u8]) -> anyhow::Result<Self> {
+        match key.len() {
+            16 => Ok(Self::Aes128Gcm),
+            32 => Ok(Self::Aes256Gcm),
+            n => Err(anyhow!("Illegal key size {n}")),
+        }
+    }
+}
+
+use aws_lc_rs::aead as native_aead;
+
+/// AEAD backed by aws-lc-rs. It ships assembly implementations whose
+/// speed does not depend on the crate's opt-level, unlike the
+/// RustCrypto crates which are an order of magnitude slower at opt-level
+/// "z" (used for release builds).
+pub struct NativeAead(native_aead::LessSafeKey);
+
+impl NativeAead {
+    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
+        let alg = match alg {
+            AeadAlgorithm::Aes128Gcm => &native_aead::AES_128_GCM,
+            AeadAlgorithm::Aes256Gcm => &native_aead::AES_256_GCM,
+            AeadAlgorithm::ChaCha20Poly1305 => &native_aead::CHACHA20_POLY1305,
+        };
+        let key = native_aead::UnboundKey::new(alg, key)
+            .map_err(|_| anyhow!("Illegal key size {}", key.len()))?;
+        Ok(Self(native_aead::LessSafeKey::new(key)))
+    }
+
+    /// Encrypts `buf[..len - 16]` in place and writes the tag into the last
+    /// 16 bytes of `buf`.
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8; AEAD_NONCE_SIZE],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<(), aes_gcm::Error> {
+        let tag_pos = buf.len().checked_sub(AEAD_TAG_SIZE).ok_or(aes_gcm::Error)?;
+        let (msg, tag) = buf.split_at_mut(tag_pos);
+        let t = self
+            .0
+            .seal_in_place_separate_tag(
+                native_aead::Nonce::assume_unique_for_key(*nonce),
+                native_aead::Aad::from(aad),
+                msg,
+            )
+            .map_err(|_| aes_gcm::Error)?;
+        tag.copy_from_slice(t.as_ref());
+        Ok(())
+    }
+
+    /// Decrypts `buf` (ciphertext followed by the 16-byte tag) in place and
+    /// returns the plaintext length; the plaintext is `buf[..len]`.
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; AEAD_NONCE_SIZE],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<usize, aes_gcm::Error> {
+        if buf.len() < AEAD_TAG_SIZE {
+            return Err(aes_gcm::Error);
+        }
+        self.0
+            .open_in_place(
+                native_aead::Nonce::assume_unique_for_key(*nonce),
+                native_aead::Aad::from(aad),
+                buf,
+            )
+            .map(|p| p.len())
+            .map_err(|_| aes_gcm::Error)
+    }
+}
+
+/// Pure-Rust AEAD, used in tests as the reference for wire compatibility.
+#[cfg(test)]
+pub enum RustCryptoAead {
+    Aes128Gcm(Box<aes_gcm::Aes128Gcm>),
+    Aes256Gcm(Box<aes_gcm::Aes256Gcm>),
+    ChaCha20Poly1305(Box<chacha20poly1305::ChaCha20Poly1305>),
+}
+
+#[cfg(test)]
+impl RustCryptoAead {
+    pub fn new(alg: AeadAlgorithm, key: &[u8]) -> anyhow::Result<Self> {
+        let expected = match alg {
+            AeadAlgorithm::Aes128Gcm => 16,
+            _ => 32,
+        };
+        if key.len() != expected {
+            return Err(anyhow!("Illegal key size {}", key.len()));
+        }
+        Ok(match alg {
+            AeadAlgorithm::Aes128Gcm => {
+                Self::Aes128Gcm(Box::new(aes_gcm::Aes128Gcm::new_with_slice(key)))
+            }
+            AeadAlgorithm::Aes256Gcm => {
+                Self::Aes256Gcm(Box::new(aes_gcm::Aes256Gcm::new_with_slice(key)))
+            }
+            AeadAlgorithm::ChaCha20Poly1305 => Self::ChaCha20Poly1305(Box::new(
+                chacha20poly1305::ChaCha20Poly1305::new_with_slice(key),
+            )),
+        })
+    }
+
+    /// See [`NativeAead::seal_in_place`].
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8; AEAD_NONCE_SIZE],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<(), aes_gcm::Error> {
+        if buf.len() < AEAD_TAG_SIZE {
+            return Err(aes_gcm::Error);
+        }
+        match self {
+            Self::Aes128Gcm(c) => c.encrypt_in_place_with_slice(nonce, aad, buf),
+            Self::Aes256Gcm(c) => c.encrypt_in_place_with_slice(nonce, aad, buf),
+            Self::ChaCha20Poly1305(c) => {
+                c.encrypt_in_place_with_slice(nonce, aad, buf)
+            }
+        }
+        Ok(())
+    }
+
+    /// See [`NativeAead::open_in_place`].
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; AEAD_NONCE_SIZE],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<usize, aes_gcm::Error> {
+        match self {
+            Self::Aes128Gcm(c) => c.decrypt_in_place_with_slice(nonce, aad, buf)?,
+            Self::Aes256Gcm(c) => c.decrypt_in_place_with_slice(nonce, aad, buf)?,
+            Self::ChaCha20Poly1305(c) => {
+                c.decrypt_in_place_with_slice(nonce, aad, buf)?
+            }
+        }
+        Ok(buf.len() - AEAD_TAG_SIZE)
+    }
+}
+
+/// The AEAD implementation used on the data path.
+pub type FastAead = NativeAead;
+
+fn nonce_array(nonce: &[u8]) -> anyhow::Result<&[u8; AEAD_NONCE_SIZE]> {
+    nonce
+        .try_into()
+        .map_err(|_| anyhow!("invalid nonce length {}", nonce.len()))
+}
+
 pub fn aes_gcm_encrypt(
     key: &[u8],
     nonce: &[u8],
     plaintext: &[u8],
     associated_data: Option<&[u8]>,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut buffer = Vec::with_capacity(plaintext.len() + 16);
-    buffer.append(&mut plaintext.to_vec());
-    match key.len() {
-        16 => {
-            let cipher = aes_gcm::Aes128Gcm::new_from_slice(key)?;
-            let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes128Gcm>::try_from(nonce)
-                .expect("invalid nonce length");
-            cipher.encrypt_in_place(
-                &nonce,
-                associated_data.unwrap_or_default(),
-                &mut buffer,
-            )?;
-        }
-        32 => {
-            let cipher = aes_gcm::Aes256Gcm::new_from_slice(key)?;
-            let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes256Gcm>::try_from(nonce)
-                .expect("invalid nonce length");
-            cipher.encrypt_in_place(
-                &nonce,
-                associated_data.unwrap_or_default(),
-                &mut buffer,
-            )?;
-        }
-        _ => return Err(anyhow!("Illegal key size {}", key.len())),
-    }
+    let cipher = FastAead::new(AeadAlgorithm::aes_gcm_for_key(key)?, key)?;
+    let mut buffer = Vec::with_capacity(plaintext.len() + AEAD_TAG_SIZE);
+    buffer.extend_from_slice(plaintext);
+    buffer.resize(plaintext.len() + AEAD_TAG_SIZE, 0);
+    cipher.seal_in_place(
+        nonce_array(nonce)?,
+        associated_data.unwrap_or_default(),
+        &mut buffer,
+    )?;
     Ok(buffer)
 }
 
-/// TODO
 pub fn aes_gcm_decrypt(
     key: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
     associated_data: Option<&[u8]>,
 ) -> anyhow::Result<Vec<u8>> {
+    let cipher = FastAead::new(AeadAlgorithm::aes_gcm_for_key(key)?, key)?;
     let mut buffer = ciphertext.to_vec();
-    match key.len() {
-        16 => {
-            let cipher = aes_gcm::Aes128Gcm::new_from_slice(key)?;
-            let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes128Gcm>::try_from(nonce)
-                .expect("invalid nonce length");
-            cipher.decrypt_in_place(
-                &nonce,
-                associated_data.unwrap_or_default(),
-                &mut buffer,
-            )?;
-        }
-        32 => {
-            let cipher = aes_gcm::Aes256Gcm::new_from_slice(key)?;
-            let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes256Gcm>::try_from(nonce)
-                .expect("invalid nonce length");
-            cipher.decrypt_in_place(
-                &nonce,
-                associated_data.unwrap_or_default(),
-                &mut buffer,
-            )?;
-        }
-        _ => return Err(anyhow!("Illegal key size {}", key.len())),
-    }
-    buffer.shrink_to_fit();
+    let n = cipher.open_in_place(
+        nonce_array(nonce)?,
+        associated_data.unwrap_or_default(),
+        &mut buffer,
+    )?;
+    buffer.truncate(n);
     Ok(buffer)
 }
 
+#[cfg(test)]
 pub trait AeadCipherHelper {
     fn new_with_slice(key: &[u8]) -> Self;
     /// it's up to the caller to ensure that the buffer is large enough
@@ -149,6 +281,7 @@ pub trait AeadCipherHelper {
     ) -> Result<(), aes_gcm::Error>;
 }
 
+#[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
         aes_gcm::Aes128Gcm::new_from_slice(key).expect("invalid key length")
@@ -191,6 +324,7 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     }
 }
 
+#[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
         aes_gcm::Aes256Gcm::new_from_slice(key).expect("invalid key length")
@@ -233,6 +367,7 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     }
 }
 
+#[cfg(test)]
 impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
     fn new_with_slice(key: &[u8]) -> Self {
         use chacha20poly1305::KeyInit as _;

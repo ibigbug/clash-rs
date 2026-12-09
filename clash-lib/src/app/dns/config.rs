@@ -117,7 +117,7 @@ pub struct Config {
     pub default_nameserver: Vec<NameServer>,
     pub proxy_server_nameserver: Option<Vec<NameServer>>,
     pub fake_ip_range: FakeIpRange<Ipv4Net>,
-    pub tun_broadcast: Option<std::net::Ipv4Addr>,
+    pub(crate) tun_reserved_ips: Vec<IpAddr>,
     pub fake_ip_range6: FakeIpRange<Ipv6Net>,
     pub fake_ip_filter: Vec<String>,
     pub store_fake_ip: bool,
@@ -130,6 +130,53 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn reserve_tun_addresses(
+        &mut self,
+        tun: &crate::config::config::TunConfig,
+    ) -> Result<(), Error> {
+        use crate::config::{
+            config::{TunDnsHijack, tun_dns_servers},
+            def::TunDnsMode,
+        };
+        if !tun.enable {
+            return Ok(());
+        }
+        if tun.gateway.prefix_len() < 31 {
+            self.tun_reserved_ips.push(tun.gateway.broadcast().into());
+        }
+        if matches!(tun.dns_interception, TunDnsHijack::Destinations(_))
+            || matches!(tun.dns_mode, Some(TunDnsMode::Native | TunDnsMode::Hijack))
+        {
+            self.tun_reserved_ips
+                .extend(tun_dns_servers(tun.gateway, tun.gateway_v6));
+        }
+        if self.enable
+            && matches!(self.enhance_mode, crate::config::def::DNSMode::FakeIp)
+        {
+            for net in [
+                self.fake_ip_range.0.map(ipnet::IpNet::V4),
+                self.fake_ip_range6
+                    .0
+                    .filter(|_| self.ipv6)
+                    .map(ipnet::IpNet::V6),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if super::fakeip::Pool::available_leases(net, &self.tun_reserved_ips)
+                    .next()
+                    .is_none()
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "TUN reservations leave no addresses available for fake IP \
+                         leases in {net}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn parse_nameserver(servers: &[String]) -> Result<Vec<NameServer>, Error> {
         let mut nameservers = vec![];
 
@@ -357,14 +404,9 @@ impl TryFrom<&crate::config::def::Config> for Config {
         // Shared TUN profiles can enable DNS with only bootstrap servers.
         let use_default_upstream = dc.enable
             && dc.nameserver.is_empty()
-            && c.tun.as_ref().is_some_and(|tun| {
-                tun.enable
-                    && (tun.stack.is_some()
-                        || tun.auto_detect_interface.is_some()
-                        || tun.auto_route.is_some()
-                        || !tun.route_address.is_empty()
-                        || !tun.route_exclude_address.is_empty())
-            });
+            && c.tun
+                .as_ref()
+                .is_some_and(|tun| tun.enable && tun.uses_shared_profile_defaults());
         let upstream = if use_default_upstream {
             &dc.default_nameserver
         } else {
@@ -540,7 +582,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             default_nameserver,
             proxy_server_nameserver,
             fake_ip_range,
-            tun_broadcast: None,
+            tun_reserved_ips: Vec::new(),
             fake_ip_range6,
             fake_ip_filter: dc.fake_ip_filter.clone(),
             store_fake_ip: c.profile.store_fake_ip,

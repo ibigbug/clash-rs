@@ -46,6 +46,17 @@ impl Default for DnsHijack {
     }
 }
 
+/// Adapter DNS mode. An empty string selects the automatic mode.
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunDnsMode {
+    #[serde(rename = "")]
+    Auto,
+    Disabled,
+    Native,
+    Hijack,
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TunStack {
@@ -61,6 +72,9 @@ pub struct TunConfig {
     /// Enable the TUN device. Defaults to false.
     #[serde(default)]
     pub enable: bool,
+    /// An omitted DNS mode is automatic for shared profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<TunDnsMode>,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,8 +122,22 @@ pub struct TunConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_detect_interface: Option<bool>,
     /// True hijacks UDP port 53. A list matches TCP and UDP destinations.
-    #[serde(default)]
-    pub dns_hijack: DnsHijack,
+    /// Shared profiles default to `any:53` when this is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_hijack: Option<DnsHijack>,
+}
+
+impl TunConfig {
+    /// Stack, adapter DNS, or automatic routing options select the shared
+    /// profile defaults for DNS and the IPv6 gateway.
+    pub(crate) fn uses_shared_profile_defaults(&self) -> bool {
+        self.stack.is_some()
+            || self.dns_mode.is_some()
+            || self.auto_detect_interface.is_some()
+            || self.auto_route.is_some()
+            || !self.route_address.is_empty()
+            || !self.route_exclude_address.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Copy, Clone, PartialEq, Eq)]

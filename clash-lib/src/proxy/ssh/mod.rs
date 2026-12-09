@@ -5,6 +5,9 @@ use std::{
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 
+/// Read buffer in front of the SSH transport.
+const SSH_READ_BUFFER: usize = 256 * 1024;
+
 mod auth;
 mod connector;
 use connector::Client;
@@ -143,6 +146,69 @@ const KEX_ALGORITHMS: &[Name] = &[
     EXTENSION_SUPPORT_AS_CLIENT,
 ];
 
+/// Cipher preference, following golang's crypto/ssh (used by mihomo): AES-GCM
+/// first when the CPU has AES instructions, ChaCha20-Poly1305 first
+/// otherwise. russh's own default always leads with ChaCha20-Poly1305, whose
+/// OpenSSH variant runs ChaCha20 and Poly1305 as separate passes and costs
+/// several times more CPU per byte than hardware AES-GCM. Every SSH channel
+/// shares one session task, so that cost caps a connection's throughput.
+/// https://github.com/golang/crypto/blob/9290511cd23ab9813a307b7f2615325e3ca98902/ssh/common.go#L37
+fn cipher_preference() -> &'static [russh::cipher::Name] {
+    use russh::cipher::{
+        AES_128_CTR, AES_128_GCM, AES_192_CTR, AES_256_CTR, AES_256_GCM,
+        CHACHA20_POLY1305,
+    };
+    // russh negotiates one cipher and uses it for both directions, so a
+    // server whose server-to-client list lacks the chosen cipher fails the
+    // handshake. AES-256-GCM comes before AES-128-GCM so that a server with
+    // only AES-256-GCM server-to-client still works, as with russh's
+    // defaults. A server with only ChaCha20-Poly1305 server-to-client would
+    // need it first; servers normally offer the same list both ways, and
+    // leading with AES is what makes hardware AES-GCM the usual choice.
+    const AES_FIRST: &[russh::cipher::Name] = &[
+        AES_256_GCM,
+        AES_128_GCM,
+        CHACHA20_POLY1305,
+        AES_128_CTR,
+        AES_192_CTR,
+        AES_256_CTR,
+    ];
+    const CHACHA_FIRST: &[russh::cipher::Name] = &[
+        CHACHA20_POLY1305,
+        AES_256_GCM,
+        AES_128_GCM,
+        AES_128_CTR,
+        AES_192_CTR,
+        AES_256_CTR,
+    ];
+    if has_hardware_aes() {
+        AES_FIRST
+    } else {
+        CHACHA_FIRST
+    }
+}
+
+fn has_hardware_aes() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
+    {
+        false
+    }
+}
+
 #[async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
@@ -214,6 +280,7 @@ impl OutboundHandler for Handler {
             preferred: Preferred {
                 kex,
                 key,
+                cipher: Cow::Borrowed(cipher_preference()),
                 ..Default::default()
             },
             ..<_>::default()
@@ -230,6 +297,10 @@ impl OutboundHandler for Handler {
         });
         let sh = connector::Client { server_public_key };
 
+        // russh reads each packet's length and body with separate unbuffered
+        // reads; buffer them so a 32 KiB packet costs well under one syscall.
+        // BufReader passes writes straight through.
+        let stream = tokio::io::BufReader::with_capacity(SSH_READ_BUFFER, stream);
         let mut session = client::connect_stream(config, stream, sh)
             .await
             .map_err(io::Error::other)?;

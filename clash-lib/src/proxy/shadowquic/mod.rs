@@ -528,8 +528,6 @@ mod connection_tests {
 
     async fn server_on(bind_addr: SocketAddr) -> (ShadowQuicServer, HandlerOptions) {
         crate::setup_default_crypto_provider();
-        #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
-        let _ = rustls_jls::crypto::aws_lc_rs::default_provider().install_default();
         let user = config::AuthUser {
             username: "test".into(),
             password: uuid::Uuid::new_v4().to_string(),

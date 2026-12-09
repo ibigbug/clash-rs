@@ -208,6 +208,10 @@ mod desktop {
             info!("tun device {} already exists, using it.", name);
             match builder(cfg, dev, false).build_async() {
                 Ok(device) => {
+                    // Adapters left by a previous process keep their own DNS
+                    // settings, so a profile that manages them updates them.
+                    #[cfg(windows)]
+                    crate::proxy::tun::routes::configure_existing_dns(cfg, name)?;
                     info!("skipping route setup for existing tun {}", name);
                     return Ok((device, false));
                 }

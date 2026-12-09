@@ -332,25 +332,26 @@ impl EnhancedResolver {
                         } else {
                             Box::new(InMemStore::new(1000))
                         };
-                        let pool = Pool::new(net, cache);
-                        RwLock::new(match cfg.tun_broadcast {
-                            Some(ip) => pool.with_tun_broadcast(ip),
-                            None => pool,
-                        })
+                        Pool::new(net, cache)
+                            .with_reserved(&cfg.tun_reserved_ips)
+                            .map(RwLock::new)
                     };
                     let mut skipped = trie::StringTrie::new();
                     for host in &cfg.fake_ip_filter {
                         skipped.insert(&normalize_domain(host), Arc::new(true));
                     }
                     Some(FakeDns {
-                        ipv4: cfg.fake_ip_range.0.map(|net| build_pool(net.into())),
+                        ipv4: cfg
+                            .fake_ip_range
+                            .0
+                            .and_then(|net| build_pool(net.into())),
                         // The TUN may have no IPv6 address if IPv6 is only
                         // enabled at runtime.
                         ipv6: cfg
                             .fake_ip_range6
                             .0
                             .filter(|_| cfg.ipv6)
-                            .map(|net| build_pool(net.into())),
+                            .and_then(|net| build_pool(net.into())),
                         skipped_hostnames: skipped,
                     })
                 }

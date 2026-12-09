@@ -57,18 +57,50 @@ use crate::config::internal::config::TunConfig;
 
 use crate::app::net::get_interface_by_name;
 
+fn tun_interface(
+    tun_name: &str,
+) -> std::io::Result<crate::app::net::OutboundInterface> {
+    get_interface_by_name(tun_name).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("tun interface {} not found", tun_name),
+        )
+    })
+}
+
+/// Windows: an adapter that already existed keeps its own DNS settings, so a
+/// profile that manages them has to configure it without touching routes.
+#[cfg(windows)]
+pub(super) fn configure_existing_dns(
+    cfg: &TunConfig,
+    name: &str,
+) -> std::io::Result<()> {
+    if cfg.dns_mode.is_some() {
+        let iface = tun_interface(name)?;
+        if windows::existing_dns_is_reachable(cfg, |ip| {
+            windows::routes_to_interface(ip, iface.index)
+        }) {
+            windows::configure_dns(cfg, &iface)?;
+        } else {
+            warn!(
+                "keeping DNS on existing TUN {name}: configured DNS servers are \
+                 not routed through the adapter"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
-    if cfg.route_all || !cfg.routes.is_empty() {
+    if cfg.route_all
+        || !cfg.routes.is_empty()
+        || (cfg!(windows) && cfg.dns_mode.is_some())
+    {
         #[cfg(target_os = "linux")]
         linux::check_ip_command_installed()?;
 
-        let tun_iface = get_interface_by_name(tun_name).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("tun interface {} not found", tun_name),
-            )
-        })?;
+        let tun_iface = tun_interface(tun_name)?;
 
         if cfg.route_all {
             warn!(
@@ -140,11 +172,7 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
         }
 
         #[cfg(windows)]
-        if let Some(server) = windows::adapter_dns_server(cfg, tun_iface.index)
-            && let Err(e) = windows::set_dns_v4(&tun_iface, &[server])
-        {
-            tracing::error!("failed to set TUN DNS server: {e}");
-        }
+        windows::configure_dns(cfg, &tun_iface)?;
     }
 
     Ok(())

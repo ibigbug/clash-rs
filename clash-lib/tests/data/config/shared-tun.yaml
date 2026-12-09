@@ -1,0 +1,15 @@
+# Example shared Windows TUN profile with automatic adapter DNS.
+ipv6: true
+dns:
+  enable: true
+  nameserver: [1.1.1.1]
+tun:
+  enable: true
+  stack: mips
+  device: utun1989
+  auto-route: true
+  route-exclude-address: []
+  auto-detect-interface: true
+  dns-hijack: ['any:53']
+  dns-mode: ''
+  mtu: 1500

@@ -48,12 +48,14 @@ const STREAM_ID: u32 = 1;
 /// newline), matching how anytls-go serialises a single-entry scheme.
 const CLIENT_PADDING_SCHEME_MD5: &str = "47edb1f4ed8a99480bf416d178311f10";
 
-/// Default duplex buffer size (16KB). Can be overridden via
+/// Default duplex buffer size (256KB). Can be overridden via
 /// `experimental.anytls-duplex-buffer-size` in config.
-pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 16 * 1024;
-/// Default relay buffer size (4KB). Can be overridden via
+pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 256 * 1024;
+/// Default relay buffer size (32KB). Can be overridden via
 /// `experimental.anytls-relay-buffer-size` in config.
-pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 4 * 1024;
+pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 32 * 1024;
+/// AnyTLS frame header: command (1), stream id (4), length (2).
+const FRAME_HEADER_LEN: usize = 7;
 
 /// Global buffer size configuration. Uses AtomicUsize so it can be
 /// updated on config reload (unlike OnceLock which is set-once).
@@ -197,12 +199,14 @@ impl Handler {
         let cancel_b = cancel;
 
         tokio::spawn(async move {
-            let mut buf = vec![0u8; relay_buffer_size()];
+            // The frame header goes in front of the payload so each frame is
+            // written from this buffer without an extra copy or allocation.
+            let mut buf = vec![0u8; FRAME_HEADER_LEN + relay_buffer_size()];
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_a.cancelled() => break,
-                    result = relay_read.read(&mut buf) => {
+                    result = relay_read.read(&mut buf[FRAME_HEADER_LEN..]) => {
                         let n = match result {
                             Ok(n) => n,
                             Err(err) => {
@@ -226,13 +230,12 @@ impl Handler {
                             break;
                         }
 
-                        if let Err(err) = Self::write_frame(
-                            &mut remote_write,
-                            CMD_PSH,
-                            STREAM_ID,
-                            &buf[..n],
-                        )
-                        .await
+                        buf[0] = CMD_PSH;
+                        buf[1..5].copy_from_slice(&STREAM_ID.to_be_bytes());
+                        // n <= relay_buffer_size() <= u16::MAX
+                        buf[5..7].copy_from_slice(&(n as u16).to_be_bytes());
+                        if let Err(err) =
+                            remote_write.write_all(&buf[..FRAME_HEADER_LEN + n]).await
                         {
                             debug!("anytls {} send PSH failed: {}", name_a, err);
                             cancel_a.cancel();

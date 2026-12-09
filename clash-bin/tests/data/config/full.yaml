@@ -250,6 +250,11 @@ tun:
   route-table: 2468                 # Policy routing table (Linux only)
 
   # Intercept DNS queries and redirect them to the Clash DNS server.
+  # With DNS enabled, shared TUN profiles default to any:53 (TCP and UDP).
+  # With DNS disabled, shared profiles forward queries through the TUN.
+  # On Windows, dns-mode sets adapter DNS: '' selects automatically, native
+  # and hijack use addresses inside the TUN subnet, and disabled clears DNS.
+  # dns-mode: ''
   # true hijacks UDP/53, false disables hijacking.
   # A list matches TCP and UDP DNS destinations, including any:<port>.
   dns-hijack: true
