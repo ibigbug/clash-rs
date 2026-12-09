@@ -53,6 +53,8 @@ pub struct OutboundDatagramImpl {
     // real upstream IP → dst_addr of the most recent outgoing packet to that
     // IP; used in poll_next to translate src_addr back to dst_addr.
     ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
+    /// Domain → resolved IP, so packets to a domain don't each resolve it.
+    resolved: HashMap<String, (IpAddr, Instant)>,
 }
 
 impl OutboundDatagramImpl {
@@ -63,6 +65,7 @@ impl OutboundDatagramImpl {
             send: SendState::Idle,
             recv_buf: vec![0u8; 65535],
             ip_to_logical: HashMap::new(),
+            resolved: HashMap::new(),
         }
     }
 
@@ -122,9 +125,17 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                 dst: *addr,
                 pkt: item,
             },
-            SocksAddr::Domain(domain, port) => SendState::Resolving {
-                task: pin.spawn_resolve(domain.clone(), *port)?,
-                pkt: item,
+            SocksAddr::Domain(domain, port) => match pin.resolved.get(domain) {
+                Some((ip, at)) if at.elapsed() < UDP_DOMAIN_MAP_TTL => {
+                    SendState::Sending {
+                        dst: SocketAddr::new(*ip, *port),
+                        pkt: item,
+                    }
+                }
+                _ => SendState::Resolving {
+                    task: pin.spawn_resolve(domain.clone(), *port)?,
+                    pkt: item,
+                },
             },
         };
         Ok(())
@@ -156,6 +167,12 @@ impl Sink<UdpPacket> for OutboundDatagramImpl {
                             ))));
                         }
                     };
+                    if let SocksAddr::Domain(domain, _) = &pkt.dst_addr {
+                        let now = Instant::now();
+                        this.resolved
+                            .retain(|_, (_, at)| now - *at < UDP_DOMAIN_MAP_TTL);
+                        this.resolved.insert(domain.clone(), (dst.ip(), now));
+                    }
                     this.send = SendState::Sending { pkt, dst };
                 }
                 SendState::Sending { pkt, dst } => {
@@ -374,6 +391,35 @@ mod tests {
             [pkt1.src_addr, pkt2.src_addr].into_iter().collect();
         assert!(got.contains(&dst_a), "missing echo1.test src_addr");
         assert!(got.contains(&dst_b), "missing echo2.test src_addr");
+    }
+
+    #[tokio::test]
+    async fn domain_is_resolved_once_per_ttl() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve_v4()
+            .times(1)
+            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = OutboundDatagramImpl::new(udp, Arc::new(resolver));
+        let echo_port = spawn_echo_server().await;
+        let dst = SocksAddr::Domain("echo.test".to_owned(), echo_port);
+
+        for _ in 0..3 {
+            datagram
+                .send(UdpPacket {
+                    data: b"hi".to_vec(),
+                    dst_addr: dst.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
+                .await
+                .expect("timed out")
+                .expect("stream ended");
+            assert_eq!(pkt.src_addr, dst);
+        }
     }
 
     /// A packet whose domain never resolves must be dropped, not retried on
