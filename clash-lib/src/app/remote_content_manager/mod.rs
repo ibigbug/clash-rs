@@ -13,16 +13,13 @@ use crate::{
 use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{
-    FutureExt, StreamExt,
-    future::{BoxFuture, Shared},
-    stream::FuturesUnordered,
-};
+use futures::{StreamExt, stream::FuturesUnordered};
 use http_body_util::Empty;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use portable_atomic::AtomicU64;
 use serde::Serialize;
+use singleflight_async::SingleFlight;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -39,15 +36,8 @@ pub mod healthcheck;
 pub mod providers;
 
 type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
-/// Test id and result; the id lets `check` count one failure per real test.
-type SharedUrlTest = Shared<BoxFuture<'static, (u64, UrlTestResult)>>;
 type UrlTestKey = (String, String, Duration);
-
-struct UrlTest {
-    id: u64,
-    test: SharedUrlTest,
-    done_at: Option<std::time::Instant>,
-}
+type FinishedUrlTest = (std::time::Instant, u64, UrlTestResult);
 
 /// Finished tests are kept this long so automatic checks can reuse them.
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
@@ -167,7 +157,9 @@ pub struct ProxyManager {
     /// See [`ProxyManager::shutdown_token`].
     shutdown: CancellationToken,
     /// Running and recently finished URL tests, shared by key.
-    url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, UrlTest>>>,
+    /// Running tests; the id lets `check` count one failure per real test.
+    url_tests: Arc<SingleFlight<UrlTestKey, (u64, UrlTestResult)>>,
+    finished_url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
     url_test_seq: Arc<AtomicU64>,
 }
 
@@ -223,6 +215,7 @@ impl ProxyManager {
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
             shutdown: CancellationToken::new(),
             url_tests: Default::default(),
+            finished_url_tests: Default::default(),
             url_test_seq: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -999,62 +992,42 @@ impl ProxyManager {
     }
 
     /// Joins a test of the same proxy, URL and timeout that is running, or
-    /// that finished within `max_age`. The test runs in its own task, so it
-    /// isn't cut short when a caller is cancelled.
-    fn shared_url_test(
+    /// reuses one that finished within `max_age`.
+    async fn shared_url_test(
         &self,
         outbound: AnyOutboundHandler,
         url: &str,
         timeout: Option<Duration>,
         max_age: Duration,
-    ) -> SharedUrlTest {
+    ) -> (u64, UrlTestResult) {
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
         let key = (outbound.name().to_owned(), url.to_owned(), timeout);
-        let mut tests = self.url_tests.lock().expect("url_tests poisoned");
-        if let Some(t) = tests.get(&key)
-            && t.done_at.is_none_or(|at| at.elapsed() < max_age)
+        if let Some((at, id, result)) = self
+            .finished_url_tests
+            .lock()
+            .expect("finished_url_tests poisoned")
+            .get(&key)
+            && at.elapsed() < max_age
         {
-            return t.test.clone();
+            return (*id, result.clone());
         }
-        tests.retain(|_, t| {
-            t.done_at.is_none_or(|at| at.elapsed() < URL_TEST_RETENTION)
-        });
-        let id = self.url_test_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let manager = self.clone();
-        let task_key = key.clone();
-        let task = tokio::spawn(async move {
-            let result = manager
-                .run_url_test(outbound, &task_key.1, task_key.2)
-                .await
-                .map_err(|e| (e.kind(), e.to_string()));
-            if let Some(t) = manager
-                .url_tests
-                .lock()
-                .expect("url_tests poisoned")
-                .get_mut(&task_key)
-                && t.id == id
-            {
-                t.done_at = Some(std::time::Instant::now());
-            }
-            result
-        });
-        let test = async move {
-            let result = task.await.unwrap_or_else(|e| {
-                Err((std::io::ErrorKind::Other, format!("url test failed: {e}")))
-            });
-            (id, result)
-        }
-        .boxed()
-        .shared();
-        tests.insert(
-            key,
-            UrlTest {
-                id,
-                test: test.clone(),
-                done_at: None,
-            },
-        );
-        test
+        self.url_tests
+            .work(key.clone(), || async move {
+                let id = self.url_test_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let result = self
+                    .run_url_test(outbound, &key.1, key.2)
+                    .await
+                    .map_err(|e| (e.kind(), e.to_string()));
+                let mut finished = self
+                    .finished_url_tests
+                    .lock()
+                    .expect("finished_url_tests poisoned");
+                finished.retain(|_, (at, ..)| at.elapsed() < URL_TEST_RETENTION);
+                finished
+                    .insert(key, (std::time::Instant::now(), id, result.clone()));
+                (id, result)
+            })
+            .await
     }
 
     #[instrument(skip(self, outbound))]
@@ -1622,20 +1595,30 @@ mod tests {
     #[tokio::test]
     async fn overlapping_checks_count_one_failure() {
         use crate::proxy::{
-            AnyOutboundHandler,
-            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+            AnyOutboundHandler, utils::test_utils::noop::NoopResolver,
         };
 
         let manager =
             remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
-        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
-            name: "dead".into(),
-        })];
+        let mut handler = MockDummyOutboundHandler::new();
+        handler.expect_name().return_const("dead".to_owned());
+        handler
+            .expect_proto()
+            .return_const(crate::proxy::OutboundType::Direct);
+        handler.expect_connect_stream().returning(|_, _| {
+            Ok(Box::new(InstrumentedStreamWrapper::new(
+                tokio_test::io::Builder::new()
+                    .wait(Duration::from_secs(10))
+                    .build(),
+            )))
+        });
+        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(handler)];
         let url = "http://www.gstatic.com/generate_204";
+        let timeout = Some(Duration::from_millis(200));
 
         let (a, b) = tokio::join!(
-            manager.check(&dead, url, None, false),
-            manager.check(&dead, url, None, false),
+            manager.check(&dead, url, timeout, false),
+            manager.check(&dead, url, timeout, false),
         );
         assert!(a[0].is_err() && b[0].is_err());
         let state = manager.proxy_state.read().await;
