@@ -723,9 +723,8 @@ mod tests {
 
         // A process found by an earlier match is not reused.
         sess.process.set(Some("curl".into())).unwrap();
-        sess.destination =
-            crate::session::SocksAddr::Domain("other.example".to_owned(), 443);
-        assert_eq!(router.match_route(&mut sess).await.0, "MATCH");
+        assert_eq!(router.match_route(&mut sess).await.0, "B");
+        assert!(sess.process.get().is_none());
     }
 
     /// With DNS down, a connection must pay for one failed lookup, not one
