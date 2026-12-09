@@ -194,7 +194,9 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
-    if let Some(outbound) = sys::default_interface() {
+    if let Some(outbound) = sys::default_interface()
+        .filter(|iface| iface.addr_v4.is_some() || iface.addr_v6.is_some())
+    {
         trace!(
             "found the default route's outbound interface: {:?}, took: {}ms",
             outbound,

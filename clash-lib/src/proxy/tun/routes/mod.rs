@@ -113,6 +113,13 @@ fn all_traffic_routes(v6: bool, spare_unspecified: bool) -> Vec<ipnet::IpNet> {
                     .unwrap(),
             )
         }));
+        if spare_unspecified {
+            // NAT64 prefixes (RFC 6052, RFC 8215) lie in the spared ::/8.
+            routes.extend(
+                ["64:ff9b::/96", "64:ff9b:1::/48"]
+                    .map(|net| IpNet::from(net.parse::<Ipv6Net>().unwrap())),
+            );
+        }
     }
     routes
 }
@@ -178,7 +185,7 @@ mod tests {
     #[test]
     fn sparing_the_unspecified_address_covers_the_rest() {
         let routes = all_traffic_routes(true, true);
-        assert_eq!(routes.len(), 16);
+        assert_eq!(routes.len(), 18);
         for ip in ["0.0.0.0", "0.255.255.255", "::", "::1", "::ffff:1.2.3.4"] {
             assert!(!covered(&routes, ip), "{ip}");
         }
@@ -190,6 +197,8 @@ mod tests {
             "255.255.255.255",
             "100::",
             "2001:db8::1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
             "fe80::1",
             "ffff::1",
         ] {

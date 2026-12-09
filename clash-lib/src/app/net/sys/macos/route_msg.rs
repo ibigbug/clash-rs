@@ -40,8 +40,8 @@ pub(crate) fn default_route(msg: &[u8]) -> Option<DefaultRoute> {
     // `rt_msghdr`: u16 length, u8 version, u8 type, u16 index, i32 flags at
     // 8, i32 addrs at 12; the addresses follow its 92 bytes, destination
     // first.
-    const HEADER_LEN: usize = 92;
     const RTA_DST: i32 = 0x1;
+    const RTA_NETMASK: i32 = 0x4;
     const RTF_UP: i32 = 0x1;
     const RTF_HOST: i32 = 0x4;
     const RTF_IFSCOPE: i32 = 0x100_0000;
@@ -54,9 +54,15 @@ pub(crate) fn default_route(msg: &[u8]) -> Option<DefaultRoute> {
     }
     let int = |at: usize| i32::from_ne_bytes(msg[at..at + 4].try_into().unwrap());
     let (flags, addrs) = (int(8), int(12));
-    if addrs & RTA_DST == 0
-        || flags & RTF_HOST != 0
-        || !is_unspecified(&msg[HEADER_LEN..])
+    if flags & RTF_HOST != 0
+        || !sockaddr(msg, addrs, RTA_DST).is_some_and(is_unspecified)
+    {
+        return None;
+    }
+    // `0.0.0.0/1` also has the unspecified destination. A netmask is
+    // shortened to its last nonzero byte; a default route's has none.
+    if sockaddr(msg, addrs, RTA_NETMASK)
+        .is_some_and(|mask| mask.iter().skip(2).any(|&b| b != 0))
     {
         return None;
     }
@@ -74,6 +80,26 @@ pub(crate) fn primary_interface(dump: &[u8]) -> Option<u32> {
         .filter_map(default_route)
         .find(|route| !route.scoped && route.up)
         .map(|route| route.index)
+}
+
+/// The `rt_msghdr` length; its sockaddrs follow.
+const HEADER_LEN: usize = 92;
+
+/// The sockaddr for `RTA_*` bit `which`, cut to its own length. They follow
+/// the header in bit order, each padded to 4 bytes; an empty one takes 4.
+fn sockaddr(msg: &[u8], addrs: i32, which: i32) -> Option<&[u8]> {
+    let mut at = HEADER_LEN;
+    for bit in (0..8).map(|i| 1 << i) {
+        if addrs & bit == 0 {
+            continue;
+        }
+        let len = *msg.get(at)? as usize;
+        if bit == which {
+            return msg.get(at..(at + len).min(msg.len()));
+        }
+        at += if len == 0 { 4 } else { (len + 3) & !3 };
+    }
+    None
 }
 
 /// Whether the sockaddr is the IPv4 or IPv6 unspecified address. Darwin may
@@ -128,12 +154,24 @@ pub(crate) mod tests {
         msg[12..16].copy_from_slice(&0x7i32.to_ne_bytes()); // DST|GATEWAY|NETMASK
         msg.extend(dst);
         msg.extend(HOST_V4); // the gateway
+        msg.extend([0; 4]); // the netmask of a default route
         let len = msg.len() as u16;
         msg[..2].copy_from_slice(&len.to_ne_bytes());
         msg
     }
 
     const RTM_GET: u8 = 0x4;
+
+    /// `route()` with `mask` as the netmask.
+    fn masked(dst: &[u8], mask: &[u8]) -> Vec<u8> {
+        let mut msg = route(RTM_DELETE, 4, RTF_UP | RTF_GATEWAY, dst);
+        msg.truncate(msg.len() - 4);
+        msg.extend(mask);
+        msg.resize(msg.len().next_multiple_of(4), 0);
+        let len = msg.len() as u16;
+        msg[..2].copy_from_slice(&len.to_ne_bytes());
+        msg
+    }
 
     #[test]
     fn decodes_default_routes() {
@@ -169,6 +207,19 @@ pub(crate) mod tests {
         );
         // AF_LINK
         assert_eq!(default_route(&route(RTM_ADD, 4, up, &[16, 18, 0, 0])), None);
+        // 0.0.0.0/1 and ::/1, as another VPN may add them.
+        assert_eq!(
+            default_route(&masked(&DEFAULT_V4, &[5, 0, 0, 0, 0x80])),
+            None
+        );
+        let mut v6_mask = vec![9, 0, 0, 0, 0, 0, 0, 0, 0x80];
+        assert_eq!(default_route(&masked(&default_v6(), &v6_mask)), None);
+        // A netmask of zeros is a default route's, whatever its length.
+        v6_mask[8] = 0;
+        assert!(default_route(&masked(&default_v6(), &v6_mask)).is_some());
+        assert!(
+            default_route(&masked(&DEFAULT_V4, &[8, 2, 0, 0, 0, 0, 0, 0])).is_some()
+        );
         let mut old = route(RTM_ADD, 4, up, &DEFAULT_V4);
         old[2] = 4;
         assert_eq!(default_route(&old), None);

@@ -84,11 +84,14 @@ impl NetworkWatch {
 
     /// Whether `event` concerns the interface outbound traffic uses.
     async fn affects_outbound(&self, event: LinkEvent) -> bool {
-        self.iface
-            .read()
-            .await
-            .as_ref()
-            .is_none_or(|iface| iface.index == event.index)
+        // Index 0: the interface is unknown, e.g. a `route change` request.
+        event.index == 0
+            || self
+                .iface
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|iface| iface.index == event.index)
     }
 
     /// Waits for network changes and handles them, until the outbound
@@ -312,6 +315,8 @@ mod tests {
         let local = local_interface();
         let (watch, _) = watch(&local, local.clone(), 1);
         assert!(watch.affects_outbound(event(local.index)).await);
+        // Events of an unknown interface may be about it as well.
+        assert!(watch.affects_outbound(event(0)).await);
         assert_eq!(watch.refresh(true).await, Outcome::Reset);
         dns_reset_done(&watch).await;
     }
