@@ -50,7 +50,9 @@ pub fn setup_route_all(
     _: &TunConfig,
     tun_iface: &OutboundInterface,
 ) -> std::io::Result<()> {
-    for r in super::all_traffic_routes(tun_iface.addr_v6.is_some(), true) {
+    for r in super::spare_unspecified(&super::all_traffic_routes(
+        tun_iface.addr_v6.is_some(),
+    )) {
         add_route(tun_iface, &r)?;
     }
     Ok(())
