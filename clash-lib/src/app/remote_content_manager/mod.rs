@@ -36,8 +36,10 @@ pub mod healthcheck;
 pub mod providers;
 
 type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
-type UrlTestKey = (String, String, Duration);
-type FinishedUrlTest = (std::time::Instant, u64, UrlTestResult);
+/// Handler identity, proxy name, URL, timeout. The identity keeps a
+/// replacement handler with the same name from joining the old one's test.
+type UrlTestKey = (usize, String, String, Duration);
+type FinishedUrlTest = (std::time::Instant, UrlTestResult);
 
 /// Finished tests are kept this long so automatic checks can reuse them.
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
@@ -126,8 +128,6 @@ struct ProxyState {
     /// Automatic checks that included this proxy but skipped it since it was
     /// last tested. Drives the backoff together with `consecutive_failures`.
     rounds_since_test: u64,
-    /// Last test whose failure was counted in `consecutive_failures`.
-    counted_test: u64,
 }
 
 /// ProxyManager is the latency registry.
@@ -156,11 +156,8 @@ pub struct ProxyManager {
     check_semaphore: Arc<Semaphore>,
     /// See [`ProxyManager::shutdown_token`].
     shutdown: CancellationToken,
-    /// Running and recently finished URL tests, shared by key.
-    /// Running tests; the id lets `check` count one failure per real test.
-    url_tests: Arc<SingleFlight<UrlTestKey, (u64, UrlTestResult)>>,
+    url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
     finished_url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
-    url_test_seq: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Default)]
@@ -216,7 +213,6 @@ impl ProxyManager {
             shutdown: CancellationToken::new(),
             url_tests: Default::default(),
             finished_url_tests: Default::default(),
-            url_test_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -319,64 +315,40 @@ impl ProxyManager {
         // Limit concurrency to avoid burst resource consumption on low-RAM
         // routers. Configurable via CLASH_RS_HEALTHCHECK_CONCURRENCY
         // env var (default 8).
-        let sem = self.check_semaphore.clone();
         for outbound in to_test {
             let outbound = outbound.clone();
             let url = url.to_owned();
             let manager = self.clone();
-            let sem = sem.clone();
             futs.push(async move {
-                let _permit = sem.acquire().await.expect("semaphore closed");
                 let proxy_name = outbound.name().to_owned();
-                let (id, result) = manager
-                    .shared_url_test(outbound, &url, timeout, max_age)
+                let result = manager
+                    .shared_url_test(outbound, &url, timeout, max_age, Some(!force))
                     .await;
                 let result = into_io_result(result).inspect_err(|e| {
                     warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
                 });
-                (proxy_name, (id, result))
+                (proxy_name, result)
             });
         }
 
         let futs: FuturesUnordered<_> = futs.into_iter().collect();
         let r: Vec<_> = futs.collect().await;
 
-        // Build a map of tested results by proxy name
-        let tested_results: HashMap<
+        let mut tested_results: HashMap<
             String,
-            (u64, std::io::Result<(Duration, Duration)>),
+            std::io::Result<(Duration, Duration)>,
         > = r.into_iter().collect();
 
-        // Track consecutive failures for exponential backoff:
-        // Only automatic healthcheck failures (!force) increment
-        // consecutive_failures. Successful tests (both automatic and
-        // forced) reset consecutive_failures to 0.
-        {
-            let mut state = self.proxy_state.write().await;
-            for (name, (id, result)) in &tested_results {
-                let entry = state.entry(name.clone()).or_default();
-                if result.is_ok() {
-                    entry.consecutive_failures = 0;
-                } else if !force && entry.counted_test != *id {
-                    entry.counted_test = *id;
-                    entry.consecutive_failures =
-                        entry.consecutive_failures.saturating_add(1);
-                }
-            }
-        }
-
         // Merge results in original outbound order, including skipped proxies
-        let mut tested_results = tested_results;
         let mut results = vec![];
         for outbound in outbounds {
             let name = outbound.name();
             if let Some(r) = skip_results.remove(name) {
                 results.push(r);
             } else {
-                results.push(tested_results.remove(name).map_or_else(
-                    || Err(new_io_error("healthcheck result missing".to_string())),
-                    |(_, r)| r,
-                ));
+                results.push(tested_results.remove(name).unwrap_or_else(|| {
+                    Err(new_io_error("healthcheck result missing".to_string()))
+                }));
             }
         }
         results
@@ -985,47 +957,67 @@ impl ProxyManager {
         timeout: Option<Duration>,
     ) -> std::io::Result<(Duration, Duration)> {
         into_io_result(
-            self.shared_url_test(outbound, url, timeout, Duration::ZERO)
-                .await
-                .1,
+            self.shared_url_test(outbound, url, timeout, Duration::ZERO, None)
+                .await,
         )
     }
 
-    /// Joins a test of the same proxy, URL and timeout that is running, or
-    /// reuses one that finished within `max_age`.
+    /// Joins a test of the same handler, URL and timeout that is running, or
+    /// reuses one that finished within `max_age`. `health_check` is set for
+    /// `check`: the test then takes a `check_semaphore` permit, and its
+    /// failure counts toward backoff when the value is `true`.
     async fn shared_url_test(
         &self,
         outbound: AnyOutboundHandler,
         url: &str,
         timeout: Option<Duration>,
         max_age: Duration,
-    ) -> (u64, UrlTestResult) {
+        health_check: Option<bool>,
+    ) -> UrlTestResult {
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
-        let key = (outbound.name().to_owned(), url.to_owned(), timeout);
-        if let Some((at, id, result)) = self
+        let key = (
+            Arc::as_ptr(&outbound) as *const () as usize,
+            outbound.name().to_owned(),
+            url.to_owned(),
+            timeout,
+        );
+        if let Some((at, result)) = self
             .finished_url_tests
             .lock()
             .expect("finished_url_tests poisoned")
             .get(&key)
             && at.elapsed() < max_age
         {
-            return (*id, result.clone());
+            return result.clone();
         }
         self.url_tests
             .work(key.clone(), || async move {
-                let id = self.url_test_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let _permit = match health_check {
+                    Some(_) => Some(
+                        self.check_semaphore
+                            .acquire()
+                            .await
+                            .expect("semaphore closed"),
+                    ),
+                    None => None,
+                };
                 let result = self
-                    .run_url_test(outbound, &key.1, key.2)
+                    .run_url_test(outbound, &key.2, key.3)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()));
+                if result.is_err() && health_check == Some(true) {
+                    let mut state = self.proxy_state.write().await;
+                    let entry = state.entry(key.1.clone()).or_default();
+                    entry.consecutive_failures =
+                        entry.consecutive_failures.saturating_add(1);
+                }
                 let mut finished = self
                     .finished_url_tests
                     .lock()
                     .expect("finished_url_tests poisoned");
-                finished.retain(|_, (at, ..)| at.elapsed() < URL_TEST_RETENTION);
-                finished
-                    .insert(key, (std::time::Instant::now(), id, result.clone()));
-                (id, result)
+                finished.retain(|_, (at, _)| at.elapsed() < URL_TEST_RETENTION);
+                finished.insert(key, (std::time::Instant::now(), result.clone()));
+                result
             })
             .await
     }
@@ -1590,6 +1582,25 @@ mod tests {
         mock.assert_calls(1);
         manager.check(&proxies, &url, None, false).await;
         mock.assert_calls(2);
+
+        // Queued checks join the running test instead of each holding a permit.
+        let mut manager = manager;
+        manager.check_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        tokio::join!(
+            manager.check(&proxies, &url, None, false),
+            manager.check(&proxies, &url, None, false),
+        );
+        mock.assert_calls(3);
+
+        // A replacement handler with the same name gets its own test.
+        let replacement: crate::proxy::AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
+        let (a, b) = tokio::join!(
+            manager.url_test(proxies[0].clone(), &url, None),
+            manager.url_test(replacement, &url, None),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        mock.assert_calls(5);
     }
 
     #[tokio::test]
