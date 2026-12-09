@@ -1,32 +1,16 @@
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows::add_route;
-#[cfg(windows)]
-pub use windows::maybe_routes_clean_up;
+//! TUN routes. Each platform module provides the same functions:
+//!
+//! - `add_route`: send one destination range to the TUN;
+//! - `setup_route_all`: send all traffic to the TUN while outbound traffic
+//!   still reaches the network;
+//! - `maybe_routes_clean_up`: undo what the TUN set up.
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-use macos::add_route;
-#[cfg(target_os = "macos")]
-pub use macos::maybe_routes_clean_up;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux::add_route;
-#[cfg(target_os = "linux")]
-pub use linux::maybe_routes_clean_up;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
-#[cfg(target_os = "freebsd")]
-use freebsd::add_route;
-#[cfg(target_os = "freebsd")]
-pub use freebsd::ensure_tun_device;
-#[cfg(target_os = "freebsd")]
-pub use freebsd::maybe_routes_clean_up;
-
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(not(any(
     windows,
     target_os = "macos",
@@ -34,20 +18,29 @@ pub use freebsd::maybe_routes_clean_up;
     target_os = "freebsd"
 )))]
 mod other;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "freebsd")]
+use self::freebsd as platform;
+#[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "macos")]
+use self::macos as platform;
 #[cfg(not(any(
     windows,
     target_os = "macos",
     target_os = "linux",
     target_os = "freebsd"
 )))]
-use other::add_route;
-#[cfg(not(any(
-    windows,
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "freebsd"
-)))]
-pub use other::maybe_routes_clean_up;
+use self::other as platform;
+#[cfg(windows)]
+use self::windows as platform;
+
+#[cfg(target_os = "freebsd")]
+pub use freebsd::ensure_tun_device;
+pub use platform::maybe_routes_clean_up;
+use platform::{add_route, setup_route_all};
 
 use tracing::warn;
 
@@ -92,10 +85,6 @@ pub(super) fn configure_existing_dns(
 /// Routes that send all traffic to the TUN while leaving the system's
 /// default route in place: the two halves of each family, or with
 /// `spare_unspecified`, ranges that leave out 0.0.0.0/8 and ::/8.
-///
-/// macOS needs the latter: a socket bound to the outbound interface falls
-/// back to the default route, which XNU finds by looking up the unspecified
-/// address. Under 0.0.0.0/1 that lookup finds the TUN route instead.
 #[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
 fn all_traffic_routes(v6: bool, spare_unspecified: bool) -> Vec<ipnet::IpNet> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -145,21 +134,7 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
                  interface"
             );
 
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            for r in all_traffic_routes(
-                tun_iface.addr_v6.is_some(),
-                cfg!(target_os = "macos"),
-            ) {
-                add_route(&tun_iface, &r)?;
-            }
-            #[cfg(target_os = "linux")]
-            {
-                linux::setup_policy_routing(cfg, &tun_iface)?;
-            }
-            #[cfg(target_os = "freebsd")]
-            {
-                freebsd::setup_policy_routing(cfg, &tun_iface)?;
-            }
+            setup_route_all(cfg, &tun_iface)?;
         } else {
             for r in &cfg.routes {
                 add_route(&tun_iface, r)?;

@@ -335,6 +335,18 @@ fn split_ipv4_default_triggers_dns_setup() {
     assert!(covers_ipv4_default(&cfg));
 }
 
+/// Sends all traffic to the TUN through the two halves of each family,
+/// leaving the default route in place.
+pub fn setup_route_all(
+    _: &TunConfig,
+    tun_iface: &OutboundInterface,
+) -> io::Result<()> {
+    for r in super::all_traffic_routes(tun_iface.addr_v6.is_some(), false) {
+        add_route(tun_iface, &r)?;
+    }
+    Ok(())
+}
+
 pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
     Ok(())
 }

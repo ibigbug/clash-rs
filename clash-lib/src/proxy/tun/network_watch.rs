@@ -14,9 +14,10 @@
 //! Events that may have been lost, because reading them failed, are treated
 //! as a change of the outbound interface.
 //!
-//! macOS and Windows have event sources so far. Neither needs routes of its
-//! own to be repaired: sockets bind to the interface (`IP_BOUND_IF`,
-//! `IP_UNICAST_IF`) and use the routes the system keeps for it.
+//! Event sources come from `app::net::sys`; macOS and Windows have them so
+//! far. Neither needs routes of its own to be repaired: sockets bind to the
+//! interface (`IP_BOUND_IF`, `IP_UNICAST_IF`) and use the routes the system
+//! keeps for it.
 
 use std::{future::Future, io, sync::Mutex, time::Duration};
 
@@ -27,7 +28,7 @@ use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
         DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, SharedOutboundInterface,
-        link_monitor::LinkEvent,
+        sys::{self, LinkEvent},
     },
 };
 
@@ -43,43 +44,10 @@ pub(crate) trait LinkEvents: Send {
     fn next(&mut self) -> impl Future<Output = io::Result<LinkEvent>> + Send;
 }
 
-#[cfg(target_os = "macos")]
-impl LinkEvents for crate::app::net::link_monitor::RouteSocket {
+impl LinkEvents for sys::EventSource {
     async fn next(&mut self) -> io::Result<LinkEvent> {
-        loop {
-            let event = Self::next(self).await?;
-            if !is_tunnel(event.index) {
-                return Ok(event);
-            }
-        }
+        sys::EventSource::next(self).await
     }
-}
-
-#[cfg(windows)]
-impl LinkEvents for crate::app::net::link_monitor::NotifySource {
-    async fn next(&mut self) -> io::Result<LinkEvent> {
-        loop {
-            let event = Self::next(self).await?;
-            // Our own TUN adapter, including the routes it installs, never
-            // carries outbound traffic.
-            if !crate::app::net::is_receiving_tun(event.index) {
-                return Ok(event);
-            }
-        }
-    }
-}
-
-/// Our TUN and other VPNs' interfaces never carry outbound traffic.
-#[cfg(target_os = "macos")]
-fn is_tunnel(index: u32) -> bool {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: `name` holds IF_NAMESIZE bytes as if_indextoname requires.
-    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
-    // SAFETY: on success the buffer holds a NUL-terminated name.
-    !found.is_null()
-        && unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
-            .to_bytes()
-            .starts_with(b"utun")
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,31 +192,7 @@ impl NetworkWatch {
 
 /// Network change handling for one TUN forwarding task.
 pub(crate) struct NetworkWatcher {
-    watching: Option<(Source, NetworkWatch)>,
-}
-
-#[cfg(target_os = "macos")]
-type Source = crate::app::net::link_monitor::RouteSocket;
-
-#[cfg(windows)]
-type Source = crate::app::net::link_monitor::NotifySource;
-
-/// No event source on this platform.
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) enum Source {}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-impl Source {
-    fn open() -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-impl LinkEvents for Source {
-    async fn next(&mut self) -> io::Result<LinkEvent> {
-        match *self {}
-    }
+    watching: Option<(sys::EventSource, NetworkWatch)>,
 }
 
 impl NetworkWatcher {
@@ -256,13 +200,14 @@ impl NetworkWatcher {
         if matches!(watch.selection, InterfaceSelection::Disabled) {
             return Self { watching: None };
         }
-        match Source::open() {
+        match sys::EventSource::open() {
             Ok(source) => Self {
                 watching: Some((source, watch)),
             },
-            Err(_e) => {
-                #[cfg(any(target_os = "macos", windows))]
-                warn!("not following network changes: {_e}");
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Unsupported {
+                    warn!("not following network changes: {e}");
+                }
                 Self { watching: None }
             }
         }
@@ -271,7 +216,9 @@ impl NetworkWatcher {
     /// Completes once the outbound interface was replaced.
     pub(crate) async fn rebound(&mut self) {
         match &mut self.watching {
-            Some((source, watch)) => watch.follow(source, Source::open).await,
+            Some((source, watch)) => {
+                watch.follow(source, sys::EventSource::open).await
+            }
             None => std::future::pending().await,
         }
     }
@@ -286,7 +233,7 @@ mod tests {
     use super::*;
     use crate::app::{
         dns::MockClashResolver,
-        net::{Interface, OutboundInterface, link_monitor::LinkEventKind},
+        net::{Interface, OutboundInterface, sys::LinkEventKind},
     };
 
     struct Channel(mpsc::UnboundedReceiver<LinkEvent>);

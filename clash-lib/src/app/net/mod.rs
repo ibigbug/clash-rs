@@ -1,14 +1,8 @@
-pub mod link_monitor;
-#[cfg(target_os = "macos")]
-mod macos_route;
-#[cfg(any(target_os = "macos", test))]
-mod route_msg;
 mod socket_mark;
-#[cfg(windows)]
-mod windows_route;
+pub mod sys;
 pub use socket_mark::SocketMark;
 #[cfg(all(windows, feature = "tun"))]
-pub(crate) use windows_route::{ReceivingTun, is_receiving_tun};
+pub(crate) use sys::ReceivingTun;
 
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
@@ -200,20 +194,9 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
-    #[cfg(target_os = "macos")]
-    if let Some(outbound) = macos_route::default_interface() {
+    if let Some(outbound) = sys::default_interface() {
         trace!(
-            "found macOS default outbound interface: {:?}, took: {}ms",
-            outbound,
-            now.elapsed().as_millis()
-        );
-        return Some(outbound);
-    }
-
-    #[cfg(windows)]
-    if let Some(outbound) = windows_route::default_interface() {
-        trace!(
-            "found Windows default outbound interface: {:?}, took: {}ms",
+            "found the default route's outbound interface: {:?}, took: {}ms",
             outbound,
             now.elapsed().as_millis()
         );
@@ -225,11 +208,8 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         .into_iter()
         .map(Into::into)
         .filter(|iface: &OutboundInterface| {
-            #[cfg(windows)]
-            if windows_route::is_receiving_tun(iface.index) {
-                return false;
-            }
-            !iface.name.contains("tun")
+            sys::carries_outbound(iface)
+                && !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })
         .collect::<Vec<_>>();

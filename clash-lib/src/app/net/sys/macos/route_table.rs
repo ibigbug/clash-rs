@@ -11,11 +11,12 @@ use std::io;
 
 use tracing::debug;
 
-use super::{OutboundInterface, find_interface, route_msg};
+use super::route_msg;
+use crate::app::net::{OutboundInterface, find_interface};
 
 /// The interface of the system's default route, IPv4 first. Other VPNs'
 /// tunnels are not used.
-pub(super) fn default_interface() -> Option<OutboundInterface> {
+pub fn default_interface() -> Option<OutboundInterface> {
     [libc::AF_INET, libc::AF_INET6]
         .into_iter()
         .find_map(|family| {

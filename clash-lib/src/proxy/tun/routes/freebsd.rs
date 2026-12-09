@@ -456,6 +456,8 @@ fn uninstall_bypass_default(bypass_fib: u32, gw4: Option<&str>, gw6: Option<&str
     }
 }
 
+pub(super) use self::setup_policy_routing as setup_route_all;
+
 /// FIB-based policy routing, the FreeBSD analogue of Linux's
 /// `setup_policy_routing` (used when `route_all` is true).
 ///

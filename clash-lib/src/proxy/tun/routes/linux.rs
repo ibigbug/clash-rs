@@ -290,6 +290,8 @@ fn finds_stale_rules() {
     assert_eq!(stale_rules(named, false), [(32760, false), (32761, true)]);
 }
 
+pub(super) use self::setup_policy_routing as setup_route_all;
+
 pub fn setup_policy_routing(
     cfg: &TunConfig,
     via: &OutboundInterface,

@@ -8,7 +8,7 @@ use windows::Win32::{
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
 };
 
-use super::{OutboundInterface, find_interface};
+use crate::app::net::{OutboundInterface, find_interface};
 
 // Embedded runtimes can own multiple TUN adapters at once.
 static RECEIVING_TUNS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -38,7 +38,7 @@ pub(crate) fn is_receiving_tun(index: u32) -> bool {
     RECEIVING_TUNS.lock().unwrap().contains(&index)
 }
 
-pub(super) fn default_interface() -> Option<OutboundInterface> {
+pub fn default_interface() -> Option<OutboundInterface> {
     [AF_INET, AF_INET6].into_iter().find_map(|family| {
         let index = default_interface_index(family)?;
         find_interface(|iface| iface.index == index)

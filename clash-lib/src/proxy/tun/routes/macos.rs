@@ -40,9 +40,23 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
     }
 }
 
-/// The routes through the TUN interface go away with it. Sockets bound to the
-/// outbound interface need no route of ours to bypass them: see
-/// `app::net::macos_route`.
+/// Sends all traffic to the TUN, leaving out 0.0.0.0/8 and ::/8.
+///
+/// Sockets bound to the outbound interface need no route of ours: with
+/// nothing scoped to that interface, XNU falls back to the default route,
+/// which it finds by looking up the unspecified address. Under 0.0.0.0/1
+/// that lookup would find the TUN route instead.
+pub fn setup_route_all(
+    _: &TunConfig,
+    tun_iface: &OutboundInterface,
+) -> std::io::Result<()> {
+    for r in super::all_traffic_routes(tun_iface.addr_v6.is_some(), true) {
+        add_route(tun_iface, &r)?;
+    }
+    Ok(())
+}
+
+/// The routes through the TUN interface go away with it.
 pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
     Ok(())
 }

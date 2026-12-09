@@ -1,10 +1,10 @@
 //! The macOS `PF_ROUTE` event source.
 
-use super::{LinkEvent, LinkEventKind};
-use crate::app::net::route_msg::{
+use super::route_msg::{
     RTM_ADD, RTM_CHANGE, RTM_DELADDR, RTM_DELETE, RTM_IFINFO, RTM_NEWADDR,
     RTM_VERSION, default_route, messages,
 };
+use crate::app::net::sys::{LinkEvent, LinkEventKind};
 
 /// Decodes the interface, address and default route messages a Darwin
 /// routing socket returns, ignoring every other message.
@@ -155,9 +155,11 @@ mod socket {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::app::net::route_msg::tests::{
-        DEFAULT_V4, HOST_V4, RTF_GATEWAY, RTF_IFSCOPE, RTF_UP, default_v6, route,
+    use super::{
+        super::route_msg::tests::{
+            DEFAULT_V4, HOST_V4, RTF_GATEWAY, RTF_IFSCOPE, RTF_UP, default_v6, route,
+        },
+        *,
     };
 
     fn message(version: u8, typ: u8, index: u16, len: u16) -> Vec<u8> {

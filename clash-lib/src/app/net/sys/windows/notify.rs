@@ -14,7 +14,7 @@ use windows::Win32::{
     Networking::WinSock::{ADDRESS_FAMILY, AF_UNSPEC},
 };
 
-use super::{LinkEvent, LinkEventKind};
+use crate::app::net::sys::{LinkEvent, LinkEventKind};
 
 enum Change {
     Route(u32),
