@@ -89,6 +89,45 @@ pub(super) fn configure_existing_dns(
     Ok(())
 }
 
+/// Routes that send all traffic to the TUN while leaving the system's
+/// default route in place: the two halves of each family, or with
+/// `spare_unspecified`, ranges that leave out 0.0.0.0/8 and ::/8.
+///
+/// macOS needs the latter: a socket bound to the outbound interface falls
+/// back to the default route, which XNU finds by looking up the unspecified
+/// address. Under 0.0.0.0/1 that lookup finds the TUN route instead.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
+fn all_traffic_routes(v6: bool, spare_unspecified: bool) -> Vec<ipnet::IpNet> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+
+    // (first octet, prefix length)
+    let ranges: Vec<(u8, u8)> = if spare_unspecified {
+        (1..=8u8).rev().map(|len| (1u8 << (8 - len), len)).collect()
+    } else {
+        vec![(0, 1), (128, 1)]
+    };
+    let mut routes: Vec<IpNet> = ranges
+        .iter()
+        .map(|&(octet, len)| {
+            Ipv4Net::new(Ipv4Addr::new(octet, 0, 0, 0), len)
+                .unwrap()
+                .into()
+        })
+        .collect();
+    if v6 {
+        routes.extend(ranges.iter().map(|&(octet, len)| {
+            let first = u16::from(octet) << 8;
+            IpNet::from(
+                Ipv6Net::new(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 0), len)
+                    .unwrap(),
+            )
+        }));
+    }
+    routes
+}
+
 #[allow(dead_code)]
 pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
     if cfg.route_all
@@ -107,41 +146,11 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
             );
 
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            {
-                use ipnet::IpNet;
-
-                use std::net::Ipv4Addr;
-
-                let mut default_routes = vec![
-                    IpNet::new(std::net::IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1)
-                        .unwrap(),
-                    IpNet::new(std::net::IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1)
-                        .unwrap(),
-                ];
-
-                if tun_iface.addr_v6.is_some() {
-                    // Add default IPv6 route
-                    default_routes.append(&mut vec![
-                        IpNet::new(
-                            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                                0, 0, 0, 0, 0, 0, 0, 0,
-                            )),
-                            1,
-                        )
-                        .unwrap(),
-                        IpNet::new(
-                            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                                0x8000, 0, 0, 0, 0, 0, 0, 0,
-                            )),
-                            1,
-                        )
-                        .unwrap(),
-                    ]);
-                }
-
-                for r in default_routes {
-                    add_route(&tun_iface, &r)?;
-                }
+            for r in all_traffic_routes(
+                tun_iface.addr_v6.is_some(),
+                cfg!(target_os = "macos"),
+            ) {
+                add_route(&tun_iface, &r)?;
             }
             #[cfg(target_os = "linux")]
             {
@@ -169,4 +178,59 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::all_traffic_routes;
+
+    fn covered(routes: &[ipnet::IpNet], ip: &str) -> bool {
+        let ip: IpAddr = ip.parse().unwrap();
+        routes.iter().any(|r| r.contains(&ip))
+    }
+
+    #[test]
+    fn halves_cover_everything() {
+        let routes = all_traffic_routes(true, false);
+        assert_eq!(routes.len(), 4);
+        for ip in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "::", "ffff::1"] {
+            assert!(covered(&routes, ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn sparing_the_unspecified_address_covers_the_rest() {
+        let routes = all_traffic_routes(true, true);
+        assert_eq!(routes.len(), 16);
+        for ip in ["0.0.0.0", "0.255.255.255", "::", "::1", "::ffff:1.2.3.4"] {
+            assert!(!covered(&routes, ip), "{ip}");
+        }
+        for ip in [
+            "1.0.0.0",
+            "1.1.1.1",
+            "127.0.0.1",
+            "223.5.5.5",
+            "255.255.255.255",
+            "100::",
+            "2001:db8::1",
+            "fe80::1",
+            "ffff::1",
+        ] {
+            assert!(covered(&routes, ip), "{ip}");
+        }
+        // Without gaps: the IPv4 ranges add up to all but 0.0.0.0/8.
+        let v4: u64 = routes
+            .iter()
+            .filter(|r| matches!(r, ipnet::IpNet::V4(_)))
+            .map(|r| 1u64 << (32 - r.prefix_len()))
+            .sum();
+        assert_eq!(v4, (1u64 << 32) - (1u64 << 24));
+        assert!(
+            all_traffic_routes(false, true)
+                .iter()
+                .all(|r| r.addr().is_ipv4())
+        );
+    }
 }
