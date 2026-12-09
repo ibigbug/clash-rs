@@ -475,9 +475,61 @@ pub struct Session {
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
     pub inbound_user: Option<String>,
+    /// Owning process of the inbound socket, looked up on first use by a
+    /// process rule and shared by every later rule that matches this
+    /// session. See [`Session::process_name`].
+    #[serde(skip)]
+    pub(crate) process: ProcessCache,
 }
 
+/// Process-name lookup cached on a [`Session`].
+///
+/// The key is the socket tuple the lookup was made for, so a session whose
+/// addresses changed after the lookup (e.g. a clone retargeted to another
+/// destination) looks the process up again instead of reusing a stale
+/// answer.
+#[derive(Clone, Default)]
+pub(crate) struct ProcessCache(
+    std::sync::OnceLock<(ProcessKey, Option<std::sync::Arc<str>>)>,
+);
+
+type ProcessKey = (Network, SocketAddr, Option<SocketAddr>);
+
 impl Session {
+    fn process_key(&self) -> ProcessKey {
+        (
+            self.network,
+            self.source,
+            self.destination.clone().try_into_socket_addr(),
+        )
+    }
+
+    /// Name (or path) of the process that owns this session's inbound
+    /// socket, as reported by `lookup`. The lookup runs at most once per
+    /// session: finding a process is expensive (on Linux a sock_diag dump
+    /// plus a scan of `/proc/*/fd`), and every process rule needs the same
+    /// answer.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
+    pub(crate) fn process_name(
+        &self,
+        lookup: impl FnOnce(&ProcessKey) -> Option<String>,
+    ) -> Option<std::sync::Arc<str>> {
+        let key = self.process_key();
+        if let Some((cached_key, name)) = self.process.0.get()
+            && *cached_key == key
+        {
+            return name.clone();
+        }
+        let name: Option<std::sync::Arc<str>> = lookup(&key).map(Into::into);
+        // Only the first lookup is cached: a session retargeted afterwards
+        // keeps looking up its new tuple rather than evicting the original.
+        let _ = self.process.0.set((key, name.clone()));
+        name
+    }
+
     pub fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send + Sync>> {
         let mut rv = HashMap::new();
         rv.insert("network".to_string(), Box::new(self.network) as _);
@@ -527,6 +579,7 @@ impl Default for Session {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: ProcessCache::default(),
         }
     }
 }
@@ -576,6 +629,7 @@ impl Clone for Session {
             asn: self.asn.clone(),
             traffic_stats: self.traffic_stats.clone(),
             inbound_user: self.inbound_user.clone(),
+            process: self.process.clone(),
         }
     }
 }
@@ -595,6 +649,52 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_name_is_looked_up_once_per_session() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let lookup = |_: &ProcessKey| {
+            calls.set(calls.get() + 1);
+            Some("curl".to_owned())
+        };
+        let sess = Session {
+            source: "127.0.0.1:50000".parse().unwrap(),
+            destination: "1.1.1.1:443".parse().unwrap(),
+            ..Default::default()
+        };
+
+        assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
+        assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
+        // A clone of the same connection reuses the answer.
+        let mut retargeted = sess.clone();
+        assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
+        assert_eq!(calls.get(), 1);
+
+        // Once retargeted to another destination it looks up its own tuple.
+        retargeted.destination = "8.8.8.8:53".parse().unwrap();
+        assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
+        assert_eq!(calls.get(), 2);
+        // The original session still has its cached answer.
+        assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn missing_process_is_cached_too() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let lookup = |_: &ProcessKey| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let sess = Session::default();
+        assert!(sess.process_name(lookup).is_none());
+        assert!(sess.process_name(lookup).is_none());
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn peek_read_domain_missing_port_is_err() {

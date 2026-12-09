@@ -363,13 +363,7 @@ async fn match_rule_provider(
         typ: Type::Http,
         source: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         destination,
-        resolved_ip: None,
-        so_mark: None,
-        iface: None,
-        asn: None,
-        country: None,
-        traffic_stats: None,
-        inbound_user: None,
+        ..Default::default()
     };
 
     axum::response::Json(MatchResponse {
