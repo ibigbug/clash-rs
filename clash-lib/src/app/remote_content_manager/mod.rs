@@ -13,7 +13,11 @@ use crate::{
 use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared},
+    stream::FuturesUnordered,
+};
 use http_body_util::Empty;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -33,6 +37,20 @@ use tracing::{debug, instrument, trace, warn};
 
 pub mod healthcheck;
 pub mod providers;
+
+type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
+/// Test id and result; the id lets `check` count one failure per real test.
+type SharedUrlTest = Shared<BoxFuture<'static, (u64, UrlTestResult)>>;
+type UrlTestKey = (String, String, Duration);
+
+struct UrlTest {
+    id: u64,
+    test: SharedUrlTest,
+    done_at: Option<std::time::Instant>,
+}
+
+/// Finished tests are kept this long so automatic checks can reuse them.
+const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
 
 static GLOBAL_TRAFFIC_RATE_BPS: AtomicU64 = AtomicU64::new(0);
 
@@ -118,6 +136,8 @@ struct ProxyState {
     /// Automatic checks that included this proxy but skipped it since it was
     /// last tested. Drives the backoff together with `consecutive_failures`.
     rounds_since_test: u64,
+    /// Last test whose failure was counted in `consecutive_failures`.
+    counted_test: u64,
 }
 
 /// ProxyManager is the latency registry.
@@ -146,6 +166,9 @@ pub struct ProxyManager {
     check_semaphore: Arc<Semaphore>,
     /// See [`ProxyManager::shutdown_token`].
     shutdown: CancellationToken,
+    /// Running and recently finished URL tests, shared by key.
+    url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, UrlTest>>>,
+    url_test_seq: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Default)]
@@ -154,6 +177,10 @@ pub struct SiteTuning {
     pub packet_loss_weight: Option<f64>,
     pub rtt_weight: Option<f64>,
     pub alive_penalty: Option<f64>,
+}
+
+fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
+    r.map_err(|(kind, msg)| std::io::Error::new(kind, msg))
 }
 
 impl ProxyManager {
@@ -195,6 +222,8 @@ impl ProxyManager {
             backoff_rounds,
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
             shutdown: CancellationToken::new(),
+            url_tests: Default::default(),
+            url_test_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -216,20 +245,34 @@ impl ProxyManager {
     /// to minimize the impact of dead nodes while still detecting revival.
     ///
     /// `force` controls whether backoff is applied:
-    /// - `false` (automatic health checks): proxies with `consecutive_failures
-    ///   >= 3` are tested only once every `backoff_rounds` rounds, so dead
+    /// - `false` (automatic health checks): proxies with 3+ consecutive
+    ///   failures are tested only once every `backoff_rounds` rounds, so dead
     ///   nodes don't waste CPU/bandwidth on a 78 BogoMIPS router.
     /// - `true` (manual user-triggered latency test): backoff is bypassed and
     ///   every node is tested, because the user explicitly asked for a fresh
     ///   result (e.g. after restarting a server, or to verify the backoff list
     ///   is still accurate).
-    #[instrument(skip(self))]
     pub async fn check(
         &self,
         outbounds: &Vec<AnyOutboundHandler>,
         url: &str,
         timeout: Option<Duration>,
         force: bool,
+    ) -> Vec<std::io::Result<(Duration, Duration)>> {
+        self.check_with_max_age(outbounds, url, timeout, force, Duration::ZERO)
+            .await
+    }
+
+    /// Like [`Self::check`], but reuses a test of the same proxy and URL
+    /// that finished within `max_age`.
+    #[instrument(skip(self, outbounds))]
+    pub async fn check_with_max_age(
+        &self,
+        outbounds: &Vec<AnyOutboundHandler>,
+        url: &str,
+        timeout: Option<Duration>,
+        force: bool,
+        max_age: Duration,
     ) -> Vec<std::io::Result<(Duration, Duration)>> {
         let round = self
             .check_round
@@ -292,13 +335,13 @@ impl ProxyManager {
             futs.push(async move {
                 let _permit = sem.acquire().await.expect("semaphore closed");
                 let proxy_name = outbound.name().to_owned();
-                let result = manager
-                    .url_test(outbound, url.as_str(), timeout)
-                    .await
-                    .inspect_err(|e| {
-                        warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
-                    });
-                (proxy_name, result)
+                let (id, result) = manager
+                    .shared_url_test(outbound, &url, timeout, max_age)
+                    .await;
+                let result = into_io_result(result).inspect_err(|e| {
+                    warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
+                });
+                (proxy_name, (id, result))
             });
         }
 
@@ -306,13 +349,10 @@ impl ProxyManager {
         let r: Vec<_> = futs.collect().await;
 
         // Build a map of tested results by proxy name
-        let mut tested_results: HashMap<
+        let tested_results: HashMap<
             String,
-            std::io::Result<(Duration, Duration)>,
-        > = HashMap::new();
-        for (name, result) in r {
-            tested_results.insert(name, result);
-        }
+            (u64, std::io::Result<(Duration, Duration)>),
+        > = r.into_iter().collect();
 
         // Track consecutive failures for exponential backoff:
         // Only automatic healthcheck failures (!force) increment
@@ -320,11 +360,12 @@ impl ProxyManager {
         // forced) reset consecutive_failures to 0.
         {
             let mut state = self.proxy_state.write().await;
-            for (name, result) in &tested_results {
+            for (name, (id, result)) in &tested_results {
                 let entry = state.entry(name.clone()).or_default();
                 if result.is_ok() {
                     entry.consecutive_failures = 0;
-                } else if !force {
+                } else if !force && entry.counted_test != *id {
+                    entry.counted_test = *id;
                     entry.consecutive_failures =
                         entry.consecutive_failures.saturating_add(1);
                 }
@@ -332,15 +373,17 @@ impl ProxyManager {
         }
 
         // Merge results in original outbound order, including skipped proxies
+        let mut tested_results = tested_results;
         let mut results = vec![];
         for outbound in outbounds {
             let name = outbound.name();
             if let Some(r) = skip_results.remove(name) {
                 results.push(r);
             } else {
-                results.push(tested_results.remove(name).unwrap_or_else(|| {
-                    Err(new_io_error("healthcheck result missing".to_string()))
-                }));
+                results.push(tested_results.remove(name).map_or_else(
+                    || Err(new_io_error("healthcheck result missing".to_string())),
+                    |(_, r)| r,
+                ));
             }
         }
         results
@@ -940,7 +983,6 @@ impl ProxyManager {
         }
     }
 
-    #[instrument(skip(self, outbound))]
     /// returns (actual_http_round_trip_time,
     /// overall_round_trip_time_including_tls_handshake)
     pub async fn url_test(
@@ -949,11 +991,82 @@ impl ProxyManager {
         url: &str,
         timeout: Option<Duration>,
     ) -> std::io::Result<(Duration, Duration)> {
+        into_io_result(
+            self.shared_url_test(outbound, url, timeout, Duration::ZERO)
+                .await
+                .1,
+        )
+    }
+
+    /// Joins a test of the same proxy, URL and timeout that is running, or
+    /// that finished within `max_age`. The test runs in its own task, so it
+    /// isn't cut short when a caller is cancelled.
+    fn shared_url_test(
+        &self,
+        outbound: AnyOutboundHandler,
+        url: &str,
+        timeout: Option<Duration>,
+        max_age: Duration,
+    ) -> SharedUrlTest {
+        let timeout = timeout.unwrap_or(Duration::from_secs(5));
+        let key = (outbound.name().to_owned(), url.to_owned(), timeout);
+        let mut tests = self.url_tests.lock().expect("url_tests poisoned");
+        if let Some(t) = tests.get(&key)
+            && t.done_at.is_none_or(|at| at.elapsed() < max_age)
+        {
+            return t.test.clone();
+        }
+        tests.retain(|_, t| {
+            t.done_at.is_none_or(|at| at.elapsed() < URL_TEST_RETENTION)
+        });
+        let id = self.url_test_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let manager = self.clone();
+        let task_key = key.clone();
+        let task = tokio::spawn(async move {
+            let result = manager
+                .run_url_test(outbound, &task_key.1, task_key.2)
+                .await
+                .map_err(|e| (e.kind(), e.to_string()));
+            if let Some(t) = manager
+                .url_tests
+                .lock()
+                .expect("url_tests poisoned")
+                .get_mut(&task_key)
+                && t.id == id
+            {
+                t.done_at = Some(std::time::Instant::now());
+            }
+            result
+        });
+        let test = async move {
+            let result = task.await.unwrap_or_else(|e| {
+                Err((std::io::ErrorKind::Other, format!("url test failed: {e}")))
+            });
+            (id, result)
+        }
+        .boxed()
+        .shared();
+        tests.insert(
+            key,
+            UrlTest {
+                id,
+                test: test.clone(),
+                done_at: None,
+            },
+        );
+        test
+    }
+
+    #[instrument(skip(self, outbound))]
+    async fn run_url_test(
+        &self,
+        outbound: AnyOutboundHandler,
+        url: &str,
+        timeout: Duration,
+    ) -> std::io::Result<(Duration, Duration)> {
         trace!("started");
         let name = outbound.name().to_owned();
         let name_clone = name.clone();
-        let default_timeout = Duration::from_secs(5);
-        let timeout = timeout.unwrap_or(default_timeout);
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
@@ -1465,5 +1578,67 @@ mod tests {
         // The `backoff_rounds`-th check that includes it tests it again.
         let r = manager.check(&dead, url, None, false).await;
         assert!(!skipped(&r[0]));
+    }
+
+    #[tokio::test]
+    async fn concurrent_url_tests_share_one_request() {
+        initialize();
+
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET).path("/generate_204");
+            then.status(204).delay(Duration::from_millis(300));
+        });
+        let url = server.url("/generate_204");
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver
+            .expect_resolve()
+            .returning(|_, _| Ok(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))));
+        mock_resolver.expect_ipv6().return_const(false);
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
+        let handler: crate::proxy::AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
+
+        let results = futures::future::join_all(
+            (0..5).map(|_| manager.url_test(handler.clone(), &url, None)),
+        )
+        .await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        mock.assert_calls(1);
+        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+
+        // A finished test is reused only by checks that accept its age.
+        let proxies = vec![handler];
+        manager
+            .check_with_max_age(&proxies, &url, None, false, Duration::from_secs(60))
+            .await;
+        mock.assert_calls(1);
+        manager.check(&proxies, &url, None, false).await;
+        mock.assert_calls(2);
+    }
+
+    #[tokio::test]
+    async fn overlapping_checks_count_one_failure() {
+        use crate::proxy::{
+            AnyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        };
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
+            name: "dead".into(),
+        })];
+        let url = "http://www.gstatic.com/generate_204";
+
+        let (a, b) = tokio::join!(
+            manager.check(&dead, url, None, false),
+            manager.check(&dead, url, None, false),
+        );
+        assert!(a[0].is_err() && b[0].is_err());
+        let state = manager.proxy_state.read().await;
+        assert_eq!(state["dead"].consecutive_failures, 1);
     }
 }

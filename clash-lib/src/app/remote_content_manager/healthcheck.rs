@@ -96,7 +96,16 @@ impl HealthCheck {
                     let last_touch = inner.read().await.last_touch;
                     if should_check(lazy, last_touch, Instant::now(), interval) {
                         let proxies = inner.read().await.proxies.clone();
-                        proxy_manager.check(&proxies, &url, None, false).await;
+                        // Other groups testing the same proxies reuse results.
+                        proxy_manager
+                            .check_with_max_age(
+                                &proxies,
+                                &url,
+                                None,
+                                false,
+                                interval / 2,
+                            )
+                            .await;
                     }
                 }
             };
