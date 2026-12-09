@@ -480,10 +480,18 @@ pub struct Session {
 }
 
 /// Keyed by the socket tuple, so a retargeted clone doesn't reuse it.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct ProcessCache(
-    std::sync::OnceLock<(ProcessKey, Option<std::sync::Arc<str>>)>,
+    std::sync::Mutex<Option<(ProcessKey, Option<std::sync::Arc<str>>)>>,
 );
+
+impl Clone for ProcessCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(
+            self.0.lock().expect("process cache poisoned").clone(),
+        ))
+    }
+}
 
 type ProcessKey = (Network, SocketAddr, Option<SocketAddr>);
 
@@ -506,13 +514,14 @@ impl Session {
         lookup: impl FnOnce(&ProcessKey) -> Option<String>,
     ) -> Option<std::sync::Arc<str>> {
         let key = self.process_key();
-        if let Some((cached_key, name)) = self.process.0.get()
+        let mut cache = self.process.0.lock().expect("process cache poisoned");
+        if let Some((cached_key, name)) = cache.as_ref()
             && *cached_key == key
         {
             return name.clone();
         }
         let name: Option<std::sync::Arc<str>> = lookup(&key).map(Into::into);
-        let _ = self.process.0.set((key, name.clone()));
+        *cache = Some((key, name.clone()));
         name
     }
 
@@ -658,6 +667,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
 
         retargeted.destination = "8.8.8.8:53".parse().unwrap();
+        assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(retargeted.process_name(lookup).as_deref(), Some("curl"));
         assert_eq!(calls.get(), 2);
         assert_eq!(sess.process_name(lookup).as_deref(), Some("curl"));
