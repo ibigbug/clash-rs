@@ -4,16 +4,15 @@ use crate::{
         Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
         helper::make_clients,
     },
-    proxy::utils::{direct_only_registry, new_udp_socket},
+    proxy::utils::{direct_only_registry, must_bind_socket_on_interface},
 };
 use async_trait::async_trait;
 use dhcproto::{Decodable, Encodable};
 use futures::FutureExt;
 use std::{
-    env,
     fmt::{Debug, Formatter},
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     ops::Add,
     sync::Arc,
     time::{Duration, Instant},
@@ -43,7 +42,8 @@ struct Inner {
 }
 
 pub struct DhcpClient {
-    iface: OutboundInterface,
+    /// Looked up again on each lease check: its addresses change.
+    iface: String,
     /// Interface the nameserver config pins the discovered servers to.
     outbound_interface: Option<OutboundInterface>,
     /// Interface the discovered servers follow when none is pinned.
@@ -66,7 +66,7 @@ impl Debug for DhcpClient {
 #[async_trait]
 impl Client for DhcpClient {
     fn id(&self) -> String {
-        format!("dhcp#{}", self.iface.name)
+        format!("dhcp#{}", self.iface)
     }
 
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
@@ -102,10 +102,8 @@ impl DhcpClient {
         default_iface: Option<SharedOutboundInterface>,
         fw_mark: Option<SocketMark>,
     ) -> Self {
-        let iface = get_interface_by_name(iface)
-            .unwrap_or_else(|| panic!("can not find interface: {iface}"));
         Self {
-            iface,
+            iface: iface.to_owned(),
             outbound_interface,
             default_iface,
             inner: Mutex::new(Inner {
@@ -142,7 +140,7 @@ impl DhcpClient {
             inner.generation
         };
         {
-            let dns = probe_dns_server(&self.iface).await?;
+            let dns = probe_dns_server(&self.interface()?).await?;
             let clients = make_clients(
                 dns.into_iter()
                     .map(|s| NameServer {
@@ -183,6 +181,16 @@ impl DhcpClient {
         current
     }
 
+    /// The interface as it is now.
+    fn interface(&self) -> io::Result<OutboundInterface> {
+        get_interface_by_name(&self.iface).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("can not find interface: {}", self.iface),
+            )
+        })
+    }
+
     /// Check if interface updated or DHCP changed and update if necessary.
     /// The cached servers are taken with the decision, so a reset in between
     /// cannot leave a valid lease without servers.
@@ -202,7 +210,7 @@ impl DhcpClient {
 
         inner.iface_expires_at = Instant::now().add(IFACE_TTL);
 
-        let iface = &self.iface;
+        let iface = &self.interface()?;
 
         let addr = iface.addr_v4.ok_or(io::Error::other(format!(
             "no address on interface: {:?}",
@@ -243,19 +251,26 @@ enum Lease {
     Expired { generation: u64, discoveries: u64 },
 }
 
+/// A socket on the DHCP client port of `iface`, shared with the system's own
+/// DHCP client.
 async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> {
-    let listen_addr = match env::consts::OS {
-        "linux" => "255.255.255.255:68",
-        _ => "0.0.0.0:68",
-    };
+    use socket2::{Domain, Protocol, Socket, Type};
 
-    new_udp_socket(
-        Some(listen_addr.parse().expect("must parse")),
-        Some(iface),
-        None,
-        None,
-    )
-    .await
+    let listen: SocketAddr = if cfg!(any(target_os = "linux", target_os = "android"))
+    {
+        (Ipv4Addr::BROADCAST, 68).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 68).into()
+    };
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    socket.set_reuse_port(true)?;
+    socket.set_broadcast(true)?;
+    must_bind_socket_on_interface(&socket, iface, Domain::IPV4)?;
+    socket.bind(&listen.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
 }
 
 async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>> {
@@ -402,6 +417,15 @@ mod test {
         async fn reset(&self) {
             self.0.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_interface_is_an_error() {
+        let client =
+            DhcpClient::new("missing-clashrs-test-interface", None, None, None)
+                .await;
+        let err = client.resolve().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[tokio::test]
