@@ -14,10 +14,10 @@
 //! Events that may have been lost, because reading them failed, are treated
 //! as a change of the outbound interface.
 //!
-//! Event sources come from `app::net::sys`; macOS and Windows have them so
-//! far. Neither needs routes of its own to be repaired: sockets bind to the
-//! interface (`IP_BOUND_IF`, `IP_UNICAST_IF`) and use the routes the system
-//! keeps for it.
+//! Event sources come from `app::net::sys`; macOS, Windows and Linux have
+//! them so far. None needs routes of its own to be repaired: sockets bind to
+//! the interface (`IP_BOUND_IF`, `IP_UNICAST_IF`, `SO_BINDTODEVICE`) and use
+//! the routes the system keeps for it.
 
 use std::{future::Future, io, sync::Mutex, time::Duration};
 
