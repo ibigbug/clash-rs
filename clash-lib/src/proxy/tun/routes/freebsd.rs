@@ -1,7 +1,9 @@
 use ipnet::IpNet;
 use tracing::{info, warn};
 
-use super::freebsd_route_get::{default_is_ours, parse_route_get};
+use super::freebsd_route_get::{
+    default_is_ours, parse_route_get, route_absent, route_exists,
+};
 use crate::{
     app::net::OutboundInterface, common::errors::new_io_error,
     config::internal::config::TunConfig,
@@ -138,7 +140,8 @@ fn restore_default(
     tun: Option<&str>,
 ) -> std::io::Result<()> {
     let family = if ipv6 { "-6" } else { "-4" };
-    let current = route_get_default(ipv6);
+    // An inconclusive lookup keeps whatever route there is.
+    let current = route_get_default(ipv6)?;
     if !default_is_ours(current.as_deref(), tun) {
         info!("freebsd tun: FIB 0 has a new {family} default route, keeping it");
         return Ok(());
@@ -159,16 +162,26 @@ fn restore_default(
     Ok(())
 }
 
-/// `route -n get default` output, if there is a default route.
-fn route_get_default(ipv6: bool) -> Option<String> {
+/// `route -n get default` output, or `None` if there is no default route.
+fn route_get_default(ipv6: bool) -> std::io::Result<Option<String>> {
     let mut cmd = std::process::Command::new("route");
     if ipv6 {
         cmd.arg("-6");
     }
-    let out = cmd.arg("-n").arg("get").arg("default").output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = cmd.arg("-n").arg("get").arg("default").output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        return Ok(Some(stdout));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if route_absent(&stdout) || route_absent(&stderr) {
+        return Ok(None);
+    }
+    Err(new_io_error(format!(
+        "route get default failed: {}{}",
+        stdout.trim(),
+        stderr.trim()
+    )))
 }
 
 /// Wrap a Command, execute it, log the invocation and return an io::Error on
@@ -211,10 +224,9 @@ fn run_idempotent(cmd: &mut std::process::Command) -> std::io::Result<()> {
     let out = cmd.output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let s = stderr.to_ascii_lowercase();
-        if s.contains("file exists")
-            || s.contains("already exists")
-            || s.contains("already in table")
+        // Reported on stdout by some versions.
+        if route_exists(&stderr)
+            || route_exists(&String::from_utf8_lossy(&out.stdout))
         {
             info!("{} (already present, ignoring)", cmd_str);
             return Ok(());
@@ -278,7 +290,7 @@ fn ensure_fibs(needed: u32) -> std::io::Result<()> {
 /// `setfib N route add default <gw>` fails with `Invalid argument` because the
 /// new FIB has no on-link subnet entry to resolve the gateway).
 fn default_gateway_and_iface(ipv6: bool) -> Option<(String, String)> {
-    let text = route_get_default(ipv6)?;
+    let text = route_get_default(ipv6).ok().flatten()?;
     match parse_route_get(&text) {
         (Some(gw), Some(iface)) => Some((gw.to_owned(), iface.to_owned())),
         _ => None,
@@ -690,18 +702,22 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
     // default untouched, so reinstalling here would duplicate an existing
     // route and produce "route already in table" noise.
     let tun = state.tun_name.as_deref();
-    if state.route_all {
-        restore_default(false, state.gw4.as_deref(), tun)?;
-    }
-    if state.route_all_v6 {
-        let _ = restore_default(true, state.gw6.as_deref(), tun);
-    }
+    let v4 = state
+        .route_all
+        .then(|| restore_default(false, state.gw4.as_deref(), tun));
+    let v6 = state
+        .route_all_v6
+        .then(|| restore_default(true, state.gw6.as_deref(), tun));
 
     // Drop the bypass-FIB default route(s) installed by both modes, plus the
     // on-link host route(s) we added for the gateways (see
     // install_bypass_default).
     uninstall_bypass_default(bypass_fib, state.gw4.as_deref(), state.gw6.as_deref());
 
+    // Kept on failure, so the next setup tries restoring again.
+    if let Some(e) = [v4, v6].into_iter().flatten().find_map(Result::err) {
+        return Err(e);
+    }
     FibState::remove();
     info!(
         "freebsd tun routing cleaned up (fib {} restored to 0, route_all={})",
