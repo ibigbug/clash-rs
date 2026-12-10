@@ -6,7 +6,7 @@
 mod netlink_msg;
 
 #[cfg(target_os = "linux")]
-pub use imp::{EventSource, carries_outbound, default_interface};
+pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -44,6 +44,39 @@ mod imp {
 
     pub fn carries_outbound(_: &OutboundInterface) -> bool {
         true
+    }
+
+    /// The interface a socket with `mark` would send to `dst` through.
+    pub fn route_interface(
+        dst: std::net::IpAddr,
+        mark: Option<u32>,
+    ) -> io::Result<u32> {
+        let fd = open(0)?;
+        let req = msg::route_request(dst, mark);
+        // SAFETY: sending a buffer of the given length.
+        let sent =
+            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 4096];
+        let n = recv(&fd, &mut buf)?;
+        for (typ, payload) in msg::messages(&buf[..n]) {
+            match typ {
+                msg::RTM_NEWROUTE => {
+                    return msg::output_interface(payload)
+                        .ok_or_else(|| io::ErrorKind::NotFound.into());
+                }
+                msg::NLMSG_ERROR => {
+                    let code = i32::from_ne_bytes(
+                        payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
+                    );
+                    return Err(io::Error::from_raw_os_error(-code));
+                }
+                _ => {}
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
     }
 
     fn open(groups: u32) -> io::Result<OwnedFd> {

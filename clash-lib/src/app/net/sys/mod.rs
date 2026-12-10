@@ -36,9 +36,45 @@ use self::other as platform;
 #[cfg(windows)]
 use self::windows as platform;
 
-#[cfg(all(windows, feature = "tun"))]
-pub(crate) use self::windows::ReceivingTun;
-pub use platform::{EventSource, carries_outbound, default_interface};
+pub use platform::{
+    EventSource, carries_outbound, default_interface, route_interface,
+};
+
+/// The TUN interfaces this process runs; embedded runtimes can run several.
+static RECEIVING_TUNS: std::sync::Mutex<Vec<u32>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Registers a running TUN interface, by index, for as long as it lives.
+#[cfg(feature = "tun")]
+pub(crate) struct ReceivingTun(u32);
+
+#[cfg(feature = "tun")]
+impl ReceivingTun {
+    pub(crate) fn register(index: u32) -> Self {
+        RECEIVING_TUNS.lock().unwrap().push(index);
+        Self(index)
+    }
+}
+
+#[cfg(feature = "tun")]
+impl Drop for ReceivingTun {
+    fn drop(&mut self) {
+        let mut indices = RECEIVING_TUNS.lock().unwrap();
+        if let Some(pos) = indices.iter().position(|&index| index == self.0) {
+            indices.swap_remove(pos);
+        }
+    }
+}
+
+pub(crate) fn is_receiving_tun(index: u32) -> bool {
+    RECEIVING_TUNS.lock().unwrap().contains(&index)
+}
+
+/// Whether a socket with `mark` sending to `dst` would enter one of our TUNs.
+/// When the system cannot tell, assume it would.
+pub(crate) fn routes_into_tun(dst: std::net::IpAddr, mark: Option<u32>) -> bool {
+    route_interface(dst, mark).map_or(true, is_receiving_tun)
+}
 
 /// An interface's link state, addresses or routes changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 mod socket_mark;
 pub mod sys;
 pub use socket_mark::SocketMark;
-#[cfg(all(windows, feature = "tun"))]
+#[cfg(feature = "tun")]
 pub(crate) use sys::ReceivingTun;
 
 use network_interface::{
@@ -36,7 +36,9 @@ impl InterfaceSelection {
     pub fn resolve(&self) -> Option<OutboundInterface> {
         match self {
             Self::Explicit(interface) => interface.resolve(),
-            Self::Detect => get_outbound_interface(),
+            Self::Detect => {
+                get_outbound_interface().map(OutboundInterface::on_demand)
+            }
             Self::Disabled => None,
         }
     }
@@ -47,7 +49,11 @@ pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
 /// Detect the outbound interface and set the process defaults for standalone
 /// users.
 pub async fn init_net_config(tun_somark: Option<SocketMark>) {
-    set_net_config(get_outbound_interface(), tun_somark).await;
+    set_net_config(
+        get_outbound_interface().map(OutboundInterface::on_demand),
+        tun_somark,
+    )
+    .await;
 }
 
 pub(crate) async fn set_net_config(
@@ -76,6 +82,10 @@ pub struct OutboundInterface {
     pub broadcast_v6: Option<Ipv6Addr>,
     pub index: u32,
     pub mac_addr: Option<String>,
+    /// Detected rather than chosen, to keep our traffic out of the TUN: only
+    /// sockets to destinations the TUN would capture are bound to it.
+    #[serde(skip)]
+    pub on_demand: bool,
 }
 
 impl From<NetworkInterface> for OutboundInterface {
@@ -133,10 +143,19 @@ impl From<NetworkInterface> for OutboundInterface {
             broadcast_v6: addr.1.and_then(|x| x.broadcast),
             index: iface.index,
             mac_addr: iface.mac_addr,
+            on_demand: false,
         }
     }
 }
 impl OutboundInterface {
+    /// `self`, bound only where the TUN would capture traffic.
+    pub fn on_demand(self) -> Self {
+        Self {
+            on_demand: true,
+            ..self
+        }
+    }
+
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
     pub fn same_binding(&self, other: &Self) -> bool {
@@ -417,6 +436,7 @@ mod tests {
             broadcast_v6: None,
             index: 4,
             mac_addr: None,
+            on_demand: false,
         };
         let current = iface("192.0.2.10", Some("2001:db8::10"));
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));

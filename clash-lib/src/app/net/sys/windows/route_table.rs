@@ -1,41 +1,32 @@
-use std::{ptr::NonNull, sync::Mutex};
+use std::ptr::NonNull;
 
 use windows::Win32::{
     NetworkManagement::IpHelper::{
-        FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IPFORWARD_ROW2,
-        MIB_IPINTERFACE_ROW,
+        FreeMibTable, GetBestRoute2, GetIpForwardTable2, GetIpInterfaceEntry,
+        MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
     },
-    Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
+    Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET},
 };
 
-use crate::app::net::{OutboundInterface, find_interface};
+use crate::app::net::{
+    OutboundInterface, find_interface,
+    sys::{ReceivingTun, is_receiving_tun},
+};
 
-// Embedded runtimes can own multiple TUN adapters at once.
-static RECEIVING_TUNS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-#[cfg(feature = "tun")]
-pub(crate) struct ReceivingTun(u32);
-
-#[cfg(feature = "tun")]
-impl ReceivingTun {
-    pub(crate) fn register(index: u32) -> Self {
-        RECEIVING_TUNS.lock().unwrap().push(index);
-        Self(index)
-    }
-}
-
-#[cfg(feature = "tun")]
-impl Drop for ReceivingTun {
-    fn drop(&mut self) {
-        let mut indices = RECEIVING_TUNS.lock().unwrap();
-        if let Some(pos) = indices.iter().position(|&index| index == self.0) {
-            indices.swap_remove(pos);
-        }
-    }
-}
-
-pub(crate) fn is_receiving_tun(index: u32) -> bool {
-    RECEIVING_TUNS.lock().unwrap().contains(&index)
+/// The interface the system routes `dst` through. Windows has no socket
+/// marks.
+pub fn route_interface(
+    dst: std::net::IpAddr,
+    _mark: Option<u32>,
+) -> std::io::Result<u32> {
+    let dst: SOCKADDR_INET = std::net::SocketAddr::from((dst, 0)).into();
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: the pointers are to locals that outlive the call.
+    unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut route, &mut source) }
+        .ok()
+        .map_err(std::io::Error::from)?;
+    Ok(route.InterfaceIndex)
 }
 
 pub fn default_interface() -> Option<OutboundInterface> {

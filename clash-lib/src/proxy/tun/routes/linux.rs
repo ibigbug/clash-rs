@@ -486,6 +486,50 @@ fn our_own_dns_queries_bypass_the_interception() {
 #[cfg(test)]
 #[test]
 #[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn marked_sockets_never_route_into_the_tun() {
+    use crate::app::net::{ReceivingTun, sys::routes_into_tun};
+    let ip = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    ip(&["link", "add", "uplink", "type", "dummy"]);
+    crate::defer! {
+        ip(&["link", "del", "uplink"]);
+    }
+    ip(&["link", "set", "uplink", "up"]);
+    ip(&["addr", "add", "192.0.2.1/24", "dev", "uplink"]);
+    ip(&["route", "add", "default", "dev", "uplink"]);
+    // `lo` stands in for the TUN.
+    let tun = crate::app::net::get_interface_by_name("lo").unwrap();
+    let _tun = ReceivingTun::register(tun.index);
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23460,
+        so_mark: Some(1234.into()),
+        ..Default::default()
+    };
+    setup_policy_routing(&cfg, &tun).unwrap();
+    let dst = "203.0.113.7".parse().unwrap();
+    assert!(routes_into_tun(dst, None));
+    assert!(!routes_into_tun(dst, Some(1234)));
+    maybe_routes_clean_up(&cfg).unwrap();
+    ip(&["route", "del", "default", "dev", "lo", "table", "23460"]);
+    // Partial routes live in the main table: marked sockets need binding.
+    ip(&["route", "add", "203.0.113.0/24", "dev", "lo"]);
+    assert!(routes_into_tun(dst, Some(1234)));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
 fn partial_policy_setup_preserves_existing_route() {
     let ip = |args: &[&str]| {
         std::process::Command::new("ip")

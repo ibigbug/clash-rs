@@ -4,7 +4,7 @@ use crate::app::net::{OutboundInterface, SocketMark};
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -53,6 +53,33 @@ fn outbound_tcp_keepalive() -> TcpKeepalive {
     keepalive
 }
 
+/// The interface a socket sending to `dst` must be bound to, if any.
+///
+/// A detected interface only keeps our traffic out of the TUN: it is bound
+/// only where the TUN would capture `dst`, so destinations routed elsewhere
+/// (LAN, other VPNs) keep their route. Android routes for us, and loopback
+/// is unreachable through a physical interface.
+fn binding_for(
+    iface: Option<&OutboundInterface>,
+    dst: Option<IpAddr>,
+    so_mark: Option<SocketMark>,
+) -> Option<&OutboundInterface> {
+    let iface = iface.filter(|_| !cfg!(target_os = "android"))?;
+    match dst {
+        Some(dst) if dst.is_loopback() => None,
+        Some(dst)
+            if iface.on_demand
+                && !crate::app::net::sys::routes_into_tun(
+                    dst,
+                    so_mark.map(u32::from),
+                ) =>
+        {
+            None
+        }
+        _ => Some(iface),
+    }
+}
+
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
@@ -79,10 +106,7 @@ pub async fn new_tcp_stream(
     };
     debug!("created tcp socket");
 
-    if !cfg!(target_os = "android")
-        && let Some(iface) = iface
-        && !endpoint.ip().is_loopback()
-    {
+    if let Some(iface) = binding_for(iface, Some(endpoint.ip()), so_mark) {
         must_bind_socket_on_interface(&socket, iface, family)?;
         trace!("tcp socket bound to interface: {socket:?}");
     }
@@ -324,11 +348,7 @@ pub fn new_udp_socket_blocking(
     };
     debug!("created udp socket");
 
-    // Android handles interface routing. Binding to an interface would
-    // also prevent reaching loopback destinations on other platforms.
-    let dst_is_loopback = family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
-    let bind_iface =
-        iface.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
+    let bind_iface = binding_for(iface, family_hint.map(|a| a.ip()), so_mark);
     if let Some(iface) = bind_iface {
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(
             |error| {
@@ -425,6 +445,8 @@ pub fn try_create_dualstack_socket(
 pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
+    // The destination it is for, when known: see `binding_for`.
+    dst: Option<IpAddr>,
 ) -> std::io::Result<UdpSocket> {
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
@@ -442,7 +464,7 @@ pub fn new_dual_stack_udp_socket(
             ),
         };
 
-    if let Some(iface) = iface {
+    if let Some(iface) = binding_for(iface, dst, so_mark) {
         let family = socket2::Domain::for_address(bind_addr);
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
             error!("failed to bind socket to interface: {}", x);
@@ -588,6 +610,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn detected_interfaces_are_bound_only_where_the_tun_would_capture() {
+        let dst: IpAddr = "1.1.1.1".parse().unwrap();
+        let Ok(index) = crate::app::net::sys::route_interface(dst, None) else {
+            return; // no route lookup or no route here
+        };
+        let uplink = OutboundInterface {
+            name: "uplink".into(),
+            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 9999,
+            mac_addr: None,
+            on_demand: false,
+        };
+        let detected = uplink.clone().on_demand();
+        let android = cfg!(target_os = "android");
+
+        // Chosen explicitly: always bound.
+        assert_eq!(
+            binding_for(Some(&uplink), Some(dst), None).is_some(),
+            !android
+        );
+        // Detected, and no TUN of ours on the route: the system routes it.
+        assert!(binding_for(Some(&detected), Some(dst), None).is_none());
+        // Unknown destination: bound, to be safe.
+        assert_eq!(binding_for(Some(&detected), None, None).is_some(), !android);
+        assert!(
+            binding_for(Some(&uplink), Some("127.0.0.1".parse().unwrap()), None)
+                .is_none()
+        );
+
+        // Pretend the route's interface is our TUN.
+        let _tun = crate::app::net::ReceivingTun::register(index);
+        assert_eq!(
+            binding_for(Some(&detected), Some(dst), None).is_some(),
+            !android
+        );
+    }
+
     /// Locate the loopback network interface on the current host.
     /// Returns `None` if the interface cannot be found or enumeration fails.
     fn find_loopback_iface() -> Option<OutboundInterface> {
@@ -609,6 +674,7 @@ mod tests {
             netmask_v6: None,
             broadcast_v6: None,
             mac_addr: None,
+            on_demand: false,
         })
     }
 
@@ -622,7 +688,7 @@ mod tests {
     /// Without an iface: socket is bound and IPv4-mapped round-trip works.
     #[tokio::test]
     async fn test_dual_stack_no_iface_is_bound_and_sends_ipv4_mapped() {
-        let sock = new_dual_stack_udp_socket(None, None)
+        let sock = new_dual_stack_udp_socket(None, None, None)
             .expect("failed to create dual-stack socket");
 
         let local = sock.local_addr().expect("local_addr failed");
@@ -673,7 +739,7 @@ mod tests {
             return;
         };
 
-        let result = new_dual_stack_udp_socket(Some(&iface), None);
+        let result = new_dual_stack_udp_socket(Some(&iface), None, None);
 
         // On Linux, SO_BINDTODEVICE requires CAP_NET_RAW; skip gracefully.
         #[cfg(target_os = "linux")]

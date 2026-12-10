@@ -10,7 +10,7 @@ mod route_table;
 #[cfg(target_os = "macos")]
 pub use imp::{EventSource, carries_outbound};
 #[cfg(target_os = "macos")]
-pub use route_table::default_interface;
+pub use route_table::{default_interface, route_interface};
 
 #[cfg(target_os = "macos")]
 mod imp {

@@ -13,6 +13,10 @@ pub fn carries_outbound(_: &OutboundInterface) -> bool {
     true
 }
 
+pub fn route_interface(_: std::net::IpAddr, _: Option<u32>) -> io::Result<u32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// No event source on this platform.
 pub enum EventSource {}
 

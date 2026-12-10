@@ -655,6 +655,7 @@ fn native_dns_is_best_effort() {
         broadcast_v4: None,
         broadcast_v6: None,
         mac_addr: None,
+        on_demand: false,
     };
     let mut cfg = TunConfig {
         route_all: true,

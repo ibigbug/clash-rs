@@ -8,10 +8,9 @@ use std::io;
 use super::LinkEvent;
 use crate::app::net::OutboundInterface;
 
+use super::is_receiving_tun;
 #[cfg(feature = "tun")]
-pub(crate) use route_table::ReceivingTun;
-pub use route_table::default_interface;
-use route_table::is_receiving_tun;
+pub use route_table::{default_interface, route_interface};
 
 /// Our TUN adapters never carry outbound traffic.
 pub fn carries_outbound(iface: &OutboundInterface) -> bool {

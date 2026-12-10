@@ -80,3 +80,103 @@ fn route_dump(family: libc::c_int) -> io::Result<Vec<u8>> {
     }
     Err(io::Error::other("the routing table kept growing"))
 }
+
+/// The interface the system routes `dst` through, by a routing socket
+/// `RTM_GET`. macOS has no socket marks.
+pub fn route_interface(
+    dst: std::net::IpAddr,
+    _mark: Option<u32>,
+) -> io::Result<u32> {
+    use std::{
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::atomic::{AtomicI32, Ordering},
+    };
+
+    static SEQ: AtomicI32 = AtomicI32::new(1);
+
+    // `sockaddr_in` / `sockaddr_in6`: length, family, port, (flowinfo,)
+    // address; both sizes are multiples of 4, as the routing socket needs.
+    let addr = match dst {
+        std::net::IpAddr::V4(ip) => {
+            let mut sa = vec![16, libc::AF_INET as u8, 0, 0];
+            sa.extend(ip.octets());
+            sa.resize(16, 0);
+            sa
+        }
+        std::net::IpAddr::V6(ip) => {
+            let mut sa = vec![28, libc::AF_INET6 as u8, 0, 0, 0, 0, 0, 0];
+            sa.extend(ip.octets());
+            sa.resize(28, 0);
+            sa
+        }
+    };
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let header_len = size_of::<libc::rt_msghdr>();
+    // SAFETY: an all-zero `rt_msghdr` is valid.
+    let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+    header.rtm_msglen = (header_len + addr.len()) as u16;
+    header.rtm_version = libc::RTM_VERSION as u8;
+    header.rtm_type = libc::RTM_GET as u8;
+    header.rtm_addrs = libc::RTA_DST;
+    header.rtm_seq = seq;
+    let mut req = vec![0u8; header_len];
+    // SAFETY: `req` holds exactly one `rt_msghdr`.
+    unsafe { std::ptr::write_unaligned(req.as_mut_ptr().cast(), header) };
+    req.extend(addr);
+
+    // SAFETY: plain socket(2) call; the result is checked below.
+    let fd =
+        unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly created descriptor we own.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    // SAFETY: setsockopt with a `timeval` of that size.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    // SAFETY: writing a buffer of the given length.
+    if unsafe { libc::write(fd.as_raw_fd(), req.as_ptr().cast(), req.len()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: getpid has no preconditions.
+    let pid = unsafe { libc::getpid() };
+    let mut buf = [0u8; 2048];
+    // Every routing socket sees every routing message: skip others'.
+    loop {
+        // SAFETY: reading into a stack buffer of its length.
+        let n = unsafe {
+            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (n as usize) < header_len {
+            continue;
+        }
+        // SAFETY: the buffer holds at least one `rt_msghdr`.
+        let reply: libc::rt_msghdr =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        if reply.rtm_pid != pid
+            || reply.rtm_seq != seq
+            || reply.rtm_type != libc::RTM_GET as u8
+        {
+            continue;
+        }
+        if reply.rtm_errno != 0 {
+            return Err(io::Error::from_raw_os_error(reply.rtm_errno));
+        }
+        return Ok(reply.rtm_index.into());
+    }
+}

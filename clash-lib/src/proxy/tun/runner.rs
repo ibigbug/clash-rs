@@ -175,9 +175,12 @@ impl TunRunner {
             self.selection.clone(),
             self.resolver.clone(),
         ));
-        #[cfg(windows)]
-        let receiving_tun =
-            crate::app::net::ReceivingTun::register(device.if_index()?);
+        // A device handed over as a file descriptor may not tell.
+        let receiving_tun = device
+            .if_index()
+            .inspect_err(|e| warn!("cannot tell the TUN's interface index: {e}"))
+            .ok()
+            .map(crate::app::net::ReceivingTun::register);
         let runner = run(
             device,
             self.cfg.clone(),
@@ -187,7 +190,6 @@ impl TunRunner {
             self.resolver.clone(),
             cancel.clone(),
         );
-        #[cfg(windows)]
         let runner = async move {
             let _receiving_tun = receiving_tun;
             runner.await

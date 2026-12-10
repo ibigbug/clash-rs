@@ -472,6 +472,7 @@ mod tests {
             broadcast_v6: None,
             index,
             mac_addr: None,
+            on_demand: false,
         }
     }
 
