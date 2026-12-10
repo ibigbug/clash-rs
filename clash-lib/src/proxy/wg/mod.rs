@@ -121,6 +121,7 @@ impl Handler {
         {
             // Its sockets end with it: only one tunnel can be live.
             old.stop();
+            old.device_manager.close().await;
         }
         Ok(inner)
     }

@@ -119,10 +119,11 @@ impl DeviceManager {
         let read_pair = tokio::sync::mpsc::channel(1024);
         let write_pair = tokio::sync::mpsc::channel(1024);
 
-        self.socket_notifier
+        // Refused once the tunnel is closed: the pair is then closed too.
+        let _ = self
+            .socket_notifier
             .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
-            .await
-            .unwrap();
+            .await;
         SocketPair::new(read_pair.1, write_pair.0)
     }
 
@@ -131,11 +132,21 @@ impl DeviceManager {
         let read_pair = tokio::sync::mpsc::channel(1024);
         let write_pair = tokio::sync::mpsc::channel(1024);
 
-        self.socket_notifier
+        // Refused once the tunnel is closed: the pair is then closed too.
+        let _ = self
+            .socket_notifier
             .send(Socket::Udp(socket, read_pair.0, write_pair.1))
-            .await
-            .unwrap();
+            .await;
         UdpPair::new(read_pair.1, write_pair.0)
+    }
+
+    /// Ends every socket and refuses new ones. For a tunnel that was replaced
+    /// and whose poller was stopped.
+    pub async fn close(&self) {
+        let mut pending = self.socket_notifier_receiver.lock().await;
+        pending.close();
+        while pending.try_recv().is_ok() {}
+        self.socket_pairs.lock().await.clear();
     }
 
     pub async fn look_up_dns(
@@ -332,13 +343,15 @@ impl DeviceManager {
                                         }
                                     };
                                     trace!("sending {} bytes", data.len());
-                                    device_sender.send(Transfer::Tcp(handle, data, true)).await.unwrap();
+                                    // Fails once the tunnel stopped.
+                                    if device_sender.send(Transfer::Tcp(handle, data, true)).await.is_err() {
+                                        return;
+                                    }
                                 }
                                 trace!("socket {} closed, sending close signal", handle);
-                                device_sender
+                                let _ = device_sender
                                     .send(Transfer::Tcp(handle, Vec::new().into(), false))
-                                    .await
-                                    .unwrap();
+                                    .await;
                             });
 
                             socket_pairs.insert(handle, SenderType::Tcp(sender));
@@ -357,17 +370,20 @@ impl DeviceManager {
                                         }
                                     };
 
-                                    device_sender
+                                    // Fails once the tunnel stopped.
+                                    if device_sender
                                         .send(Transfer::Udp(handle, data, true))
                                         .await
-                                        .unwrap();
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
 
                                 trace!("socket {} closed, sending close signal", handle);
-                                device_sender
+                                let _ = device_sender
                                     .send(Transfer::Udp(handle, UdpPacket::default() , false))
-                                    .await
-                                    .unwrap();
+                                    .await;
                             });
 
                             socket_pairs.insert(handle, SenderType::Udp(sender));
@@ -823,5 +839,39 @@ impl smoltcp::phy::TxToken for TxToken {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+
+    #[tokio::test]
+    async fn a_closed_tunnel_ends_its_sockets() {
+        let (_notify, packets) = tokio::sync::mpsc::channel(1);
+        let manager = DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec![],
+            packets,
+        );
+        let remote = "192.0.2.1:80".parse().unwrap();
+        let mut before = manager.new_tcp_socket(remote).await;
+        manager.close().await;
+        let mut after = manager.new_tcp_socket(remote).await;
+        let mut buf = [0; 1];
+        for socket in [&mut before, &mut after] {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                socket.read(&mut buf),
+            );
+            assert_eq!(read.await.expect("EOF, not a hang").unwrap(), 0);
+        }
     }
 }

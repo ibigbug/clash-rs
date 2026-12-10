@@ -165,8 +165,21 @@ pub(crate) fn same_binding(
     }
 }
 
-/// What a proxy keeps per outbound interface binding, such as its connection:
-/// rules can send one proxy through several interfaces.
+/// Whether `a` and `b` are the same interface, whatever its addresses: a
+/// connection made through it keeps working when it gains or loses a family.
+fn same_interface(
+    a: Option<&OutboundInterface>,
+    b: Option<&OutboundInterface>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.index == b.index && a.name == b.name,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// What a proxy keeps per outbound interface, such as its connection: rules
+/// can send one proxy through several interfaces.
 pub struct PerBinding<T>(Vec<(Option<OutboundInterface>, T)>);
 
 impl<T> Default for PerBinding<T> {
@@ -179,23 +192,29 @@ impl<T> PerBinding<T> {
     pub fn get(&self, iface: Option<&OutboundInterface>) -> Option<&T> {
         self.0
             .iter()
-            .find(|(bound, _)| same_binding(bound.as_ref(), iface))
+            .find(|(bound, _)| same_interface(bound.as_ref(), iface))
             .map(|(_, value)| value)
     }
 
     /// Keeps `value` for `iface`. Returns what it replaces, and what was kept
-    /// for interfaces that are gone or bind differently now, for the caller
-    /// to close.
+    /// for interfaces that are gone now, for the caller to close.
     pub fn insert(&mut self, iface: Option<OutboundInterface>, value: T) -> Vec<T> {
+        // When listing interfaces fails, nothing is taken for gone.
+        let present: Option<Vec<(u32, String)>> = NetworkInterface::show()
+            .ok()
+            .map(|all| all.into_iter().map(|i| (i.index, i.name)).collect());
         let (retired, kept) =
             std::mem::take(&mut self.0)
                 .into_iter()
                 .partition(|(bound, _)| {
-                    same_binding(bound.as_ref(), iface.as_ref())
-                        || bound.as_ref().is_some_and(|bound| {
-                            get_interface_by_name(&bound.name)
-                                .is_none_or(|now| !now.same_binding(bound))
-                        })
+                    same_interface(bound.as_ref(), iface.as_ref())
+                        || bound.as_ref().zip(present.as_ref()).is_some_and(
+                            |(bound, present)| {
+                                !present.iter().any(|(index, name)| {
+                                    *index == bound.index && *name == bound.name
+                                })
+                            },
+                        )
                 });
         self.0 = kept;
         self.0.push((iface, value));
@@ -438,6 +457,15 @@ mod tests {
         assert_eq!(cache.get(Some(&gone)), None);
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));
         assert_eq!(cache.get(None), Some(&"unbound again"));
+
+        // The interface gained an address family: same connection.
+        let with_v6 = OutboundInterface {
+            addr_v6: Some("2001:db8::7".parse().unwrap()),
+            ..lo.clone()
+        };
+        assert_eq!(cache.get(Some(&with_v6)), Some(&"lo"));
+        assert_eq!(cache.insert(None, "unbound once more"), ["unbound again"]);
+        assert_eq!(cache.get(Some(&lo)), Some(&"lo"));
     }
 
     #[test]
