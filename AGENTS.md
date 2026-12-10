@@ -1,6 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+# ClashRS Development Guide
 
 ## Project Overview
 
@@ -103,6 +101,10 @@ Tests are located in `clash_lib/tests/` and include:
 - Integration tests with Docker containers for various proxy protocols
 
 Set `CLASH_RS_CI=true` environment variable when running tests to enable CI-specific behavior.
+
+### QEMU guest tests
+
+Use `qemu-test` to verify changes that depend on native TUN interfaces, routes, DNS, or driver installation in the affected Windows x64, Windows ARM64, or macOS x64 guest. Keep ClashRS probes and assertions in `tests/qemu/`; the shared `qemu-test` library handles guest access and lifecycle. For setup, platform commands, and expected results, see the [QEMU testing guide](.github/docs/qemu/README.md).
 
 ## Version Building
 

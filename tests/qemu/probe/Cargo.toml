@@ -1,0 +1,11 @@
+[package]
+name = "wintun-native-qa"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+tun-rs = { version = "=2.8.19", features = ["wintun-embed"] }
+
+[workspace]

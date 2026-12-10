@@ -1,0 +1,2 @@
+pytest==9.2.0
+qemu-test @ git+https://github.com/rust-proxy/qemu-test.git@7c48c72f76c215ba98d551e5c10941908204e7ee

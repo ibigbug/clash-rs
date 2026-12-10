@@ -62,7 +62,6 @@ This generates `build/clashrs.xcframework`.
 ## 🤝 Contributing & Community
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
-- [Windows TUN debugging with QEMU](.github/docs/tun-dev/README.md)
 - [Roadmap](https://github.com/Watfaq/clash-rs/issues/59)
 - [Telegram User Group](https://t.me/thisisnotclash)
 
@@ -77,3 +76,5 @@ pre-commit install
 
 - [Dreamacro/clash](https://github.com/Dreamacro/clash)
 - [eycorsican/leaf](https://github.com/eycorsican/leaf)
+
+[QEMU guest tests for the TUN lifecycle and TCP/UDP echo](.github/docs/qemu/README.md)

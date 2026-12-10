@@ -62,7 +62,6 @@ chmod +x scripts/build_apple.sh
 ## 🤝 参与贡献与社区
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
-- [使用 QEMU 调试 Windows TUN](.github/docs/tun-dev/README.md)
 - [Roadmap（路线图）](https://github.com/Watfaq/clash-rs/issues/59)
 - [Telegram 用户群](https://t.me/thisisnotclash)
 
@@ -77,3 +76,5 @@ pre-commit install
 
 - [Dreamacro/clash](https://github.com/Dreamacro/clash)
 - [eycorsican/leaf](https://github.com/eycorsican/leaf)
+
+[使用 QEMU 测试 TUN 生命周期和 TCP/UDP 回显](.github/docs/qemu/README.md)
