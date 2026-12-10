@@ -1,6 +1,7 @@
 use ipnet::IpNet;
 use tracing::{info, warn};
 
+use super::freebsd_route_get::{default_is_ours, parse_route_get};
 use crate::{
     app::net::OutboundInterface, common::errors::new_io_error,
     config::internal::config::TunConfig,
@@ -47,6 +48,8 @@ struct FibState {
     /// false (partial mode) cleanup must NOT reinstall a default route in FIB 0
     /// since it was never moved.
     route_all: bool,
+    /// true if setup also moved FIB 0's IPv6 default route onto the tun.
+    route_all_v6: bool,
 }
 
 impl FibState {
@@ -65,6 +68,7 @@ impl FibState {
             s.push_str(&format!("gw6={g}\n"));
         }
         s.push_str(&format!("route_all={}\n", self.route_all));
+        s.push_str(&format!("route_all_v6={}\n", self.route_all_v6));
         std::fs::write(state_file(), s)
     }
 
@@ -79,6 +83,7 @@ impl FibState {
                     "gw4" => st.gw4 = Some(v.to_string()),
                     "gw6" => st.gw6 = Some(v.to_string()),
                     "route_all" => st.route_all = v == "true",
+                    "route_all_v6" => st.route_all_v6 = v == "true",
                     _ => {}
                 }
             }
@@ -109,30 +114,11 @@ impl FibState {
 fn restore_stale_state(prev: &FibState) {
     let bypass_fib = prev.fib.unwrap_or(0);
     if prev.route_all {
-        if let Some(gw4) = &prev.gw4 {
-            let _ = run(std::process::Command::new("route")
-                .arg("delete")
-                .arg("default"));
-            let _ = run(std::process::Command::new("route")
-                .arg("add")
-                .arg("default")
-                .arg(gw4));
-            info!(
-                "freebsd tun self-heal: restored FIB 0 IPv4 default -> {}",
-                gw4
-            );
-        }
-        if let Some(gw6) = &prev.gw6 {
-            let _ = run(std::process::Command::new("route")
-                .arg("-6")
-                .arg("delete")
-                .arg("default"));
-            let _ = run(std::process::Command::new("route")
-                .arg("-6")
-                .arg("add")
-                .arg("default")
-                .arg(gw6));
-        }
+        let _ =
+            restore_default(false, prev.gw4.as_deref(), prev.tun_name.as_deref());
+    }
+    if prev.route_all_v6 {
+        let _ = restore_default(true, prev.gw6.as_deref(), prev.tun_name.as_deref());
     }
     uninstall_bypass_default(bypass_fib, prev.gw4.as_deref(), prev.gw6.as_deref());
     FibState::remove();
@@ -140,6 +126,49 @@ fn restore_stale_state(prev: &FibState) {
         "freebsd tun self-heal: cleaned stale state (route_all={}, fib={})",
         prev.route_all, bypass_fib
     );
+}
+
+/// Gives FIB 0's IPv4 or IPv6 default route back to `gateway`, if it still
+/// goes through `tun` or is missing. Otherwise the system has installed a
+/// current one since (DHCP, another network), which a saved gateway would
+/// replace with a stale one.
+fn restore_default(
+    ipv6: bool,
+    gateway: Option<&str>,
+    tun: Option<&str>,
+) -> std::io::Result<()> {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let current = route_get_default(ipv6);
+    if !default_is_ours(current.as_deref(), tun) {
+        info!("freebsd tun: FIB 0 has a new {family} default route, keeping it");
+        return Ok(());
+    }
+    let _ = run(std::process::Command::new("route")
+        .arg(family)
+        .arg("delete")
+        .arg("default"));
+    let Some(gateway) = gateway else {
+        return Ok(());
+    };
+    run(std::process::Command::new("route")
+        .arg(family)
+        .arg("add")
+        .arg("default")
+        .arg(gateway))?;
+    info!("freebsd tun: restored FIB 0 {family} default -> {gateway}");
+    Ok(())
+}
+
+/// `route -n get default` output, if there is a default route.
+fn route_get_default(ipv6: bool) -> Option<String> {
+    let mut cmd = std::process::Command::new("route");
+    if ipv6 {
+        cmd.arg("-6");
+    }
+    let out = cmd.arg("-n").arg("get").arg("default").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Wrap a Command, execute it, log the invocation and return an io::Error on
@@ -249,34 +278,9 @@ fn ensure_fibs(needed: u32) -> std::io::Result<()> {
 /// `setfib N route add default <gw>` fails with `Invalid argument` because the
 /// new FIB has no on-link subnet entry to resolve the gateway).
 fn default_gateway_and_iface(ipv6: bool) -> Option<(String, String)> {
-    let mut cmd = std::process::Command::new("route");
-    if ipv6 {
-        cmd.arg("-6");
-    }
-    cmd.arg("-n").arg("get").arg("default");
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut gw: Option<String> = None;
-    let mut iface: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("gateway:") {
-            let g = rest.trim().to_string();
-            if !g.is_empty() {
-                gw = Some(g);
-            }
-        } else if let Some(rest) = line.strip_prefix("interface:") {
-            let i = rest.trim().to_string();
-            if !i.is_empty() {
-                iface = Some(i);
-            }
-        }
-    }
-    match (gw, iface) {
-        (Some(g), Some(i)) => Some((g, i)),
+    let text = route_get_default(ipv6)?;
+    match parse_route_get(&text) {
+        (Some(gw), Some(iface)) => Some((gw.to_owned(), iface.to_owned())),
         _ => None,
     }
 }
@@ -515,32 +519,49 @@ pub fn setup_policy_routing(
     let _ = run(std::process::Command::new("route")
         .arg("delete")
         .arg("default"));
-    run_idempotent(
+    let moved = run_idempotent(
         std::process::Command::new("route")
             .arg("add")
             .arg("default")
             .arg("-interface")
             .arg(&tun_name),
-    )?;
+    )
+    // Without this, IPv6 traffic would bypass the tun.
+    .and_then(|()| {
+        if !enable_v6 {
+            return Ok(());
+        }
+        let _ = run(std::process::Command::new("route")
+            .arg("-6")
+            .arg("delete")
+            .arg("default"));
+        run_idempotent(
+            std::process::Command::new("route")
+                .arg("-6")
+                .arg("add")
+                .arg("default")
+                .arg("-interface")
+                .arg(&tun_name),
+        )
+    });
 
     // If installing the bypass default fails we must roll FIB 0's default route
     // back so the host does NOT lose connectivity (the most expensive mistake
     // this module can make).
-    if let Err(e) = install_bypass_default(
-        bypass_fib,
-        &gw4,
-        &iface4,
-        gw6.as_deref(),
-        iface6.as_deref(),
-    ) {
-        warn!("install_bypass_default failed, rolling FIB 0 default back: {e}");
-        let _ = run(std::process::Command::new("route")
-            .arg("delete")
-            .arg("default"));
-        let _ = run(std::process::Command::new("route")
-            .arg("add")
-            .arg("default")
-            .arg(&gw4));
+    if let Err(e) = moved.and_then(|()| {
+        install_bypass_default(
+            bypass_fib,
+            &gw4,
+            &iface4,
+            gw6.as_deref(),
+            iface6.as_deref(),
+        )
+    }) {
+        warn!("freebsd tun setup failed, rolling FIB 0 default back: {e}");
+        let _ = restore_default(false, Some(&gw4), Some(&tun_name));
+        if enable_v6 {
+            let _ = restore_default(true, gw6.as_deref(), Some(&tun_name));
+        }
         return Err(e);
     }
 
@@ -550,6 +571,7 @@ pub fn setup_policy_routing(
         gw4: Some(gw4),
         gw6,
         route_all: true,
+        route_all_v6: enable_v6,
     }
     .save()?;
 
@@ -623,6 +645,7 @@ pub fn setup_partial_fib(
         gw4: Some(gw4),
         gw6,
         route_all: false,
+        route_all_v6: false,
     }
     .save()?;
 
@@ -653,27 +676,12 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
     // actually moved it during setup (route_all). Partial mode leaves FIB 0's
     // default untouched, so reinstalling here would duplicate an existing
     // route and produce "route already in table" noise.
+    let tun = state.tun_name.as_deref();
     if state.route_all {
-        let _ = run(std::process::Command::new("route")
-            .arg("delete")
-            .arg("default"));
-        if let Some(gw4) = &state.gw4 {
-            run(std::process::Command::new("route")
-                .arg("add")
-                .arg("default")
-                .arg(gw4))?;
-        }
-        if let Some(gw6) = &state.gw6 {
-            let _ = run(std::process::Command::new("route")
-                .arg("-6")
-                .arg("delete")
-                .arg("default"));
-            let _ = run(std::process::Command::new("route")
-                .arg("-6")
-                .arg("add")
-                .arg("default")
-                .arg(gw6));
-        }
+        restore_default(false, state.gw4.as_deref(), tun)?;
+    }
+    if state.route_all_v6 {
+        let _ = restore_default(true, state.gw6.as_deref(), tun);
     }
 
     // Drop the bypass-FIB default route(s) installed by both modes, plus the

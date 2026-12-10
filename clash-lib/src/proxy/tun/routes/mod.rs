@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "freebsd")]
 mod freebsd;
+#[cfg(any(target_os = "freebsd", test))]
+mod freebsd_route_get;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
