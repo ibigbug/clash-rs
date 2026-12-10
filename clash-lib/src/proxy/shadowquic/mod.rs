@@ -68,7 +68,9 @@ struct BoundSocketFactory {
 impl SocketFactory for BoundSocketFactory {
     async fn create_socket(&self) -> io::Result<socket2::Socket> {
         let socket = self.inner.create_socket().await?;
-        must_bind_socket_on_interface(&socket, &self.iface, socket.domain()?)?;
+        // Bound already; `Socket::domain` is Linux-only.
+        let domain = socket.local_addr()?.domain();
+        must_bind_socket_on_interface(&socket, &self.iface, domain)?;
         Ok(socket)
     }
 }
