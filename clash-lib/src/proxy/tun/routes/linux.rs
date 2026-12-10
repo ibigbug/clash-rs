@@ -516,15 +516,30 @@ fn marked_sockets_never_route_into_the_tun() {
         so_mark: Some(1234.into()),
         ..Default::default()
     };
+    let (tcp, udp) = (socket2::Protocol::TCP, socket2::Protocol::UDP);
     setup_policy_routing(&cfg, &tun).unwrap();
-    let dst = "203.0.113.7".parse().unwrap();
-    assert!(routes_into_tun(dst, None));
-    assert!(!routes_into_tun(dst, Some(1234)));
+    let dst = "203.0.113.7:443".parse().unwrap();
+    assert!(routes_into_tun(dst, tcp, None));
+    assert!(!routes_into_tun(dst, tcp, Some(1234)));
     maybe_routes_clean_up(&cfg).unwrap();
     ip(&["route", "del", "default", "dev", "lo", "table", "23460"]);
+
+    // DNS on the uplink's own subnet: only port-53 rules send it to the TUN.
+    let cfg = TunConfig {
+        dns_interception: TunDnsHijack::Udp53,
+        ..cfg
+    };
+    setup_policy_routing(&cfg, &tun).unwrap();
+    let dns = "192.0.2.53:53".parse().unwrap();
+    assert!(routes_into_tun(dns, udp, None));
+    assert!(!routes_into_tun(dns, tcp, None));
+    assert!(!routes_into_tun(dns, udp, Some(1234)));
+    maybe_routes_clean_up(&cfg).unwrap();
+    ip(&["route", "del", "default", "dev", "lo", "table", "23460"]);
+
     // Partial routes live in the main table: marked sockets need binding.
     ip(&["route", "add", "203.0.113.0/24", "dev", "lo"]);
-    assert!(routes_into_tun(dst, Some(1234)));
+    assert!(routes_into_tun(dst, tcp, Some(1234)));
 }
 
 #[cfg(test)]

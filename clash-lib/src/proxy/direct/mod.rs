@@ -111,12 +111,7 @@ impl OutboundHandler for Handler {
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
-        // The first destination decides; a domain one keeps the binding.
-        let udp = new_dual_stack_udp_socket(
-            sess.iface.as_ref(),
-            sess.so_mark,
-            sess.destination.ip(),
-        )?;
+        let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
         let d = InstrumentedDatagramWrapper::new(OutboundDatagramImpl::new(
             udp, resolver,
         ));

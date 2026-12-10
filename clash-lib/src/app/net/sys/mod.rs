@@ -70,10 +70,14 @@ pub(crate) fn is_receiving_tun(index: u32) -> bool {
     RECEIVING_TUNS.lock().unwrap().contains(&index)
 }
 
-/// Whether a socket with `mark` sending to `dst` would enter one of our TUNs.
-/// When the system cannot tell, assume it would.
-pub(crate) fn routes_into_tun(dst: std::net::IpAddr, mark: Option<u32>) -> bool {
-    route_interface(dst, mark).map_or(true, is_receiving_tun)
+/// Whether a socket with `mark` sending `protocol` to `dst` would enter one of
+/// our TUNs. When the system cannot tell, assume it would.
+pub(crate) fn routes_into_tun(
+    dst: std::net::SocketAddr,
+    protocol: socket2::Protocol,
+    mark: Option<u32>,
+) -> bool {
+    route_interface(dst, protocol, mark).map_or(true, is_receiving_tun)
 }
 
 /// An interface's link state, addresses or routes changed.

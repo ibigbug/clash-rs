@@ -4,7 +4,7 @@ use crate::app::net::{OutboundInterface, SocketMark};
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -72,16 +72,18 @@ fn mark_value(so_mark: Option<SocketMark>) -> Option<u32> {
 /// is unreachable through a physical interface.
 fn binding_for(
     iface: Option<&OutboundInterface>,
-    dst: Option<IpAddr>,
+    dst: Option<SocketAddr>,
+    protocol: socket2::Protocol,
     so_mark: Option<SocketMark>,
 ) -> Option<&OutboundInterface> {
     let iface = iface.filter(|_| !cfg!(target_os = "android"))?;
     match dst {
-        Some(dst) if dst.is_loopback() => None,
+        Some(dst) if dst.ip().is_loopback() => None,
         Some(dst)
             if matches!(iface, OutboundInterface::Detected(_))
                 && !crate::app::net::sys::routes_into_tun(
                     dst,
+                    protocol,
                     mark_value(so_mark),
                 ) =>
         {
@@ -117,7 +119,9 @@ pub async fn new_tcp_stream(
     };
     debug!("created tcp socket");
 
-    if let Some(iface) = binding_for(iface, Some(endpoint.ip()), so_mark) {
+    if let Some(iface) =
+        binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark)
+    {
         must_bind_socket_on_interface(&socket, iface, family)?;
         trace!("tcp socket bound to interface: {socket:?}");
     }
@@ -359,7 +363,8 @@ pub fn new_udp_socket_blocking(
     };
     debug!("created udp socket");
 
-    let bind_iface = binding_for(iface, family_hint.map(|a| a.ip()), so_mark);
+    let bind_iface =
+        binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
     if let Some(iface) = bind_iface {
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(
             |error| {
@@ -456,8 +461,6 @@ pub fn try_create_dualstack_socket(
 pub fn new_dual_stack_udp_socket(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
-    // The destination it is for, when known: see `binding_for`.
-    dst: Option<IpAddr>,
 ) -> std::io::Result<UdpSocket> {
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
@@ -475,7 +478,7 @@ pub fn new_dual_stack_udp_socket(
             ),
         };
 
-    if let Some(iface) = binding_for(iface, dst, so_mark) {
+    if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
             error!("failed to bind socket to interface: {}", x);
@@ -622,9 +625,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tun")]
     fn detected_interfaces_are_bound_only_where_the_tun_would_capture() {
-        let dst: IpAddr = "1.1.1.1".parse().unwrap();
-        let Ok(index) = crate::app::net::sys::route_interface(dst, None) else {
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let tcp = socket2::Protocol::TCP;
+        let Ok(index) = crate::app::net::sys::route_interface(dst, tcp, None) else {
             return; // no route lookup or no route here
         };
         let uplink = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
@@ -643,22 +648,30 @@ mod tests {
 
         // Chosen explicitly: always bound.
         assert_eq!(
-            binding_for(Some(&uplink), Some(dst), None).is_some(),
+            binding_for(Some(&uplink), Some(dst), tcp, None).is_some(),
             !android
         );
         // Detected, and no TUN of ours on the route: the system routes it.
-        assert!(binding_for(Some(&detected), Some(dst), None).is_none());
+        assert!(binding_for(Some(&detected), Some(dst), tcp, None).is_none());
         // Unknown destination: bound, to be safe.
-        assert_eq!(binding_for(Some(&detected), None, None).is_some(), !android);
+        assert_eq!(
+            binding_for(Some(&detected), None, tcp, None).is_some(),
+            !android
+        );
         assert!(
-            binding_for(Some(&uplink), Some("127.0.0.1".parse().unwrap()), None)
-                .is_none()
+            binding_for(
+                Some(&uplink),
+                Some("127.0.0.1:443".parse().unwrap()),
+                tcp,
+                None
+            )
+            .is_none()
         );
 
         // Pretend the route's interface is our TUN.
         let _tun = crate::app::net::ReceivingTun::register(index);
         assert_eq!(
-            binding_for(Some(&detected), Some(dst), None).is_some(),
+            binding_for(Some(&detected), Some(dst), tcp, None).is_some(),
             !android
         );
     }
@@ -699,7 +712,7 @@ mod tests {
     /// Without an iface: socket is bound and IPv4-mapped round-trip works.
     #[tokio::test]
     async fn test_dual_stack_no_iface_is_bound_and_sends_ipv4_mapped() {
-        let sock = new_dual_stack_udp_socket(None, None, None)
+        let sock = new_dual_stack_udp_socket(None, None)
             .expect("failed to create dual-stack socket");
 
         let local = sock.local_addr().expect("local_addr failed");
@@ -750,7 +763,7 @@ mod tests {
             return;
         };
 
-        let result = new_dual_stack_udp_socket(Some(&iface), None, None);
+        let result = new_dual_stack_udp_socket(Some(&iface), None);
 
         // On Linux, SO_BINDTODEVICE requires CAP_NET_RAW; skip gracefully.
         #[cfg(target_os = "linux")]

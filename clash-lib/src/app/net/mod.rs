@@ -175,6 +175,11 @@ impl OutboundInterface {
             Self::Explicit(info) | Self::Detected(info) => Self::Detected(info),
         }
     }
+
+    /// Both explicit or both detected: sockets are bound alike.
+    fn same_source(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 impl InterfaceInfo {
@@ -194,7 +199,7 @@ pub(crate) fn same_binding(
     b: Option<&OutboundInterface>,
 ) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.same_binding(b),
+        (Some(a), Some(b)) => a.same_source(b) && a.same_binding(b),
         (None, None) => true,
         _ => false,
     }
@@ -207,7 +212,9 @@ fn same_interface(
     b: Option<&OutboundInterface>,
 ) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.index == b.index && a.name == b.name,
+        (Some(a), Some(b)) => {
+            a.same_source(b) && a.index == b.index && a.name == b.name
+        }
         (None, None) => true,
         _ => false,
     }

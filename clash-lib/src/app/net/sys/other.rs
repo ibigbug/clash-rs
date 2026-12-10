@@ -13,7 +13,11 @@ pub fn carries_outbound(_: &OutboundInterface) -> bool {
     true
 }
 
-pub fn route_interface(_: std::net::IpAddr, _: Option<u32>) -> io::Result<u32> {
+pub fn route_interface(
+    _: std::net::SocketAddr,
+    _: socket2::Protocol,
+    _: Option<u32>,
+) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

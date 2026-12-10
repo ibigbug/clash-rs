@@ -113,13 +113,20 @@ pub(crate) fn primary_interface(dump: &[u8]) -> Option<u32> {
 }
 
 /// An `RTM_GETROUTE` request for the route `dst` takes, as for a socket
-/// with `mark`.
-pub(crate) fn route_request(dst: std::net::IpAddr, mark: Option<u32>) -> Vec<u8> {
+/// with `mark` sending IP protocol `ip_proto`. The protocol and port select
+/// rules such as `ipproto udp dport 53`.
+pub(crate) fn route_request(
+    dst: std::net::SocketAddr,
+    ip_proto: u8,
+    mark: Option<u32>,
+) -> Vec<u8> {
     const NLM_F_REQUEST: u16 = 0x1;
     const RTA_DST: u16 = 1;
     const RTA_MARK: u16 = 16;
+    const RTA_IP_PROTO: u16 = 27;
+    const RTA_DPORT: u16 = 29;
 
-    let (family, len, addr) = match dst {
+    let (family, len, addr) = match dst.ip() {
         std::net::IpAddr::V4(ip) => (2u8, 32u8, ip.octets().to_vec()),
         std::net::IpAddr::V6(ip) => (10u8, 128u8, ip.octets().to_vec()),
     };
@@ -134,6 +141,8 @@ pub(crate) fn route_request(dst: std::net::IpAddr, mark: Option<u32>) -> Vec<u8>
     if let Some(mark) = mark {
         attr(RTA_MARK, &mark.to_ne_bytes());
     }
+    attr(RTA_IP_PROTO, &[ip_proto]);
+    attr(RTA_DPORT, &dst.port().to_be_bytes());
     let mut msg = ((HEADER_LEN + payload.len()) as u32).to_ne_bytes().to_vec();
     msg.extend(RTM_GETROUTE.to_ne_bytes());
     msg.extend(NLM_F_REQUEST.to_ne_bytes());
@@ -342,20 +351,25 @@ pub(crate) mod tests {
 
     #[test]
     fn encodes_route_queries() {
-        let req = route_request("192.0.2.7".parse().unwrap(), Some(2468));
+        let req = route_request("192.0.2.7:53".parse().unwrap(), 17, Some(2468));
         let (typ, payload) = messages(&req).next().unwrap();
         assert_eq!(typ, RTM_GETROUTE);
         assert_eq!(&payload[..2], &[2, 32]);
         let attrs: Vec<_> = attributes(payload, RTMSG_LEN).collect();
         assert_eq!(
             attrs,
-            [(1, &[192, 0, 2, 7][..]), (16, &2468u32.to_ne_bytes()[..])]
+            [
+                (1, &[192, 0, 2, 7][..]),
+                (16, &2468u32.to_ne_bytes()[..]),
+                (27, &[17][..]),
+                (29, &[0, 53][..]),
+            ]
         );
 
-        let req = route_request("2001:db8::1".parse().unwrap(), None);
+        let req = route_request("[2001:db8::1]:443".parse().unwrap(), 6, None);
         let (_, payload) = messages(&req).next().unwrap();
         assert_eq!(&payload[..2], &[10, 128]);
-        assert_eq!(attributes(payload, RTMSG_LEN).count(), 1);
+        assert_eq!(attributes(payload, RTMSG_LEN).count(), 3);
 
         let msg = route(24, 254, 6, 0);
         let (_, payload) = messages(&msg).next().unwrap();

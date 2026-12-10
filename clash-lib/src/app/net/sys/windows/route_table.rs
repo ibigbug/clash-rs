@@ -12,11 +12,13 @@ use crate::app::net::{OutboundInterface, find_interface, sys::is_receiving_tun};
 
 /// The interface the system routes `dst` through. Windows has no socket
 /// marks.
+/// Routes do not depend on ports or marks here.
 pub fn route_interface(
-    dst: std::net::IpAddr,
+    dst: std::net::SocketAddr,
+    _protocol: socket2::Protocol,
     _mark: Option<u32>,
 ) -> std::io::Result<u32> {
-    let dst: SOCKADDR_INET = std::net::SocketAddr::from((dst, 0)).into();
+    let dst: SOCKADDR_INET = std::net::SocketAddr::from((dst.ip(), 0)).into();
     let mut route = MIB_IPFORWARD_ROW2::default();
     let mut source = SOCKADDR_INET::default();
     // SAFETY: the pointers are to locals that outlive the call.

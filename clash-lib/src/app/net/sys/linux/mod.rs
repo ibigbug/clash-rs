@@ -46,13 +46,15 @@ mod imp {
         true
     }
 
-    /// The interface a socket with `mark` would send to `dst` through.
+    /// The interface a socket with `mark` would send `protocol` to `dst`
+    /// through.
     pub fn route_interface(
-        dst: std::net::IpAddr,
+        dst: std::net::SocketAddr,
+        protocol: socket2::Protocol,
         mark: Option<u32>,
     ) -> io::Result<u32> {
         let fd = open(0)?;
-        let req = msg::route_request(dst, mark);
+        let req = msg::route_request(dst, i32::from(protocol) as u8, mark);
         // SAFETY: sending a buffer of the given length.
         let sent =
             unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
