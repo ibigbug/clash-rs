@@ -112,22 +112,36 @@ impl FibState {
 /// file. If one exists, this function restores FIB 0's default from the saved
 /// gateway (so the host regains connectivity and the bypass FIB is clean),
 /// removes the stale state, and lets the caller proceed with a fresh setup.
-/// It is best-effort: a missing/None gateway is skipped rather than fatal.
-fn restore_stale_state(prev: &FibState) {
+/// A missing/None gateway is skipped. If restoring fails, the state is kept
+/// and the error returned, so setup stops and a later run can retry.
+fn restore_stale_state(prev: &FibState) -> std::io::Result<()> {
     let bypass_fib = prev.fib.unwrap_or(0);
-    if prev.route_all {
-        let _ =
-            restore_default(false, prev.gw4.as_deref(), prev.tun_name.as_deref());
-    }
-    if prev.route_all_v6 {
-        let _ = restore_default(true, prev.gw6.as_deref(), prev.tun_name.as_deref());
-    }
+    let restored = restore_defaults(prev);
     uninstall_bypass_default(bypass_fib, prev.gw4.as_deref(), prev.gw6.as_deref());
+    restored?;
     FibState::remove();
     info!(
         "freebsd tun self-heal: cleaned stale state (route_all={}, fib={})",
         prev.route_all, bypass_fib
     );
+    Ok(())
+}
+
+/// Restores the FIB 0 defaults `state` moved, both families, returning the
+/// first error.
+fn restore_defaults(state: &FibState) -> std::io::Result<()> {
+    let tun = state.tun_name.as_deref();
+    let v4 = state
+        .route_all
+        .then(|| restore_default(false, state.gw4.as_deref(), tun));
+    let v6 = state
+        .route_all_v6
+        .then(|| restore_default(true, state.gw6.as_deref(), tun));
+    [v4, v6]
+        .into_iter()
+        .flatten()
+        .find_map(Result::err)
+        .map_or(Ok(()), Err)
 }
 
 /// Gives FIB 0's IPv4 or IPv6 default route back to `gateway`, if it still
@@ -514,7 +528,7 @@ pub fn setup_policy_routing(
             prev.fib.unwrap_or(bypass_fib),
             prev.gw4.as_deref().unwrap_or("?"),
         );
-        restore_stale_state(&prev);
+        restore_stale_state(&prev)?;
     }
 
     // Capture the real default gateway *and* the outgoing interface *before*
@@ -539,6 +553,18 @@ pub fn setup_policy_routing(
     };
 
     ensure_fibs(bypass_fib + 1)?;
+
+    // Saved first: if we are killed or rollback fails, the next run restores
+    // FIB 0 from it.
+    let state = FibState {
+        tun_name: Some(tun_name.clone()),
+        fib: Some(bypass_fib),
+        gw4: Some(gw4.clone()),
+        gw6: gw6.clone(),
+        route_all: true,
+        route_all_v6: enable_v6,
+    };
+    state.save()?;
 
     // Switch FIB 0 (default routing table) over to the tun interface. The
     // `add` is idempotent in case FIB 0 default already points at the tun
@@ -575,36 +601,24 @@ pub fn setup_policy_routing(
     // If installing the bypass default fails we must roll FIB 0's default route
     // back so the host does NOT lose connectivity (the most expensive mistake
     // this module can make).
-    // Without the state file, a later run could not restore FIB 0 either.
-    let set_up = moved
-        .and_then(|()| {
-            install_bypass_default(
-                bypass_fib,
-                &gw4,
-                &iface4,
-                gw6.as_deref(),
-                iface6.as_deref(),
-                enable_v6,
-            )
-        })
-        .and_then(|()| {
-            FibState {
-                tun_name: Some(tun_name.clone()),
-                fib: Some(bypass_fib),
-                gw4: Some(gw4.clone()),
-                gw6: gw6.clone(),
-                route_all: true,
-                route_all_v6: enable_v6,
-            }
-            .save()
-        });
+    let set_up = moved.and_then(|()| {
+        install_bypass_default(
+            bypass_fib,
+            &gw4,
+            &iface4,
+            gw6.as_deref(),
+            iface6.as_deref(),
+            enable_v6,
+        )
+    });
     if let Err(e) = set_up {
         warn!("freebsd tun setup failed, rolling FIB 0 default back: {e}");
-        let _ = restore_default(false, Some(&gw4), Some(&tun_name));
-        if enable_v6 {
-            let _ = restore_default(true, gw6.as_deref(), Some(&tun_name));
-        }
+        let restored = restore_defaults(&state);
         uninstall_bypass_default(bypass_fib, Some(&gw4), gw6.as_deref());
+        match restored {
+            Ok(()) => FibState::remove(),
+            Err(r) => warn!("freebsd tun: rollback failed, state kept: {r}"),
+        }
         return Err(e);
     }
 
@@ -642,7 +656,7 @@ pub fn setup_partial_fib(
             prev.fib.unwrap_or(bypass_fib),
             prev.gw4.as_deref().unwrap_or("?"),
         );
-        restore_stale_state(&prev);
+        restore_stale_state(&prev)?;
     }
 
     let (gw4, iface4) = default_gateway_and_iface(false)?.ok_or_else(|| {
@@ -718,13 +732,7 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
     // actually moved it during setup (route_all). Partial mode leaves FIB 0's
     // default untouched, so reinstalling here would duplicate an existing
     // route and produce "route already in table" noise.
-    let tun = state.tun_name.as_deref();
-    let v4 = state
-        .route_all
-        .then(|| restore_default(false, state.gw4.as_deref(), tun));
-    let v6 = state
-        .route_all_v6
-        .then(|| restore_default(true, state.gw6.as_deref(), tun));
+    let restored = restore_defaults(&state);
 
     // Drop the bypass-FIB default route(s) installed by both modes, plus the
     // on-link host route(s) we added for the gateways (see
@@ -732,9 +740,7 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
     uninstall_bypass_default(bypass_fib, state.gw4.as_deref(), state.gw6.as_deref());
 
     // Kept on failure, so the next setup tries restoring again.
-    if let Some(e) = [v4, v6].into_iter().flatten().find_map(Result::err) {
-        return Err(e);
-    }
+    restored?;
     FibState::remove();
     info!(
         "freebsd tun routing cleaned up (fib {} restored to 0, route_all={})",
