@@ -289,12 +289,17 @@ fn ensure_fibs(needed: u32) -> std::io::Result<()> {
 /// the gateway on-link before installing a `default -> <gw>` route (otherwise
 /// `setfib N route add default <gw>` fails with `Invalid argument` because the
 /// new FIB has no on-link subnet entry to resolve the gateway).
-fn default_gateway_and_iface(ipv6: bool) -> Option<(String, String)> {
-    let text = route_get_default(ipv6).ok().flatten()?;
-    match parse_route_get(&text) {
+/// `None` if there is no such default route; an error if the lookup failed.
+fn default_gateway_and_iface(
+    ipv6: bool,
+) -> std::io::Result<Option<(String, String)>> {
+    let Some(text) = route_get_default(ipv6)? else {
+        return Ok(None);
+    };
+    Ok(match parse_route_get(&text) {
         (Some(gw), Some(iface)) => Some((gw.to_owned(), iface.to_owned())),
         _ => None,
-    }
+    })
 }
 
 /// Ensure the FreeBSD tun/tap network interface (and its `/dev/<name>` device
@@ -510,7 +515,7 @@ pub fn setup_policy_routing(
     // Capture the real default gateway *and* the outgoing interface *before*
     // we touch FIB 0 — the bypass FIB needs the interface to mark the gateway
     // on-link (see `install_bypass_default`).
-    let (gw4, iface4) = default_gateway_and_iface(false).ok_or_else(|| {
+    let (gw4, iface4) = default_gateway_and_iface(false)?.ok_or_else(|| {
         new_io_error(
             "freebsd tun route_all requires an existing IPv4 default route to back \
              up into the bypass FIB"
@@ -518,7 +523,9 @@ pub fn setup_policy_routing(
         )
     })?;
     let (gw6, iface6) = if enable_v6 {
-        match default_gateway_and_iface(true) {
+        // An unknown IPv6 default must not be replaced: it could not be
+        // restored.
+        match default_gateway_and_iface(true)? {
             Some((g, i)) => (Some(g), Some(i)),
             None => (None, None),
         }
@@ -633,7 +640,7 @@ pub fn setup_partial_fib(
         restore_stale_state(&prev);
     }
 
-    let (gw4, iface4) = default_gateway_and_iface(false).ok_or_else(|| {
+    let (gw4, iface4) = default_gateway_and_iface(false)?.ok_or_else(|| {
         new_io_error(
             "freebsd tun (partial) requires an existing IPv4 default route to back \
              up into the bypass FIB"
@@ -641,7 +648,9 @@ pub fn setup_partial_fib(
         )
     })?;
     let (gw6, iface6) = if enable_v6 {
-        match default_gateway_and_iface(true) {
+        // An unknown IPv6 default must not be replaced: it could not be
+        // restored.
+        match default_gateway_and_iface(true)? {
             Some((g, i)) => (Some(g), Some(i)),
             None => (None, None),
         }
