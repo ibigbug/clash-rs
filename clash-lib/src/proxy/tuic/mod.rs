@@ -24,7 +24,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::{OutboundInterface, binding_changed},
+        net::PerBinding,
     },
     proxy::{
         DialWithConnector,
@@ -91,15 +91,14 @@ pub struct Handler {
     /// Shared with the Wind outbound; cancelling it on drop stops the
     /// reconnect supervisor and closes the connection.
     ctx: Arc<AppContext>,
-    outbound: Mutex<Option<Connected>>,
+    outbound: Mutex<PerBinding<Connected>>,
 }
 
 /// An outbound, its context and the interface it was built for.
 struct Connected {
     outbound: Arc<TuicOutbound>,
-    /// A child of the handler's: cancelled when the outbound is replaced.
+    /// A child of the handler's: cancelled when the outbound is retired.
     ctx: Arc<AppContext>,
-    iface: Option<OutboundInterface>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -209,7 +208,7 @@ impl Handler {
         Self {
             opts,
             ctx: Arc::new(AppContext::default()),
-            outbound: Mutex::new(None),
+            outbound: Mutex::default(),
         }
     }
 
@@ -350,22 +349,16 @@ impl Handler {
         Ok(Arc::new(outbound))
     }
 
-    /// The shared outbound, built again when the session's interface differs
-    /// from the one it was built for: the network changed.
+    /// The outbound for the session's interface binding.
     async fn get_outbound(
         &self,
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
     ) -> Result<(Arc<TuicOutbound>, Arc<AppContext>)> {
-        let mut current = self.outbound.lock().await;
-        if let Some(c) = current.as_ref()
-            && !binding_changed(c.iface.as_ref(), sess.iface.as_ref())
-        {
+        // Wind reconnects by itself: one outbound per binding is enough.
+        let mut outbounds = self.outbound.lock().await;
+        if let Some(c) = outbounds.get(sess.iface.as_ref()) {
             return Ok((c.outbound.clone(), c.ctx.clone()));
-        }
-        if let Some(old) = current.take() {
-            tracing::debug!("outbound interface changed, reconnecting TUIC");
-            old.ctx.token.cancel();
         }
         let ctx = Arc::new(AppContext {
             tasks: Default::default(),
@@ -378,11 +371,16 @@ impl Handler {
             sess,
         )
         .await?;
-        *current = Some(Connected {
-            outbound: outbound.clone(),
-            ctx: ctx.clone(),
-            iface: sess.iface.clone(),
-        });
+        let retired = outbounds.insert(
+            sess.iface.clone(),
+            Connected {
+                outbound: outbound.clone(),
+                ctx: ctx.clone(),
+            },
+        );
+        for retired in retired {
+            retired.ctx.token.cancel();
+        }
         Ok((outbound, ctx))
     }
 
@@ -603,7 +601,7 @@ mod tests {
             .outbound
             .lock()
             .await
-            .as_ref()
+            .get(None)
             .expect("outbound must be initialized")
             .outbound
             .clone();
@@ -972,7 +970,7 @@ mod tests {
             .outbound
             .lock()
             .await
-            .as_ref()
+            .get(None)
             .expect("outbound must be initialized")
             .outbound
             .clone();

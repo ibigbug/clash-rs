@@ -25,7 +25,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::{OutboundInterface, binding_changed},
+        net::{OutboundInterface, PerBinding},
     },
     common::errors::new_io_error,
     proxy::utils::must_bind_socket_on_interface,
@@ -76,23 +76,22 @@ impl SocketFactory for BoundSocketFactory {
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
-    iface: Option<OutboundInterface>,
     connection: SQConn,
 }
 
 impl CachedConnection {
-    /// The connection, if it is open and bound as `sess` needs.
-    fn live(&self, sess: &Session) -> Option<SQConn> {
-        (self.connection.close_reason().is_none()
-            && !binding_changed(self.iface.as_ref(), sess.iface.as_ref()))
-        .then(|| self.connection.clone())
+    fn live(&self) -> Option<SQConn> {
+        self.connection
+            .close_reason()
+            .is_none()
+            .then(|| self.connection.clone())
     }
 }
 
 pub struct Handler {
     name: String,
     opts: HandlerOptions,
-    conn: RwLock<Option<CachedConnection>>,
+    conn: RwLock<PerBinding<CachedConnection>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -170,32 +169,40 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<SQConn> {
+        let iface = sess.iface.as_ref();
         if let Some(conn) = self
             .conn
             .read()
             .await
-            .as_ref()
-            .and_then(|cached| cached.live(sess))
+            .get(iface)
+            .and_then(CachedConnection::live)
         {
             return Ok(conn);
         }
         let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.as_ref().and_then(|cached| cached.live(sess)) {
+        if let Some(conn) = cached.get(iface).and_then(CachedConnection::live) {
             return Ok(conn);
         }
         let addr = self
-            .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
+            .resolve_peer(resolver, cached.get(iface).map(|c| c.peer))
             .await?;
         let ep = self.prepare_endpoint(sess, addr);
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
-        *cached = Some(CachedConnection {
-            _endpoint: ep,
-            peer: addr,
-            iface: sess.iface.clone(),
-            connection: newconn.clone(),
-        });
+        let retired = cached.insert(
+            sess.iface.clone(),
+            CachedConnection {
+                _endpoint: ep,
+                peer: addr,
+                connection: newconn.clone(),
+            },
+        );
+        for retired in retired {
+            retired
+                .connection
+                .close(0u32.into(), b"outbound interface gone");
+        }
         Ok(newconn)
     }
 }

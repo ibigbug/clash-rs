@@ -14,7 +14,7 @@ use crate::{
         net::{OutboundInterface, get_interface_by_name},
     },
     common::errors::new_io_error,
-    proxy::{AnyOutboundHandler, datagram::UdpPacket},
+    proxy::{AnyOutboundHandler, OutboundType, datagram::UdpPacket},
     session::{Network, Session, SocksAddr, Type},
 };
 use futures::{SinkExt, StreamExt};
@@ -170,16 +170,19 @@ impl RuntimeProvider for DnsRuntimeProvider {
             typ: Type::Ignore,
             destination: server_addr.into(),
             so_mark: self.so_mark,
-            // A local server is unreachable through a physical interface.
-            iface: self
-                .iface
-                .clone()
-                .filter(|_| !server_addr.ip().is_loopback()),
+            iface: self.iface.clone(),
             ..Default::default()
         };
 
         Box::pin(async move {
             let outbound = provider.pick_outbound(&mut sess).await;
+            // A local server is unreachable through a physical interface;
+            // a proxy still needs it to reach its server.
+            if server_addr.ip().is_loopback()
+                && matches!(outbound.proto(), OutboundType::Direct)
+            {
+                sess.iface = None;
+            }
             outbound
                 .connect_datagram(&sess, dns)
                 .await
@@ -319,7 +322,8 @@ mod tests {
                 .await
                 .is_ok()
         );
-        #[cfg(not(target_os = "android"))]
+        // Binding is skipped on Android and FreeBSD.
+        #[cfg(not(any(target_os = "android", target_os = "freebsd")))]
         assert!(
             provider
                 .bind_udp(any, "192.0.2.53:53".parse().unwrap())

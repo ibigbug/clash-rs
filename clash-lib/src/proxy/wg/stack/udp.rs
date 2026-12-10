@@ -9,6 +9,7 @@ pub struct UdpPair {
     recv: tokio::sync::mpsc::Receiver<UdpPacket>,
 
     pkt: Option<UdpPacket>,
+    tunnel: Option<super::tcp::KeepAlive>,
 }
 
 impl UdpPair {
@@ -20,7 +21,13 @@ impl UdpPair {
             send,
             recv,
             pkt: None,
+            tunnel: None,
         }
+    }
+
+    /// Keeps `tunnel` alive for as long as this socket.
+    pub fn keep_alive(&mut self, tunnel: super::tcp::KeepAlive) {
+        self.tunnel = Some(tunnel);
     }
 }
 

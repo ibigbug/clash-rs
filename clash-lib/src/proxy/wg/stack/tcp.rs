@@ -14,6 +14,7 @@ pub struct SocketPair {
     pub write: Sender<Bytes>,
 
     read_buf: BytesMut,
+    tunnel: Option<KeepAlive>,
 }
 
 impl SocketPair {
@@ -22,9 +23,18 @@ impl SocketPair {
             read,
             write,
             read_buf: BytesMut::new(),
+            tunnel: None,
         }
     }
+
+    /// Keeps `tunnel` alive for as long as this socket.
+    pub fn keep_alive(&mut self, tunnel: KeepAlive) {
+        self.tunnel = Some(tunnel);
+    }
 }
+
+/// What a socket keeps alive: the tunnel that carries it.
+pub type KeepAlive = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 impl AsyncRead for SocketPair {
     fn poll_read(

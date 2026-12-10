@@ -12,7 +12,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::{OutboundInterface, binding_changed},
+        net::PerBinding,
     },
     common::errors::{map_io_error, new_io_error},
     impl_default_connector,
@@ -71,8 +71,8 @@ impl Drop for Inner {
 
 pub struct Handler {
     opts: HandlerOptions,
-    /// The tunnel and the interface it was built for.
-    inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
+    /// A tunnel per binding; each socket keeps its tunnel running.
+    inner: Mutex<PerBinding<Arc<Inner>>>,
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -91,30 +91,25 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            inner: Mutex::new(None),
+            inner: Mutex::default(),
 
             connector: Default::default(),
         }
     }
 
-    /// The shared tunnel, built again when the session's interface differs
-    /// from the one it was built for: the network changed.
+    /// The tunnel for the session's interface binding.
     async fn initialize_inner(
         &self,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
     ) -> Result<Arc<Inner>, Error> {
-        let mut current = self.inner.lock().await;
-        if let Some((inner, iface)) = current.as_ref()
-            && !binding_changed(iface.as_ref(), sess.iface.as_ref())
-        {
+        let mut tunnels = self.inner.lock().await;
+        if let Some(inner) = tunnels.get(sess.iface.as_ref()) {
             return Ok(inner.clone());
         }
-        if current.take().is_some() {
-            tracing::debug!("outbound interface changed, reconnecting WireGuard");
-        }
         let inner = Arc::new(self.build_inner(resolver, sess).await?);
-        *current = Some((inner.clone(), sess.iface.clone()));
+        // Retired tunnels stop once their last socket closes.
+        tunnels.insert(sess.iface.clone(), inner.clone());
         Ok(inner)
     }
 
@@ -306,7 +301,8 @@ impl OutboundHandler for Handler {
 
         let remote = (ip, sess.destination.port()).into();
 
-        let socket = inner.device_manager.new_tcp_socket(remote).await;
+        let mut socket = inner.device_manager.new_tcp_socket(remote).await;
+        socket.keep_alive(inner);
         let chained = InstrumentedStreamWrapper::new(socket);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
@@ -323,7 +319,8 @@ impl OutboundHandler for Handler {
             .await
             .map_err(map_io_error)?;
 
-        let socket = inner.device_manager.new_udp_socket().await;
+        let mut socket = inner.device_manager.new_udp_socket().await;
+        socket.keep_alive(inner);
         let chained = InstrumentedDatagramWrapper::new(socket);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
