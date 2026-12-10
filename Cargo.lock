@@ -4643,8 +4643,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libcronet"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6a529b67a8d4791a310d3b628c74de1104bee4585cae882847129169a9c9794"
+source = "git+https://github.com/rust-proxy/cronet-rs?rev=1e83a9ec112bc19da3abc72ffc2c2e75849e29a9#1e83a9ec112bc19da3abc72ffc2c2e75849e29a9"
 dependencies = [
  "libcronet-sys",
  "log",
@@ -4657,8 +4656,7 @@ dependencies = [
 [[package]]
 name = "libcronet-sys"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9aa341bde773b043bc0962fc4814e5d78d67185f01d664d4530030a32f896f4"
+source = "git+https://github.com/rust-proxy/cronet-rs?rev=1e83a9ec112bc19da3abc72ffc2c2e75849e29a9#1e83a9ec112bc19da3abc72ffc2c2e75849e29a9"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -12136,7 +12134,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 [[package]]
 name = "wind-base"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12153,7 +12151,7 @@ dependencies = [
 [[package]]
 name = "wind-core"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12176,7 +12174,7 @@ dependencies = [
 [[package]]
 name = "wind-geodata"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "geosite-rs",
  "memmap2",
@@ -12188,7 +12186,7 @@ dependencies = [
 [[package]]
 name = "wind-naive"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "async-trait",
  "eyre",
@@ -12206,7 +12204,7 @@ dependencies = [
 [[package]]
 name = "wind-quic"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -12228,7 +12226,7 @@ dependencies = [
 [[package]]
 name = "wind-rule"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "ipnet",
  "regex",
@@ -12237,7 +12235,7 @@ dependencies = [
 [[package]]
 name = "wind-sniff"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "bytes",
  "eyre",
@@ -12253,7 +12251,7 @@ dependencies = [
 [[package]]
 name = "wind-tuic"
 version = "0.2.0"
-source = "git+https://github.com/rust-proxy/wind?rev=071024d3b1d746884fe96eb7e599b0df8f542ec8#071024d3b1d746884fe96eb7e599b0df8f542ec8"
+source = "git+https://github.com/rust-proxy/wind?rev=e6340c88427064a63a361bd9353338bcccc2ed0a#e6340c88427064a63a361bd9353338bcccc2ed0a"
 dependencies = [
  "arc-swap",
  "async-trait",
