@@ -170,7 +170,11 @@ impl RuntimeProvider for DnsRuntimeProvider {
             typ: Type::Ignore,
             destination: server_addr.into(),
             so_mark: self.so_mark,
-            iface: self.iface.clone(),
+            // A local server is unreachable through a physical interface.
+            iface: self
+                .iface
+                .clone()
+                .filter(|_| !server_addr.ip().is_loopback()),
             ..Default::default()
         };
 
@@ -283,5 +287,44 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         let res = ready!(state.datagram.poll_flush_unpin(cx));
         state.flush_pending = false;
         Poll::Ready(res.map(|_| buf.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_net::runtime::RuntimeProvider;
+
+    use super::DnsRuntimeProvider;
+    use crate::app::net::OutboundInterface;
+
+    #[tokio::test]
+    async fn udp_to_a_local_server_is_not_bound_to_the_interface() {
+        // Binding to this interface fails on every platform.
+        let missing = OutboundInterface {
+            name: "missing-clashrs-test-interface".into(),
+            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 9999,
+            mac_addr: None,
+        };
+        let provider = DnsRuntimeProvider::new_direct(Some(missing), None);
+        let any = "0.0.0.0:0".parse().unwrap();
+        assert!(
+            provider
+                .bind_udp(any, "127.0.0.1:53".parse().unwrap())
+                .await
+                .is_ok()
+        );
+        #[cfg(not(target_os = "android"))]
+        assert!(
+            provider
+                .bind_udp(any, "192.0.2.53:53".parse().unwrap())
+                .await
+                .is_err()
+        );
     }
 }
