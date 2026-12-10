@@ -1,9 +1,7 @@
 pub use super::dns_client::DNSNetMode;
 use crate::{
     Error,
-    app::net::{
-        OutboundInterface, SocketMark, get_interface_by_name, get_outbound_interface,
-    },
+    app::net::{OutboundInterface, SocketMark, get_interface_by_name},
     common::trie,
     config::def::{DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet},
 };
@@ -265,19 +263,15 @@ impl Config {
                 host: host.to_owned(),
                 port,
                 net,
+                // `auto` follows the outbound interface as it changes.
                 interface: iface
-                    .map(|x| match x.as_str() {
-                        "auto" => {
-                            get_outbound_interface().ok_or(Error::InvalidConfig(
-                                "DNS nameserver [auto] no outbound interface found"
-                                    .into(),
-                            ))
-                        }
-                        name => get_interface_by_name(name).ok_or(
-                            Error::InvalidConfig(format!(
+                    .filter(|name| name != "auto")
+                    .map(|name| {
+                        get_interface_by_name(&name).ok_or(Error::InvalidConfig(
+                            format!(
                                 "DNS nameserver [{i}] invalid interface: {name}"
-                            )),
-                        ),
+                            ),
+                        ))
                     })
                     .transpose()?,
                 proxy,
@@ -766,6 +760,19 @@ mod tests {
         let _sock: std::net::SocketAddr = format!("{}:{}", ns[0].host, ns[0].port)
             .parse()
             .expect("address should parse to SocketAddr");
+    }
+
+    #[test]
+    fn auto_nameserver_interface_follows_the_outbound_interface() {
+        let ns = Config::parse_nameserver(&["1.1.1.1#interface=auto".to_owned()])
+            .unwrap();
+        assert!(ns[0].interface.is_none());
+        assert!(
+            Config::parse_nameserver(&[
+                "1.1.1.1#interface=missing-clashrs-test-interface".to_owned()
+            ])
+            .is_err()
+        );
     }
 
     #[test]
