@@ -80,10 +80,11 @@ detection when ClashRS loads a TUN profile. If omitted or set to `true`,
 ClashRS detects the interface during setup. An explicit `interface` or
 `interface-name` takes precedence.
 
-On iOS and tvOS, ClashRS never detects the interface, whatever this setting
-says: traffic of the Network Extension itself does not enter its own tunnel,
-so outbound sockets stay unbound unless `interface-name` or a rule's
-interface option names one.
+On iOS and tvOS, the TUN never detects an outbound interface, whatever this
+setting says: traffic of the Network Extension itself does not enter its own
+tunnel, so outbound sockets stay unbound unless `interface-name` or a rule's
+interface option names one. A nameserver with `#interface=auto` still looks
+one up for its own connections.
 
 On macOS and Windows, ClashRS also follows network changes while the TUN runs,
 such as waking from sleep, joining another Wi-Fi network, or a default route
