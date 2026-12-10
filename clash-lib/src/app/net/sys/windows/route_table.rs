@@ -8,10 +8,7 @@ use windows::Win32::{
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET},
 };
 
-use crate::app::net::{
-    OutboundInterface, find_interface,
-    sys::{ReceivingTun, is_receiving_tun},
-};
+use crate::app::net::{OutboundInterface, find_interface, sys::is_receiving_tun};
 
 /// The interface the system routes `dst` through. Windows has no socket
 /// marks.
@@ -103,6 +100,7 @@ mod tests {
     #[cfg(feature = "tun")]
     #[test]
     fn receiving_tun_is_excluded_until_forwarding_stops() {
+        use crate::app::net::ReceivingTun;
         let index = 12001;
         let routes = [route(index, 0, 0), route(12002, 0, 10)];
         let best = || best_default_route(&routes, |_| Some(0));

@@ -53,6 +53,17 @@ fn outbound_tcp_keepalive() -> TcpKeepalive {
     keepalive
 }
 
+/// Only Linux routes by socket marks.
+fn mark_value(so_mark: Option<SocketMark>) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    return so_mark.map(u32::from);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = so_mark;
+        None
+    }
+}
+
 /// The interface a socket sending to `dst` must be bound to, if any.
 ///
 /// A detected interface only keeps our traffic out of the TUN: it is bound
@@ -71,7 +82,7 @@ fn binding_for(
             if iface.on_demand
                 && !crate::app::net::sys::routes_into_tun(
                     dst,
-                    so_mark.map(u32::from),
+                    mark_value(so_mark),
                 ) =>
         {
             None
