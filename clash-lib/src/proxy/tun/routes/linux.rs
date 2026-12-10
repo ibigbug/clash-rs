@@ -174,7 +174,11 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
     let intercepts_dns = matches!(cfg.dns_interception, TunDnsHijack::Udp53)
         || dns_wildcard
         || !dns_addresses.is_empty();
-    if let Some(mark) = mark.as_deref().filter(|_| intercepts_dns) {
+    // Mark 0 would match every unmarked packet.
+    let own_mark = mark
+        .as_deref()
+        .filter(|_| cfg.so_mark.is_some_and(|m| u32::from(m) != 0));
+    if let Some(mark) = own_mark.filter(|_| intercepts_dns) {
         let families: &[_] = if cfg.gateway_v6.is_some() {
             &["-4", "-6"]
         } else {
@@ -453,6 +457,30 @@ fn our_own_dns_queries_bypass_the_interception() {
         assert_eq!(ip(&["rule", "show"]), before);
         ip(&["route", "del", "default", "dev", "lo", "table", "23459"]);
     }
+    // With mark 0 there is nothing to tell our queries apart: all are
+    // intercepted.
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23459,
+        so_mark: Some(0.into()),
+        dns_interception: TunDnsHijack::Udp53,
+        ..Default::default()
+    };
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let route = ip(&[
+        "route",
+        "get",
+        "192.0.2.53",
+        "ipproto",
+        "udp",
+        "dport",
+        "53",
+    ]);
+    assert!(route.contains(" dev lo "), "mark 0: {route}");
+    maybe_routes_clean_up(&cfg).unwrap();
+    assert_eq!(ip(&["rule", "show"]), before);
+    ip(&["route", "del", "default", "dev", "lo", "table", "23459"]);
 }
 
 #[cfg(test)]

@@ -168,6 +168,21 @@ mod imp {
                 .filter_map(|(_, payload)| msg::address(payload))
                 .map(|addr| (addr.key, addr.flags))
                 .collect();
+            // Changes queued while the snapshot was taken may already be in
+            // it: report them all rather than drop them as unchanged.
+            let mut pending = VecDeque::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match recv(&fd, &mut buf) {
+                    Ok(n) => {
+                        pending.extend(msg::messages(&buf[..n]).flat_map(
+                            |(typ, payload)| msg::link_event(typ, payload),
+                        ))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
             // SAFETY: the `OwnedFd` keeps the descriptor open for as long as
             // the `AsyncFd` owns it.
             let fd =
@@ -175,7 +190,7 @@ mod imp {
                     .map_err(io::Error::from)?;
             Ok(Self {
                 fd,
-                pending: VecDeque::new(),
+                pending,
                 addresses,
             })
         }
@@ -234,7 +249,13 @@ mod imp {
 
         #[test]
         fn finds_the_interface_of_the_default_route() {
-            let route = ip(&["-4", "route", "show", "default", "table", "main"]);
+            let Ok(out) = Command::new("ip")
+                .args(["-4", "route", "show", "default", "table", "main"])
+                .output()
+            else {
+                return; // no iproute2 here
+            };
+            let route = String::from_utf8(out.stdout).unwrap();
             let Some(dev) = route
                 .split_whitespace()
                 .skip_while(|word| *word != "dev")
