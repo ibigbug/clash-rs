@@ -154,6 +154,19 @@ impl OutboundInterface {
     }
 }
 
+/// Whether a connection made through `built` must be made again for a
+/// session bound to `now`: the outbound interface changed since.
+pub fn binding_changed(
+    built: Option<&OutboundInterface>,
+    now: Option<&OutboundInterface>,
+) -> bool {
+    match (built, now) {
+        (Some(built), Some(now)) => !built.same_binding(now),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 impl std::fmt::Display for OutboundInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -352,6 +365,27 @@ mod tests {
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
         assert_eq!(current.same_binding(&renumbered), cfg!(windows));
         assert!(!current.same_binding(&iface("192.0.2.10", None)));
+    }
+
+    #[test]
+    fn connections_are_made_again_when_the_binding_changes() {
+        use super::binding_changed;
+        let iface = |index: u32| OutboundInterface {
+            name: format!("en{index}"),
+            addr_v4: Some("192.0.2.10".parse().unwrap()),
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index,
+            mac_addr: None,
+        };
+        assert!(!binding_changed(None, None));
+        assert!(!binding_changed(Some(&iface(4)), Some(&iface(4))));
+        assert!(binding_changed(Some(&iface(4)), Some(&iface(7))));
+        assert!(binding_changed(None, Some(&iface(4))));
+        assert!(binding_changed(Some(&iface(4)), None));
     }
 
     #[test]

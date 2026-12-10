@@ -6,14 +6,13 @@ use std::{
 use async_trait::async_trait;
 
 use compat::UdpSessionWrapper;
-#[cfg(socket_mark)]
-use shadowquic::utils::socket_opt::SocketFactory;
 use shadowquic::{
     config,
     dns::ResolverManager,
     msgs::socks5::SocksAddr as SQAddr,
     quic::QuicClient,
     shadowquic::{EndClient, outbound::ShadowQuicClient},
+    utils::socket_opt::SocketFactory,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::PollSender;
@@ -26,8 +25,10 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
+        net::{OutboundInterface, binding_changed},
     },
     common::errors::new_io_error,
+    proxy::utils::must_bind_socket_on_interface,
     session::{Session, SocksAddr},
 };
 
@@ -56,18 +57,35 @@ impl SocketFactory for MarkedSocketFactory {
     }
 }
 
+/// Binds ShadowQUIC's sockets as Clash binds its own: per platform, e.g. not
+/// at all on Android.
+struct BoundSocketFactory {
+    inner: Arc<dyn SocketFactory>,
+    iface: OutboundInterface,
+}
+
+#[async_trait]
+impl SocketFactory for BoundSocketFactory {
+    async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        let socket = self.inner.create_socket().await?;
+        must_bind_socket_on_interface(&socket, &self.iface, socket.domain()?)?;
+        Ok(socket)
+    }
+}
+
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
+    iface: Option<OutboundInterface>,
     connection: SQConn,
 }
 
 impl CachedConnection {
-    fn live(&self) -> Option<SQConn> {
-        self.connection
-            .close_reason()
-            .is_none()
-            .then(|| self.connection.clone())
+    /// The connection, if it is open and bound as `sess` needs.
+    fn live(&self, sess: &Session) -> Option<SQConn> {
+        (self.connection.close_reason().is_none()
+            && !binding_changed(self.iface.as_ref(), sess.iface.as_ref()))
+        .then(|| self.connection.clone())
     }
 }
 
@@ -128,14 +146,15 @@ impl Handler {
         // Clash's platform policy, after the socket has
         // been bound and protected.
         cfg.socket_opt.fw_mark = None;
-        cfg.socket_opt.bind_interface = sess
-            .iface
-            .as_ref()
-            .map(|iface| config::Interface::Device(iface.name.clone()));
+        cfg.socket_opt.bind_interface = None;
         cfg.addr = addr.to_string();
-        let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
-        #[cfg(socket_mark)]
-        let mut ep = ep;
+        let mut ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
+        if let Some(iface) = &sess.iface {
+            ep.socket_factory = Arc::new(BoundSocketFactory {
+                inner: ep.socket_factory,
+                iface: iface.clone(),
+            });
+        }
         #[cfg(socket_mark)]
         if let Some(mark) = sess.so_mark {
             ep.socket_factory = Arc::new(MarkedSocketFactory {
@@ -156,12 +175,12 @@ impl Handler {
             .read()
             .await
             .as_ref()
-            .and_then(CachedConnection::live)
+            .and_then(|cached| cached.live(sess))
         {
             return Ok(conn);
         }
         let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
+        if let Some(conn) = cached.as_ref().and_then(|cached| cached.live(sess)) {
             return Ok(conn);
         }
         let addr = self
@@ -174,6 +193,7 @@ impl Handler {
         *cached = Some(CachedConnection {
             _endpoint: ep,
             peer: addr,
+            iface: sess.iface.clone(),
             connection: newconn.clone(),
         });
         Ok(newconn)

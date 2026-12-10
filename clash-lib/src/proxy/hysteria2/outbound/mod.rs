@@ -12,6 +12,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
+        net::{OutboundInterface, binding_changed},
     },
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
     proxy::{
@@ -113,7 +114,8 @@ pub struct Handler {
     // Each connection wraps these in its own deferred-crypto client config.
     quic_config: Arc<QuicClientConfig>,
     transport: Arc<TransportConfig>,
-    conn: Mutex<Option<Arc<HysteriaConnection>>>,
+    /// The connection and the interface it was made through.
+    conn: Mutex<Option<(Arc<HysteriaConnection>, Option<OutboundInterface>)>>,
     next_session_id: AtomicU32,
     // a send request guard to keep the connection alive
     guard: Mutex<Option<H3ClientGuard>>,
@@ -351,9 +353,12 @@ impl Handler {
     ) -> std::io::Result<Arc<HysteriaConnection>> {
         let mut quinn_conn_lock = self.conn.lock().await;
 
-        match (*quinn_conn_lock).as_ref().filter(|s| {
+        match (*quinn_conn_lock).as_ref().filter(|(s, iface)| {
+            if binding_changed(iface.as_ref(), sess.iface.as_ref()) {
+                tracing::debug!("outbound interface changed, reconnecting");
+                return false;
+            }
             match s.conn.close_reason() {
-                // rust should have inspect method on Option and Result!
                 Some(reason) => {
                     tracing::debug!("old connection closed: {:?}", reason);
                     false
@@ -361,7 +366,7 @@ impl Handler {
                 None => true,
             }
         }) {
-            Some(s) => Ok(s.clone()),
+            Some((s, _)) => Ok(s.clone()),
             None => {
                 let (session, (driver, guard)) = self
                     .new_authed_connection_inner(sess, resolver)
@@ -379,7 +384,7 @@ impl Handler {
                     Some(driver),
                     Some(guard),
                 );
-                *quinn_conn_lock = Some(hyst_conn.clone());
+                *quinn_conn_lock = Some((hyst_conn.clone(), sess.iface.clone()));
                 *self.guard.lock().await = None;
                 Ok(hyst_conn)
             }
