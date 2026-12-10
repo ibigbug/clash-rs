@@ -307,8 +307,14 @@ pub fn new_udp_socket_blocking(
                 socket2::Domain::for_address(src),
             )
         }
+        // Dual-stack: the destination may still be IPv4, and Windows makes
+        // IPv6 sockets IPv6-only by default.
         (None, _, Some(iface)) if iface.addr_v6.is_some() => (
-            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?,
+            try_create_dualstack_socket(
+                (Ipv6Addr::UNSPECIFIED, 0).into(),
+                socket2::Type::DGRAM,
+            )?
+            .0,
             socket2::Domain::IPV6,
         ),
         _ => (
@@ -683,6 +689,41 @@ mod tests {
             0,
             "socket must have a non-zero local port even when iface is set"
         );
+    }
+
+    /// Without a family hint, a socket for an interface with IPv6 still
+    /// reaches IPv4 destinations.
+    #[tokio::test]
+    async fn unhinted_udp_socket_on_dual_stack_interface_reaches_ipv4() {
+        let Some(iface) = find_loopback_iface() else {
+            eprintln!("skipping: loopback interface not found");
+            return;
+        };
+        let result = new_udp_socket(None, Some(&iface), None, None).await;
+        #[cfg(target_os = "linux")]
+        if result.is_err() {
+            eprintln!("skipping: SO_BINDTODEVICE requires elevated privileges");
+            return;
+        }
+        let socket = result.expect("failed to create the socket");
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            peer.local_addr().unwrap().port(),
+            0,
+            0,
+        ));
+        socket
+            .send_to(b"ping", mapped)
+            .await
+            .expect("send_to failed");
+        let mut buf = [0; 4];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("timed out")
+                .unwrap();
+        assert_eq!(&buf[..n], b"ping");
     }
 
     #[cfg(windows)]
