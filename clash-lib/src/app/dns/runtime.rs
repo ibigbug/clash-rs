@@ -313,6 +313,7 @@ mod tests {
             broadcast_v6: None,
             index: 9999,
             mac_addr: None,
+            on_demand: false,
         };
         let provider = DnsRuntimeProvider::new_direct(Some(missing), None);
         let any = "0.0.0.0:0".parse().unwrap();
