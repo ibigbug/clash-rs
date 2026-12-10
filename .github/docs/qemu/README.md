@@ -77,7 +77,7 @@ uv run --no-project --python 3.12 --with-requirements requirements.txt test_gues
 
 ### Running macOS Tests
 
-See [qemu-test guest configuration and unified entry point](https://github.com/rust-proxy/qemu-test#来宾配置与统一入口) for setup instructions. To attach to an existing SSH alias, pass `--guest` and omit `--shutdown`. To shut down the guest after testing, use `--profile` with a configured container. Profile-managed containers can be started with `qemu-test start macos-x64`.
+See [qemu-test guest profiles and commands](https://github.com/rust-proxy/qemu-test/blob/main/README.md#guest-profiles-and-commands) for setup instructions. To attach to an existing SSH alias, pass `--guest` and omit `--shutdown`. To shut down the guest after testing, use `--profile` with a configured container. Profile-managed containers can be started with `qemu-test start macos-x64`.
 
 Set the values of `--probe` and `--reload` to the paths of the macOS executables.
 
