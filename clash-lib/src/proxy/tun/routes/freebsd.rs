@@ -364,6 +364,8 @@ fn install_bypass_default(
     iface4: &str,
     gw6: Option<&str>,
     iface6: Option<&str>,
+    // Whether FIB 0's IPv6 default moved to the TUN, so we need this one.
+    require_v6: bool,
 ) -> std::io::Result<()> {
     // All installs are idempotent: a dirty bypass FIB (left over from a
     // previous run that crashed or was kill -9'd) may already hold these
@@ -406,7 +408,7 @@ fn install_bypass_default(
                 bypass_fib
             );
         }
-        if run_idempotent(
+        let added = run_idempotent(
             std::process::Command::new("setfib")
                 .arg(bypass_fib.to_string())
                 .arg("route")
@@ -414,9 +416,10 @@ fn install_bypass_default(
                 .arg("add")
                 .arg("default")
                 .arg(gw6),
-        )
-        .is_err()
-        {
+        );
+        if require_v6 {
+            added?;
+        } else if added.is_err() {
             warn!(
                 "failed to install IPv6 default route into bypass FIB {} \
                  (non-fatal)",
@@ -548,32 +551,38 @@ pub fn setup_policy_routing(
     // If installing the bypass default fails we must roll FIB 0's default route
     // back so the host does NOT lose connectivity (the most expensive mistake
     // this module can make).
-    if let Err(e) = moved.and_then(|()| {
-        install_bypass_default(
-            bypass_fib,
-            &gw4,
-            &iface4,
-            gw6.as_deref(),
-            iface6.as_deref(),
-        )
-    }) {
+    // Without the state file, a later run could not restore FIB 0 either.
+    let set_up = moved
+        .and_then(|()| {
+            install_bypass_default(
+                bypass_fib,
+                &gw4,
+                &iface4,
+                gw6.as_deref(),
+                iface6.as_deref(),
+                enable_v6,
+            )
+        })
+        .and_then(|()| {
+            FibState {
+                tun_name: Some(tun_name.clone()),
+                fib: Some(bypass_fib),
+                gw4: Some(gw4.clone()),
+                gw6: gw6.clone(),
+                route_all: true,
+                route_all_v6: enable_v6,
+            }
+            .save()
+        });
+    if let Err(e) = set_up {
         warn!("freebsd tun setup failed, rolling FIB 0 default back: {e}");
         let _ = restore_default(false, Some(&gw4), Some(&tun_name));
         if enable_v6 {
             let _ = restore_default(true, gw6.as_deref(), Some(&tun_name));
         }
+        uninstall_bypass_default(bypass_fib, Some(&gw4), gw6.as_deref());
         return Err(e);
     }
-
-    FibState {
-        tun_name: Some(tun_name),
-        fib: Some(bypass_fib),
-        gw4: Some(gw4),
-        gw6,
-        route_all: true,
-        route_all_v6: enable_v6,
-    }
-    .save()?;
 
     // Push the whole clash process onto the bypass FIB so every outbound socket
     // it opens hereafter uses the physical gateway directly (no tun loop).
@@ -637,6 +646,7 @@ pub fn setup_partial_fib(
         &iface4,
         gw6.as_deref(),
         iface6.as_deref(),
+        false,
     )?;
 
     FibState {
@@ -671,6 +681,9 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
         return Ok(());
     };
     let bypass_fib = state.fib.or(Some(tun_cfg.route_table)).unwrap_or(0);
+    // Our `route` children inherit the process FIB: restore FIB 0, not the
+    // bypass FIB.
+    let _ = set_process_fib(0);
 
     // Restore the original IPv4/IPv6 default route in FIB 0 *only* if we
     // actually moved it during setup (route_all). Partial mode leaves FIB 0's
@@ -688,9 +701,6 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
     // on-link host route(s) we added for the gateways (see
     // install_bypass_default).
     uninstall_bypass_default(bypass_fib, state.gw4.as_deref(), state.gw6.as_deref());
-
-    // Reset clash's own process FIB back to 0 (no-op at shutdown, but tidy).
-    let _ = set_process_fib(0);
 
     FibState::remove();
     info!(
