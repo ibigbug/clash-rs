@@ -1,7 +1,7 @@
 use crate::{
     app::{
         dns::ClashResolver,
-        net::get_interface_by_name,
+        net::{DEFAULT_OUTBOUND_INTERFACE, get_interface_by_name},
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
@@ -454,6 +454,11 @@ async fn route_session<'a>(
                 interface
             ),
         }
+    }
+    // Sessions from the proxy listeners carry no interface: in TUN mode
+    // their outbound traffic would otherwise enter the TUN again.
+    if sess.iface.is_none() {
+        sess.iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
     }
     let outbound_name = outbound_name.to_string();
 

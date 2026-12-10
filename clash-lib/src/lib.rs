@@ -762,7 +762,16 @@ async fn create_components(
         let interface = resolve_interface_selection(&selection)?;
         (selection, interface, config.tun.so_mark)
     } else {
-        (InterfaceSelection::Disabled, None, None)
+        // Without TUN, only a configured `interface-name` binds outbound
+        // sockets; one that is missing leaves them unbound, as before.
+        let interface = config.general.interface.as_ref().and_then(|interface| {
+            let resolved = interface.resolve();
+            if resolved.is_none() {
+                warn!("outbound interface {interface} not found");
+            }
+            resolved
+        });
+        (InterfaceSelection::Disabled, interface, None)
     };
     #[cfg(not(feature = "tun"))]
     let _ = selection;
@@ -1308,6 +1317,39 @@ mod tests {
             Err(crate::Error::InvalidConfig(message))
                 if message.contains(interface) && message.contains(expected)
         ));
+    }
+
+    #[tokio::test]
+    async fn interface_name_binds_outbound_sockets_without_tun() {
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let name = NetworkInterface::show()
+            .unwrap()
+            .into_iter()
+            .find(|iface| !iface.addr.is_empty())
+            .expect("an interface with an address")
+            .name;
+        let bound = |interface: String| {
+            let config = Config::Str(format!("interface: '{interface}'"))
+                .try_parse()
+                .unwrap();
+            let cwd = cwd.path().to_path_buf();
+            async move {
+                let components =
+                    super::create_components(cwd, "cache.db", config, None)
+                        .await
+                        .unwrap();
+                components
+                    .default_interface
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|iface| iface.name.clone())
+            }
+        };
+        assert_eq!(bound(name.clone()).await, Some(name));
+        assert_eq!(bound("missing-clashrs-test-interface".into()).await, None);
     }
 
     #[test]
