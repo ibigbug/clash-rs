@@ -292,6 +292,11 @@ body {
 .nav-inactive { color: var(--color-text-secondary); }
 .nav-inactive:hover { color: var(--color-text-primary); background: var(--color-fill-medium); }
 
+/* ─── Per-proxy latency test label (zashboard-style clickable result) ───── */
+.proxy-latency-test { cursor: pointer; }
+.proxy-latency-test:hover { background: var(--color-fill-medium); }
+.proxy-latency-test:focus-visible { outline: 2px solid var(--color-text-secondary); outline-offset: 1px; }
+
 /* ─── Config input ────────────────────────────────────────────────────────── */
 .config-input { background: var(--color-fill-subtle); }
 .config-input:focus { background: var(--color-input-focus-bg); }

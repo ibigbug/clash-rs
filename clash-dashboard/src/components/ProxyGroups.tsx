@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getProxies, getProxyProviders, selectProxy, getGroupDelay, isProxyDown } from '../lib/api';
-import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
+import { getProxies, getProxyProviders, selectProxy, getGroupDelay, getProxyDelay, isProxyDown } from '../lib/api';
+import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
 
@@ -48,6 +48,12 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const [testingGroups, setTestingGroups] = useState<Set<string>>(new Set());
+  const [testingProxies, setTestingProxies] = useState<Set<string>>(new Set());
+  const [proxyDelayMap, setProxyDelayMap] = useState<Record<string, number>>({});
+  // Synchronous guard against double clicks: React state is read from the
+  // render that scheduled the handler, so two clicks in one tick would both
+  // see an empty set and fire two identical delay tests.
+  const inFlightTests = useRef<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [groupLatencyMap, setGroupLatencyMap] = useState<Record<string, number>>({});
 
@@ -151,6 +157,34 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
     }
   }
 
+  // Each proxy's latency label is a clickable single-proxy speed-test button.
+  // GET /proxies/:name/delay resolves both registry and provider proxies
+  // (#1394) and records the result into delay history, so refetching the
+  // proxies/providers queries refreshes every chip that shows this proxy.
+  // A failed test clears the cached result to avoid showing a stale value.
+  async function testProxyDelay(proxyName: string) {
+    if (inFlightTests.current.has(proxyName)) return;
+    inFlightTests.current.add(proxyName);
+    setTestingProxies((s) => new Set(s).add(proxyName));
+    try {
+      const { delay } = await getProxyDelay(proxyName, TEST_URL, TEST_TIMEOUT);
+      setProxyDelayMap((prev) => ({ ...prev, [proxyName]: delay }));
+    } catch {
+      setProxyDelayMap((prev) => {
+        const next = { ...prev };
+        delete next[proxyName];
+        return next;
+      });
+    } finally {
+      await Promise.all([
+        queryClient.refetchQueries({ queryKey: ['proxies'] }),
+        queryClient.refetchQueries({ queryKey: ['providers'] }),
+      ]);
+      inFlightTests.current.delete(proxyName);
+      setTestingProxies((s) => { const next = new Set(s); next.delete(proxyName); return next; });
+    }
+  }
+
   if (isLoading) {
     return <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxyGroups.loadingProxies')}</div>;
   }
@@ -243,7 +277,8 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                       {group.all?.map((proxyName) => {
                         const proxy = mergedProxies[proxyName];
                         const history = proxy?.history ?? [];
-                        const latency = getLastDelay(history);
+                        const latency = proxyDelayMap[proxyName] ?? getLastDelay(history);
+                        const isTestingProxy = testingProxies.has(proxyName);
                         const isSelected = group.now === proxyName;
                         const down = isProxyDown(proxy);
                         const latencyColor = down ? DOWN_COLOR : getLatencyColor(latency);
@@ -259,15 +294,29 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                               </div>
                             </div>
                             <div className="flex items-center gap-1">
-                              <div
-                                className="w-1.5 h-1.5 rounded-full flex-shrink-0"
-                                style={{ background: isSelected ? 'rgba(255,255,255,0.7)' : latencyColor }}
-                              />
                               <span
-                                className="text-[10px] font-mono"
+                                role="button"
+                                tabIndex={0}
+                                title={t('proxyGroups.testLatencyFor', { name: proxyName })}
+                                aria-label={t('proxyGroups.testLatencyFor', { name: proxyName })}
+                                onClick={(e) => { e.stopPropagation(); void testProxyDelay(proxyName); }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void testProxyDelay(proxyName);
+                                  }
+                                }}
+                                className="proxy-latency-test inline-flex items-center gap-1 rounded text-[10px] font-mono transition-colors"
                                 style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                               >
-                                {down ? t('common.unavailable') : latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
+                                {isTestingProxy
+                                  ? <Activity size={10} className="animate-pulse flex-shrink-0" />
+                                  : <span
+                                      className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                                      style={{ background: isSelected ? 'rgba(255,255,255,0.7)' : latencyColor }}
+                                    />}
+                                <span>{isTestingProxy ? t('proxyGroups.testing') : down ? t('common.unavailable') : latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}</span>
                               </span>
                             </div>
                           </>
