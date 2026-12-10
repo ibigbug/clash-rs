@@ -86,13 +86,16 @@ tunnel, so outbound sockets stay unbound unless `interface-name` or a rule's
 interface option names one. A nameserver with `#interface=auto` still looks
 one up for its own connections.
 
-On macOS and Windows, ClashRS also follows network changes while the TUN runs,
+On macOS, Windows and Linux, ClashRS also follows network changes while the TUN runs,
 such as waking from sleep, joining another Wi-Fi network, or a default route
 appearing after an offline start. It selects the outbound interface again by
-the same rules and reconnects DNS upstreams. On macOS and Windows, a detected
-outbound interface is the one the system's default route uses. ClashRS adds
-no default route of its own there: sockets bound to that interface use the
-system's. When the outbound interface changes, ClashRS rebuilds
+the same rules and reconnects DNS upstreams. On these platforms, a detected
+outbound interface is the one the system's default route uses. On Linux,
+that is the main table's IPv4 default route with the lowest metric, or the
+IPv6 one when there is no IPv4 default route, whatever their metrics. Without
+a default route, ClashRS falls back to an interface that has an address.
+ClashRS adds no default route of its own for it: sockets bound to that
+interface use the system's. When the outbound interface changes, ClashRS rebuilds
 the TUN stack so new connections use the new interface, and TCP connections
 accepted before the change are closed. With `auto-detect-interface: false` and
 no explicit interface, it does not follow network changes.

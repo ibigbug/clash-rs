@@ -169,6 +169,27 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         kind: "rule",
         args: vec!["to", ip, "dport", "53", "table", &table],
     }));
+    // Rules added later come first: our own DNS traffic must not reach the
+    // port-53 rules above. (`not` would negate their whole selector.)
+    let intercepts_dns = matches!(cfg.dns_interception, TunDnsHijack::Udp53)
+        || dns_wildcard
+        || !dns_addresses.is_empty();
+    // Mark 0 would match every unmarked packet.
+    let own_mark = mark
+        .as_deref()
+        .filter(|_| cfg.so_mark.is_some_and(|m| u32::from(m) != 0));
+    if let Some(mark) = own_mark.filter(|_| intercepts_dns) {
+        let families: &[_] = if cfg.gateway_v6.is_some() {
+            &["-4", "-6"]
+        } else {
+            &["-4"]
+        };
+        entries.extend(families.iter().map(|family| PolicyEntry {
+            family,
+            kind: "rule",
+            args: vec!["fwmark", mark, "table", "main"],
+        }));
+    }
 
     if device.is_some() {
         for family in ["-4", "-6"] {
@@ -338,10 +359,11 @@ fn dns_policy_only_overrides_main_for_intercepted_queries() {
         ("true", "lo", "uplink", "lo"),
         ("false", "uplink", "uplink", "uplink"),
     ] {
+        // Interception needs Clash's DNS.
         let cfg = crate::Config::Str(format!(
-            "tun: {{enable: true, auto-route: false, route-all: true, \
-             auto-detect-interface: false, route-table: 23458, dns-hijack: \
-             {hijack}}}"
+            "dns: {{enable: true}}\ntun: {{enable: true, auto-route: false, \
+             route-all: true, auto-detect-interface: false, route-table: 23458, \
+             dns-hijack: {hijack}}}"
         ))
         .try_parse_strict()
         .unwrap()
@@ -373,6 +395,92 @@ fn dns_policy_only_overrides_main_for_intercepted_queries() {
         // A real TUN device would remove this route when it closes.
         ip(&["route", "del", "default", "dev", "lo", "table", "23458"]);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn our_own_dns_queries_bypass_the_interception() {
+    let ip = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    ip(&["link", "add", "uplink", "type", "dummy"]);
+    crate::defer! {
+        ip(&["link", "del", "uplink"]);
+    }
+    ip(&["link", "set", "uplink", "up"]);
+    ip(&["addr", "add", "192.0.2.1/24", "dev", "uplink"]);
+    ip(&["route", "add", "default", "dev", "uplink"]);
+    let before = ip(&["rule", "show"]);
+    let iface = crate::app::net::get_interface_by_name("lo").unwrap();
+    for hijack in [
+        TunDnsHijack::Udp53,
+        TunDnsHijack::Destinations(["0.0.0.0:53".parse().unwrap()].into()),
+        TunDnsHijack::Destinations(["192.0.2.53:53".parse().unwrap()].into()),
+    ] {
+        let cfg = TunConfig {
+            enable: true,
+            route_all: true,
+            route_table: 23459,
+            so_mark: Some(1234.into()),
+            dns_interception: hijack.clone(),
+            ..Default::default()
+        };
+        setup_policy_routing(&cfg, &iface).unwrap();
+        for (mark, device) in [("0", "lo"), ("1234", "uplink")] {
+            let route = ip(&[
+                "route",
+                "get",
+                "192.0.2.53",
+                "ipproto",
+                "udp",
+                "dport",
+                "53",
+                "mark",
+                mark,
+            ]);
+            assert!(
+                route.contains(&format!(" dev {device} ")),
+                "{hijack:?}, mark {mark}: {route}"
+            );
+        }
+        maybe_routes_clean_up(&cfg).unwrap();
+        assert_eq!(ip(&["rule", "show"]), before);
+        ip(&["route", "del", "default", "dev", "lo", "table", "23459"]);
+    }
+    // With mark 0 there is nothing to tell our queries apart: all are
+    // intercepted.
+    let cfg = TunConfig {
+        enable: true,
+        route_all: true,
+        route_table: 23459,
+        so_mark: Some(0.into()),
+        dns_interception: TunDnsHijack::Udp53,
+        ..Default::default()
+    };
+    setup_policy_routing(&cfg, &iface).unwrap();
+    let route = ip(&[
+        "route",
+        "get",
+        "192.0.2.53",
+        "ipproto",
+        "udp",
+        "dport",
+        "53",
+    ]);
+    assert!(route.contains(" dev lo "), "mark 0: {route}");
+    maybe_routes_clean_up(&cfg).unwrap();
+    assert_eq!(ip(&["rule", "show"]), before);
+    ip(&["route", "del", "default", "dev", "lo", "table", "23459"]);
 }
 
 #[cfg(test)]

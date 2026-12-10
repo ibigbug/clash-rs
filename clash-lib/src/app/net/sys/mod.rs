@@ -16,17 +16,22 @@
 //!   removed, and when default routes change.
 //! - Windows: IP Helper notifications for routes, IP interfaces and unicast
 //!   addresses.
+//! - Linux: rtnetlink link, address and route notifications.
 
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod other;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use self::other as platform;
 #[cfg(windows)]
 use self::windows as platform;
