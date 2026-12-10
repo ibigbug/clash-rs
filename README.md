@@ -40,8 +40,6 @@ Full user documentation — including features, supported platforms, installatio
 
   [![Download ChocLite on the App Store](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-  In Clash Verge, select the ClashRS core and enable TUN in the TUN settings. All stack options use the same ClashRS network stack.
-
   For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
 
 ## 🍎 FFI (Apple Platforms)
