@@ -289,17 +289,22 @@ fn ensure_fibs(needed: u32) -> std::io::Result<()> {
 /// the gateway on-link before installing a `default -> <gw>` route (otherwise
 /// `setfib N route add default <gw>` fails with `Invalid argument` because the
 /// new FIB has no on-link subnet entry to resolve the gateway).
-/// `None` if there is no such default route; an error if the lookup failed.
+/// `None` if there is no such default route; an error if the lookup failed
+/// or the route has no gateway to restore it with.
 fn default_gateway_and_iface(
     ipv6: bool,
 ) -> std::io::Result<Option<(String, String)>> {
     let Some(text) = route_get_default(ipv6)? else {
         return Ok(None);
     };
-    Ok(match parse_route_get(&text) {
-        (Some(gw), Some(iface)) => Some((gw.to_owned(), iface.to_owned())),
-        _ => None,
-    })
+    match parse_route_get(&text) {
+        (Some(gw), Some(iface)) => Ok(Some((gw.to_owned(), iface.to_owned()))),
+        // E.g. an interface route: it could not be restored.
+        _ => Err(new_io_error(format!(
+            "unsupported default route, without a gateway: {}",
+            text.trim()
+        ))),
+    }
 }
 
 /// Ensure the FreeBSD tun/tap network interface (and its `/dev/<name>` device
@@ -648,9 +653,12 @@ pub fn setup_partial_fib(
         )
     })?;
     let (gw6, iface6) = if enable_v6 {
-        // An unknown IPv6 default must not be replaced: it could not be
-        // restored.
-        match default_gateway_and_iface(true)? {
+        // Partial mode leaves FIB 0's IPv6 default alone: without a usable
+        // one, the bypass FIB just has no IPv6 default.
+        match default_gateway_and_iface(true).unwrap_or_else(|e| {
+            warn!("freebsd tun (partial): no IPv6 default for the bypass FIB: {e}");
+            None
+        }) {
             Some((g, i)) => (Some(g), Some(i)),
             None => (None, None),
         }
