@@ -79,7 +79,7 @@ fn binding_for(
     match dst {
         Some(dst) if dst.is_loopback() => None,
         Some(dst)
-            if iface.on_demand
+            if matches!(iface, OutboundInterface::Detected(_))
                 && !crate::app::net::sys::routes_into_tun(
                     dst,
                     mark_value(so_mark),
@@ -627,7 +627,7 @@ mod tests {
         let Ok(index) = crate::app::net::sys::route_interface(dst, None) else {
             return; // no route lookup or no route here
         };
-        let uplink = OutboundInterface {
+        let uplink = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: "uplink".into(),
             addr_v4: Some("192.0.2.1".parse().unwrap()),
             addr_v6: None,
@@ -637,9 +637,8 @@ mod tests {
             broadcast_v6: None,
             index: 9999,
             mac_addr: None,
-            on_demand: false,
-        };
-        let detected = uplink.clone().on_demand();
+        });
+        let detected = uplink.clone().detected();
         let android = cfg!(target_os = "android");
 
         // Chosen explicitly: always bound.
@@ -675,18 +674,19 @@ mod tests {
                 _ => false,
             })
         })?;
-        Some(OutboundInterface {
-            name: lo.name,
-            addr_v4: Some(Ipv4Addr::LOCALHOST),
-            addr_v6: Some(Ipv6Addr::LOCALHOST),
-            index: lo.index,
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            mac_addr: None,
-            on_demand: false,
-        })
+        Some(OutboundInterface::Explicit(
+            crate::app::net::InterfaceInfo {
+                name: lo.name,
+                addr_v4: Some(Ipv4Addr::LOCALHOST),
+                addr_v6: Some(Ipv6Addr::LOCALHOST),
+                index: lo.index,
+                netmask_v4: None,
+                broadcast_v4: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                mac_addr: None,
+            },
+        ))
     }
 
     // Regression test for https://github.com/Watfaq/clash-rs/issues/1399.

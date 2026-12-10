@@ -37,7 +37,7 @@ impl InterfaceSelection {
         match self {
             Self::Explicit(interface) => interface.resolve(),
             Self::Detect => {
-                get_outbound_interface().map(OutboundInterface::on_demand)
+                get_outbound_interface().map(OutboundInterface::detected)
             }
             Self::Disabled => None,
         }
@@ -50,7 +50,7 @@ pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
 /// users.
 pub async fn init_net_config(tun_somark: Option<SocketMark>) {
     set_net_config(
-        get_outbound_interface().map(OutboundInterface::on_demand),
+        get_outbound_interface().map(OutboundInterface::detected),
         tun_somark,
     )
     .await;
@@ -70,9 +70,9 @@ pub(crate) async fn set_net_config(
     *mark = tun_somark;
 }
 
-/// Represents a parsed outbound interface for use in runtime.
+/// A parsed network interface.
 #[derive(Serialize, Debug, Clone)]
-pub struct OutboundInterface {
+pub struct InterfaceInfo {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,
     pub netmask_v4: Option<Ipv4Addr>,
@@ -82,13 +82,36 @@ pub struct OutboundInterface {
     pub broadcast_v6: Option<Ipv6Addr>,
     pub index: u32,
     pub mac_addr: Option<String>,
-    /// Detected rather than chosen, to keep our traffic out of the TUN: only
-    /// sockets to destinations the TUN would capture are bound to it.
-    #[serde(skip)]
-    pub on_demand: bool,
+}
+
+/// An outbound interface, and why sockets are bound to it.
+#[derive(Serialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum OutboundInterface {
+    /// Named by the user: always bound.
+    Explicit(InterfaceInfo),
+    /// Detected to keep our traffic out of the TUN: bound only for
+    /// destinations the TUN would capture.
+    Detected(InterfaceInfo),
+}
+
+impl std::ops::Deref for OutboundInterface {
+    type Target = InterfaceInfo;
+
+    fn deref(&self) -> &InterfaceInfo {
+        match self {
+            Self::Explicit(info) | Self::Detected(info) => info,
+        }
+    }
 }
 
 impl From<NetworkInterface> for OutboundInterface {
+    fn from(iface: NetworkInterface) -> Self {
+        Self::Explicit(iface.into())
+    }
+}
+
+impl From<NetworkInterface> for InterfaceInfo {
     fn from(iface: NetworkInterface) -> Self {
         fn get_outbound_ip_from_interface(
             iface: &NetworkInterface,
@@ -133,7 +156,7 @@ impl From<NetworkInterface> for OutboundInterface {
         }
 
         let addr = get_outbound_ip_from_interface(&iface);
-        OutboundInterface {
+        InterfaceInfo {
             name: iface.name,
             addr_v4: addr.0.map(|x| x.ip),
             netmask_v4: addr.0.and_then(|x| x.netmask),
@@ -143,22 +166,21 @@ impl From<NetworkInterface> for OutboundInterface {
             broadcast_v6: addr.1.and_then(|x| x.broadcast),
             index: iface.index,
             mac_addr: iface.mac_addr,
-            on_demand: false,
         }
     }
 }
 impl OutboundInterface {
-    /// `self`, bound only where the TUN would capture traffic.
-    pub fn on_demand(self) -> Self {
-        Self {
-            on_demand: true,
-            ..self
+    pub fn detected(self) -> Self {
+        match self {
+            Self::Explicit(info) | Self::Detected(info) => Self::Detected(info),
         }
     }
+}
 
+impl InterfaceInfo {
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
-    pub fn same_binding(&self, other: &Self) -> bool {
+    pub fn same_binding(&self, other: &InterfaceInfo) -> bool {
         // Sockets are bound by interface index or name, never by address, so
         // only whether each family is available matters.
         let same_families = self.addr_v4.is_some() == other.addr_v4.is_some()
@@ -426,17 +448,18 @@ mod tests {
 
     #[test]
     fn same_binding_ignores_renumbering() {
-        let iface = |v4: &str, v6: Option<&str>| OutboundInterface {
-            name: "eth0".into(),
-            addr_v4: Some(v4.parse().unwrap()),
-            addr_v6: v6.map(|ip| ip.parse().unwrap()),
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            index: 4,
-            mac_addr: None,
-            on_demand: false,
+        let iface = |v4: &str, v6: Option<&str>| {
+            OutboundInterface::Explicit(super::InterfaceInfo {
+                name: "eth0".into(),
+                addr_v4: Some(v4.parse().unwrap()),
+                addr_v6: v6.map(|ip| ip.parse().unwrap()),
+                netmask_v4: None,
+                broadcast_v4: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                index: 4,
+                mac_addr: None,
+            })
         };
         let current = iface("192.0.2.10", Some("2001:db8::10"));
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
@@ -448,11 +471,11 @@ mod tests {
     fn keeps_one_value_per_binding_and_retires_stale_ones() {
         use super::PerBinding;
         let lo = local_interface();
-        let gone = OutboundInterface {
+        let gone = OutboundInterface::Explicit(super::InterfaceInfo {
             name: "crs-gone0".to_owned(),
             index: 999,
-            ..lo.clone()
-        };
+            ..super::InterfaceInfo::clone(&lo)
+        });
         let mut cache = PerBinding::default();
         assert!(cache.insert(Some(lo.clone()), "lo").is_empty());
         // Another binding does not displace a working one.
@@ -471,10 +494,10 @@ mod tests {
         assert_eq!(cache.get(None), Some(&"unbound again"));
 
         // The interface gained an address family: same connection.
-        let with_v6 = OutboundInterface {
+        let with_v6 = OutboundInterface::Explicit(super::InterfaceInfo {
             addr_v6: Some("2001:db8::7".parse().unwrap()),
-            ..lo.clone()
-        };
+            ..super::InterfaceInfo::clone(&lo)
+        });
         assert_eq!(cache.get(Some(&with_v6)), Some(&"lo"));
         assert_eq!(cache.insert(None, "unbound once more"), ["unbound again"]);
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));

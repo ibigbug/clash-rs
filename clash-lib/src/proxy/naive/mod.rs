@@ -462,7 +462,7 @@ mod tests {
     use crate::app::net::OutboundInterface;
 
     fn interface(name: &str, index: u32) -> OutboundInterface {
-        OutboundInterface {
+        OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: name.into(),
             addr_v4: Some(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             netmask_v4: None,
@@ -472,8 +472,7 @@ mod tests {
             broadcast_v6: None,
             index,
             mac_addr: None,
-            on_demand: false,
-        }
+        })
     }
 
     #[cfg(target_os = "linux")]

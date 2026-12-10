@@ -303,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn udp_to_a_local_server_is_not_bound_to_the_interface() {
         // Binding to this interface fails on every platform.
-        let missing = OutboundInterface {
+        let missing = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: "missing-clashrs-test-interface".into(),
             addr_v4: Some("192.0.2.1".parse().unwrap()),
             addr_v6: None,
@@ -313,8 +313,7 @@ mod tests {
             broadcast_v6: None,
             index: 9999,
             mac_addr: None,
-            on_demand: false,
-        };
+        });
         let provider = DnsRuntimeProvider::new_direct(Some(missing), None);
         let any = "0.0.0.0:0".parse().unwrap();
         assert!(

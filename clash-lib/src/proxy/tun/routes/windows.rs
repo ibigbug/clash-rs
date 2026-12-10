@@ -645,7 +645,7 @@ fn native_dns_is_best_effort() {
         super::maybe_add_routes(&TunConfig::default(), "missing-test-interface")
             .is_ok()
     );
-    let iface = OutboundInterface {
+    let iface = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
         index: u32::MAX,
         name: "missing-test-interface".into(),
         addr_v4: None,
@@ -655,8 +655,7 @@ fn native_dns_is_best_effort() {
         broadcast_v4: None,
         broadcast_v6: None,
         mac_addr: None,
-        on_demand: false,
-    };
+    });
     let mut cfg = TunConfig {
         route_all: true,
         dns_hijack: true,

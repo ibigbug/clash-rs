@@ -295,10 +295,10 @@ mod tests {
     }
 
     fn stale(local: &OutboundInterface) -> OutboundInterface {
-        OutboundInterface {
+        OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             index: local.index + 100,
-            ..local.clone()
-        }
+            ..crate::app::net::InterfaceInfo::clone(local)
+        })
     }
 
     #[tokio::test]
