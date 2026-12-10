@@ -722,7 +722,11 @@ fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection
             )));
         }
         Some(interface) => InterfaceSelection::Explicit(interface.clone()),
-        None if config.tun.auto_detect_interface == Some(false) => {
+        // A Network Extension's own traffic never enters its tunnel, and
+        // guessing the interface there can pick cellular over Wi-Fi.
+        None if config.tun.auto_detect_interface == Some(false)
+            || cfg!(any(target_os = "ios", target_os = "tvos")) =>
+        {
             InterfaceSelection::Disabled
         }
         None => InterfaceSelection::Detect,
@@ -1268,7 +1272,9 @@ mod tests {
             super::tun_outbound_interface(&config)
                 .map(|iface| iface.map(|i| i.index))
         };
-        let detected = crate::app::net::get_outbound_interface().map(|i| i.index);
+        let detected = crate::app::net::get_outbound_interface()
+            .map(|i| i.index)
+            .filter(|_| !cfg!(any(target_os = "ios", target_os = "tvos")));
         assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
         assert_eq!(
             selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
