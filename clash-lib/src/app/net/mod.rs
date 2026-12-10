@@ -148,6 +148,7 @@ impl OutboundInterface {
     }
 }
 
+#[cfg(feature = "wireguard")]
 pub(crate) fn same_binding(
     a: Option<&OutboundInterface>,
     b: Option<&OutboundInterface>,
