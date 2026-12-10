@@ -121,7 +121,9 @@ impl Handler {
         {
             // Its sockets end with it: only one tunnel can be live.
             old.stop();
-            old.device_manager.close().await;
+            // Not tied to this caller, which may be cancelled.
+            let old_devices = old.device_manager.clone();
+            tokio::spawn(async move { old_devices.close().await });
         }
         Ok(inner)
     }

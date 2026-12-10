@@ -145,7 +145,8 @@ impl DeviceManager {
     pub async fn close(&self) {
         let mut pending = self.socket_notifier_receiver.lock().await;
         pending.close();
-        while pending.try_recv().is_ok() {}
+        // Also takes registrations that were mid-send when it closed.
+        while pending.recv().await.is_some() {}
         self.socket_pairs.lock().await.clear();
     }
 
