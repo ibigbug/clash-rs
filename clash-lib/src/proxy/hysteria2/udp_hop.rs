@@ -142,7 +142,8 @@ impl UdpHop {
         self.state.lock().unwrap().cur_port
     }
 
-    fn create_socket(&self) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    /// A socket for sending to the server's `port`.
+    fn create_socket(&self, port: u16) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         let bind_addr = if self.server_addr.is_ipv6() {
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
         } else {
@@ -152,7 +153,7 @@ impl UdpHop {
             Some(bind_addr),
             self.iface.as_ref(),
             self.so_mark,
-            Some(self.server_addr),
+            Some(SocketAddr::new(self.server_addr.ip(), port)),
         )?;
         TokioRuntime.wrap_udp_socket(std_socket)
     }
@@ -171,7 +172,7 @@ impl UdpHop {
                 }
             }
 
-            match self.create_socket() {
+            match self.create_socket(new_port) {
                 Ok(new_conn) => {
                     tracing::debug!(
                         from = state.cur_port,
