@@ -4,9 +4,9 @@ Run test commands from `tests/qemu`. Run the clone and Cargo build commands from
 
 ## Adding QEMU Tests
 
-1. Write a test that exercises the ClashRS behavior inside the guest. TUN reload, DNS, and route restoration are already covered by [Rust integration tests](../../../clash-lib/tests/tun_reload.rs). To send and receive TUN packets directly, reuse the [native probe](../../../tests/qemu/probe/src/main.rs) and [echo assertions](../../../tests/qemu/tun_probe.py).
+1. Write a test that exercises the ClashRS behavior inside the guest. The [Rust integration tests](../../../clash-lib/tests/tun_reload.rs) cover TUN reload on Windows and macOS, plus DNS and route restoration on macOS. To send and receive TUN packets directly, reuse the [native probe](../../../tests/qemu/probe/src/main.rs) and [echo assertions](../../../tests/qemu/tun_probe.py).
 2. Call `qemu-test` from the corresponding entry point in the table below and upload the artifacts built from the current checkout for the guest architecture. When running a single ignored Rust test, use `qemu_test.libtest.exact_args` to select it and `verify_libtest` to check which tests passed and how many ran. libtest can exit with code 0 even when zero tests match.
-3. Record the artifact SHA-256, exit code, and evidence needed for product assertions in the run report. For example, reload tests check that addresses and routes are restored after teardown, and echo tests verify the actual TCP and UDP data traversing TUN.
+3. Record the artifact SHA-256, exit code, and evidence needed for product assertions in the run report. The Windows reload test disables auto-route and checks for residual state by comparing the `reload-*` IPv4 address and route lists. Both lists must be empty before the test and after teardown. The echo tests verify TCP and UDP data traversing TUN.
 
 | Guest | Entry Point | How the Guest Runs |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Check the four Windows x64 JUnit results along with each test's `result.json` an
 ### Running Windows ARM Tests
 
 ```powershell
-uv run --no-project --python 3.12 --with-requirements requirements.txt test_guests.py windows-arm --connection wintun-hyperv
+uv run --no-project --python 3.12 --with-requirements requirements.txt test_guests.py windows-arm --connection wintun-hyperv --volume clashqa-new-arm
 ```
 
 Check the guest architecture, first-boot result, and post-driver-install reboot result in the ARM64 report.
@@ -77,7 +77,7 @@ uv run --no-project --python 3.12 --with-requirements requirements.txt test_gues
 
 ### Running macOS Tests
 
-See [qemu-test guest configuration and unified entry point](https://github.com/rust-proxy/qemu-test#来宾配置与统一入口) for setup instructions. You can still pass `--guest` to use an existing SSH alias. Profile-managed containers can be started with `qemu-test start macos-x64`.
+See [qemu-test guest configuration and unified entry point](https://github.com/rust-proxy/qemu-test#来宾配置与统一入口) for setup instructions. To attach to an existing SSH alias, pass `--guest` and omit `--shutdown`. To shut down the guest after testing, use `--profile` with a configured container. Profile-managed containers can be started with `qemu-test start macos-x64`.
 
 Set the values of `--probe` and `--reload` to the paths of the macOS executables.
 
@@ -85,7 +85,9 @@ Set the values of `--probe` and `--reload` to the paths of the macOS executables
 uv run --no-project --python 3.12 --with-requirements requirements.txt python test_guests.py macos --profile macos-x64 --probe ./artifacts/probe-macos --reload ./artifacts/tun_reload
 ```
 
-This command runs the TUN reload and DNS tests. The DNS test uses the guest's `route` command to confirm `192.0.2.53` routes through the test utun interface, then queries the same domain over UDP and TCP with `dig` to verify both return the same fake IP from the configured pool. After ClashRS exits, it checks that the destination returns to its original egress interface. Passing `--probe` also runs the low-level TCP/UDP echo probe. Append `--shutdown` to shut down the guest after the run. Check all three results and confirm that `session.json` has `shutdown` set to `exited` or `stopped` and `container_exitcode` set to 0.
+This command runs the TUN reload and DNS tests. The DNS test uses the guest's `route` command to confirm `192.0.2.53` routes through the test utun interface, then queries the same domain over UDP and TCP with `dig` to verify both return the same fake IP from the configured pool. After ClashRS exits, it checks that the destination returns to its original egress interface. Passing `--probe` also runs the low-level TCP/UDP echo probe.
+
+Check all three test results and inspect `session.json`. For the command above, `shutdown` must be `not-requested` and `container_exitcode` must be absent. If you append `--shutdown` to the container-backed profile command, require `shutdown` to be `exited` or `stopped` and `container_exitcode` to be 0.
 
 ## Artifacts and Results
 

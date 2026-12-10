@@ -91,32 +91,40 @@ $dllHash = if ($hasDll) {{ (Get-FileHash -LiteralPath '{guest_dll}').Hash }} els
    driverService=[bool](Get-Service Wintun -ErrorAction SilentlyContinue)}} | ConvertTo-Json -Compress""",
         )
     )
-    assert before["exe"].lower() == digest(probe)
-    assert before["hasDll"] is (mode == "external")
-    if mode == "external":
-        assert (
-            before["dll"].lower()
-            == "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
-        )
-    result = guest.execute(exe, "external" if mode == "external" else "embedded")
-    status = result.get("signal", result.get("exitcode"))
-    assert status is not None, result
     report = {
         "mode": mode,
         "backend": guest.backend,
         "baseline": str(base),
-        "qga": guest.info()["version"],
+        "sha256": before["exe"],
         "guest_before": before,
-        "exit_hex": f"0x{status & 0xFFFFFFFF:08X}",
-        "result": result,
+        "exit_hex": None,
     }
     evidence = guest.work / "result.json"
     if mode == "embedded-first-install":
         report["driver_packages_before"] = []
-        report["driver_packages_after"] = wintun_packages(guest)
-    evidence.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"{mode} {report['exit_hex']} {evidence}", flush=True)
-    assert status == 0, f"{report['exit_hex']}: {result['out']} {result['err']}"
-    verify_echo(result["out"], "Wintun")
-    if mode == "embedded-first-install":
-        assert report["driver_packages_after"]
+    try:
+        assert before["exe"].lower() == digest(probe)
+        assert before["hasDll"] is (mode == "external")
+        if mode == "external":
+            assert (
+                before["dll"].lower()
+                == "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+            )
+        report["qga"] = guest.info()["version"]
+        result = guest.execute(exe, "external" if mode == "external" else "embedded")
+        report["result"] = result
+        status = result.get("signal", result.get("exitcode"))
+        assert status is not None, result
+        report["exit_hex"] = f"0x{status & 0xFFFFFFFF:08X}"
+        if mode == "embedded-first-install":
+            report["driver_packages_after"] = wintun_packages(guest)
+        assert status == 0, f"{report['exit_hex']}: {result['out']} {result['err']}"
+        verify_echo(result["out"], "Wintun")
+        if mode == "embedded-first-install":
+            assert report["driver_packages_after"]
+    except Exception as err:
+        report["error"] = f"{type(err).__name__}: {err}"
+        raise
+    finally:
+        evidence.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"{mode} {report['exit_hex']} {evidence}", flush=True)

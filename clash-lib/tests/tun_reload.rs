@@ -15,6 +15,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 #[test]
+#[serial_test::serial]
 #[ignore = "requires an isolated macOS guest with permission to create utun devices"]
 fn macos_utun_routes_udp_and_tcp_dns() {
     use std::process::Command;
@@ -119,6 +120,7 @@ async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+#[serial_test::serial]
 #[ignore = "requires an isolated macOS guest with permission to create utun devices"]
 async fn macos_utun_stays_up_during_dns_bootstrap_and_recovers_after_failure() {
     check_tun_reload(true).await;
