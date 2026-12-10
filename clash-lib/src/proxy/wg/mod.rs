@@ -12,7 +12,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::PerBinding,
+        net::{OutboundInterface, same_binding},
     },
     common::errors::{map_io_error, new_io_error},
     impl_default_connector,
@@ -62,17 +62,24 @@ struct Inner {
     device_manager_handle: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
+impl Inner {
+    fn stop(&self) {
         self.wg_handle.abort();
         self.device_manager_handle.abort();
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub struct Handler {
     opts: HandlerOptions,
-    /// A tunnel per binding; each socket keeps its tunnel running.
-    inner: Mutex<PerBinding<Arc<Inner>>>,
+    /// The tunnel and the interface it was built for. The server keeps one
+    /// endpoint per peer key, so two tunnels would steal each other's replies.
+    inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -91,25 +98,30 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            inner: Mutex::default(),
+            inner: Mutex::new(None),
 
             connector: Default::default(),
         }
     }
 
-    /// The tunnel for the session's interface binding.
+    /// The tunnel, made again when the session needs another binding.
     async fn initialize_inner(
         &self,
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
     ) -> Result<Arc<Inner>, Error> {
-        let mut tunnels = self.inner.lock().await;
-        if let Some(inner) = tunnels.get(sess.iface.as_ref()) {
+        let mut current = self.inner.lock().await;
+        if let Some((inner, iface)) = current.as_ref()
+            && same_binding(iface.as_ref(), sess.iface.as_ref())
+        {
             return Ok(inner.clone());
         }
         let inner = Arc::new(self.build_inner(resolver, sess).await?);
-        // Retired tunnels stop once their last socket closes.
-        tunnels.insert(sess.iface.clone(), inner.clone());
+        if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
+        {
+            // Its sockets end with it: only one tunnel can be live.
+            old.stop();
+        }
         Ok(inner)
     }
 

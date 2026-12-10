@@ -154,7 +154,7 @@ impl OutboundInterface {
     }
 }
 
-fn same_binding(
+pub(crate) fn same_binding(
     a: Option<&OutboundInterface>,
     b: Option<&OutboundInterface>,
 ) -> bool {
