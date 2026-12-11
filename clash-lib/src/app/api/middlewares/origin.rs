@@ -5,7 +5,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority};
 use tower_http::cors::{AllowOrigin, Any};
 use tracing::warn;
 
@@ -49,11 +49,15 @@ impl OriginPolicy {
         }
         let origins = configured
             .iter()
-            .filter_map(|v| match v.trim().parse() {
-                Ok(origin) => Some(origin),
-                Err(e) => {
-                    warn!("ignored invalid CORS origin '{}': {}", v, e);
-                    None
+            .filter_map(|v| {
+                // Browsers send origins lowercased and without a path.
+                let normalized = v.trim().trim_end_matches('/').to_ascii_lowercase();
+                match normalized.parse() {
+                    Ok(origin) => Some(origin),
+                    Err(e) => {
+                        warn!("ignored invalid CORS origin '{}': {}", v, e);
+                        None
+                    }
                 }
             })
             .collect();
@@ -66,7 +70,8 @@ impl OriginPolicy {
     pub fn allows(&self, origin: &HeaderValue) -> bool {
         self.any
             || self.origins.contains(origin)
-            || (self.loopback && origin_host(origin).is_some_and(is_loopback_host))
+            || (self.loopback
+                && origin_host(origin).is_some_and(|h| is_loopback_host(&h)))
     }
 
     pub fn cors_allow_origin(self: &Arc<Self>) -> AllowOrigin {
@@ -77,19 +82,23 @@ impl OriginPolicy {
         AllowOrigin::predicate(move |origin, _| policy.allows(origin))
     }
 
+    /// `host` is a `Host` header value: loopback, or the exact authority of a
+    /// configured origin.
     fn allows_host(&self, host: &str) -> bool {
-        is_loopback_host(host)
-            || self
-                .origins
-                .iter()
-                .filter_map(origin_host)
-                .any(|h| h.eq_ignore_ascii_case(host))
+        authority_host(host).is_some_and(|h| is_loopback_host(&h))
+            || self.origins.iter().any(|o| {
+                origin_uri(o).is_some_and(|u| {
+                    u.authority()
+                        .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
+                })
+            })
     }
 }
 
 /// Rejects browser requests from origins outside the policy, which CORS alone
-/// does not stop (simple requests, WebSockets), and on a loopback listener
-/// any `Host` that is not local, which defeats DNS rebinding.
+/// does not stop (simple requests, WebSockets). Without a secret, a loopback
+/// listener also rejects any `Host` that is not local, which defeats DNS
+/// rebinding.
 #[derive(Clone)]
 pub struct RequestGuard {
     policy: Arc<OriginPolicy>,
@@ -97,7 +106,14 @@ pub struct RequestGuard {
 }
 
 impl RequestGuard {
-    pub fn new(policy: Arc<OriginPolicy>, check_host: bool) -> Self {
+    pub fn new(
+        policy: Arc<OriginPolicy>,
+        loopback_listener: bool,
+        has_secret: bool,
+    ) -> Self {
+        // A secret already stops rebound pages, and must keep working behind
+        // reverse proxies that forward their own Host.
+        let check_host = loopback_listener && !has_secret && !policy.any;
         Self { policy, check_host }
     }
 
@@ -108,17 +124,33 @@ impl RequestGuard {
         };
         if self.check_host
             && let Some(host) = host
-            && !authority_host(host).is_some_and(|h| self.policy.allows_host(h))
+            && !self.policy.allows_host(host)
         {
             return Err("forbidden host");
         }
         if let Some(origin) = headers.get(header::ORIGIN)
-            && !is_same_origin(origin, host)
+            && !self.is_trusted_same_origin(origin, host)
             && !self.policy.allows(origin)
         {
             return Err("forbidden origin");
         }
         Ok(())
+    }
+
+    /// Same-origin pages (the embedded dashboard) pass, except that when the
+    /// Host is checked a configured name must match its origin exactly.
+    fn is_trusted_same_origin(
+        &self,
+        origin: &HeaderValue,
+        host: Option<&str>,
+    ) -> bool {
+        let Some(host) = host else { return false };
+        let same = origin_uri(origin).is_some_and(|u| {
+            u.authority()
+                .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
+        });
+        same && (!self.check_host
+            || authority_host(host).is_some_and(|h| is_loopback_host(&h)))
     }
 }
 
@@ -133,37 +165,47 @@ pub async fn guard_request(
     }
 }
 
-fn is_same_origin(origin: &HeaderValue, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    origin
-        .to_str()
-        .ok()
-        .and_then(|o| o.parse::<Uri>().ok())
-        .and_then(|u| u.authority().map(|a| a.as_str().eq_ignore_ascii_case(host)))
-        .unwrap_or(false)
+fn origin_uri(origin: &HeaderValue) -> Option<Uri> {
+    let uri: Uri = origin.to_str().ok()?.parse().ok()?;
+    let authority = uri.authority()?;
+    (uri.scheme().is_some()
+        && !authority.as_str().contains('@')
+        && uri.path_and_query().is_none_or(|p| p.as_str() == "/"))
+    .then_some(uri)
 }
 
-fn origin_host(origin: &HeaderValue) -> Option<&str> {
-    let rest = origin.to_str().ok()?.split_once("://")?.1;
-    authority_host(rest)
+fn origin_host(origin: &HeaderValue) -> Option<String> {
+    origin_uri(origin)?
+        .authority()
+        .and_then(|a| authority_host(a.as_str()))
 }
 
-/// Host part of `host[:port]`, without IPv6 brackets.
-fn authority_host(authority: &str) -> Option<&str> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        return rest.split_once(']').map(|(h, _)| h);
+/// Lowercased host of `host[:port]`, without IPv6 brackets.
+fn authority_host(authority: &str) -> Option<String> {
+    let authority: Authority = authority.parse().ok()?;
+    let host = authority.host();
+    let port_len = match authority.port() {
+        Some(p) if p.as_str().bytes().all(|b| b.is_ascii_digit()) => {
+            p.as_str().len() + 1
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    // Reject userinfo and anything trailing the host the parser lets through.
+    if authority.as_str().len() != host.len() + port_len {
+        return None;
     }
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-    (!host.is_empty()).then_some(host)
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .len()
-            .checked_sub(".localhost".len())
-            .is_some_and(|i| host[i..].eq_ignore_ascii_case(".localhost"))
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host == "localhost"
+        || (host.len() > ".localhost".len() && host.ends_with(".localhost"))
         || host
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
@@ -173,108 +215,132 @@ fn is_loopback_host(host: &str) -> bool {
 mod tests {
     use super::*;
 
+    const EVIL: &str = "https://evil.example";
+
+    /// Runs the guard for a loopback listener.
     fn check(
-        policy: OriginPolicy,
-        check_host: bool,
+        configured: Option<&[&str]>,
+        secret: bool,
         host: &str,
         origin: Option<&str>,
     ) -> Result<(), &'static str> {
+        check_on(true, configured, secret, host, origin)
+    }
+
+    fn check_on(
+        loopback: bool,
+        configured: Option<&[&str]>,
+        secret: bool,
+        host: &str,
+        origin: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let configured: Option<Vec<String>> =
+            configured.map(|c| c.iter().map(|s| s.to_string()).collect());
+        let policy = OriginPolicy::new(configured.as_deref(), secret);
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, host.parse().unwrap());
         if let Some(o) = origin {
             headers.insert(header::ORIGIN, o.parse().unwrap());
         }
-        RequestGuard::new(Arc::new(policy), check_host)
+        RequestGuard::new(Arc::new(policy), loopback, secret)
             .check(&headers, &Uri::from_static("/"))
-    }
-
-    fn list(origins: &[&str]) -> Vec<String> {
-        origins.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
     fn default_without_secret_allows_only_local_origins() {
-        let p = || OriginPolicy::new(None, false);
-        assert!(check(p(), true, "127.0.0.1:9090", None).is_ok());
+        let h = "127.0.0.1:9090";
+        assert!(check(None, false, h, None).is_ok());
+        assert!(check(None, false, h, Some("http://127.0.0.1:9090")).is_ok());
+        assert!(check(None, false, h, Some("http://localhost:5173")).is_ok());
+        assert!(check(None, false, "[::1]:9090", Some("http://[::1]:3000")).is_ok());
+        assert!(check(None, false, h, Some("http://tauri.localhost")).is_ok());
+        assert!(check(None, false, h, Some(EVIL)).is_err());
+        assert!(check(None, false, h, Some("null")).is_err());
+        assert!(check(None, false, h, Some("http://.localhost")).is_err());
         assert!(
-            check(p(), true, "127.0.0.1:9090", Some("http://127.0.0.1:9090"))
-                .is_ok()
+            check(None, false, h, Some("http://127.0.0.1@evil.example")).is_err()
         );
-        assert!(
-            check(p(), true, "127.0.0.1:9090", Some("http://localhost:5173"))
-                .is_ok()
-        );
-        assert!(check(p(), true, "[::1]:9090", Some("http://[::1]:3000")).is_ok());
-        assert!(
-            check(p(), true, "localhost:9090", Some("http://tauri.localhost"))
-                .is_ok()
-        );
-        assert!(
-            check(p(), true, "127.0.0.1:9090", Some("https://evil.example"))
-                .is_err()
-        );
-        assert!(check(p(), true, "127.0.0.1:9090", Some("null")).is_err());
     }
 
     #[test]
-    fn default_with_secret_allows_any_origin() {
-        let p = OriginPolicy::new(None, true);
-        assert!(
-            check(p, true, "127.0.0.1:9090", Some("https://dash.example")).is_ok()
-        );
+    fn default_with_secret_allows_any_origin_and_host() {
+        assert!(check(None, true, "127.0.0.1:9090", Some(EVIL)).is_ok());
+        // Reverse proxies forwarding their own Host keep working.
+        assert!(check(None, true, "clash.example.com", None).is_ok());
     }
 
     #[test]
     fn configured_list_is_enforced() {
-        let cfg = list(&["https://dash.example"]);
-        let p = || OriginPolicy::new(Some(&cfg), true);
+        let cfg: &[&str] = &["https://Dash.Example/"];
+        let h = "10.0.0.1:9090";
         assert!(
-            check(p(), false, "10.0.0.1:9090", Some("https://dash.example")).is_ok()
+            check_on(false, Some(cfg), true, h, Some("https://dash.example"))
+                .is_ok()
         );
         // Same-origin pages, such as the embedded dashboard, always pass.
         assert!(
-            check(p(), false, "10.0.0.1:9090", Some("http://10.0.0.1:9090")).is_ok()
+            check_on(false, Some(cfg), true, h, Some("http://10.0.0.1:9090"))
+                .is_ok()
         );
+        assert!(check_on(false, Some(cfg), true, h, Some(EVIL)).is_err());
         assert!(
-            check(p(), false, "10.0.0.1:9090", Some("https://evil.example"))
-                .is_err()
-        );
-        assert!(
-            check(p(), false, "10.0.0.1:9090", Some("http://localhost:1")).is_err()
+            check_on(false, Some(cfg), true, h, Some("http://localhost:1")).is_err()
         );
     }
 
     #[test]
     fn wildcard_allows_any_origin() {
-        let cfg = list(&["*"]);
-        let p = OriginPolicy::new(Some(&cfg), false);
-        assert!(check(p, true, "127.0.0.1:9090", Some("https://x.example")).is_ok());
+        assert!(check(Some(&["*"]), false, "127.0.0.1:9090", Some(EVIL)).is_ok());
     }
 
     #[test]
-    fn loopback_listener_rejects_rebound_host() {
-        let p = || OriginPolicy::new(None, false);
+    fn loopback_listener_without_secret_rejects_rebound_host() {
+        let rebound = "rebind.evil.example:9090";
         assert_eq!(
             check(
-                p(),
-                true,
-                "rebind.evil.example:9090",
+                None,
+                false,
+                rebound,
                 Some("http://rebind.evil.example:9090")
             ),
             Err("forbidden host")
         );
-        assert!(check(p(), true, "rebind.evil.example:9090", None).is_err());
-        assert!(check(p(), false, "rebind.evil.example:9090", None).is_ok());
-        assert!(check(p(), true, "LOCALHOST", None).is_ok());
-        assert!(check(p(), true, "127.0.0.2:9090", None).is_ok());
+        assert!(check(None, false, rebound, None).is_err());
+        assert!(check_on(false, None, true, rebound, None).is_ok());
+        assert!(check(None, false, "LOCALHOST", None).is_ok());
+        assert!(check(None, false, "127.0.0.2:9090", None).is_ok());
+        assert!(check(None, false, "127.0.0.1:9090@evil.example", None).is_err());
+        assert!(check(None, false, "localhost:80/evil", None).is_err());
+        assert!(check(None, false, "[::1]evil.example", None).is_err());
     }
 
     #[test]
-    fn loopback_listener_allows_configured_origin_hosts() {
-        let cfg = list(&["http://clash.lan:9090"]);
-        let p = OriginPolicy::new(Some(&cfg), false);
+    fn configured_origin_host_must_match_exactly() {
+        let cfg: &[&str] = &["http://clash.lan:9090", "https://dash.example"];
         assert!(
-            check(p, true, "clash.lan:9090", Some("http://clash.lan:9090")).is_ok()
+            check(
+                Some(cfg),
+                false,
+                "clash.lan:9090",
+                Some("http://clash.lan:9090")
+            )
+            .is_ok()
+        );
+        // A rebound name with the controller's port is not the configured
+        // origin, even though the host name matches.
+        assert_eq!(
+            check(Some(cfg), false, "dash.example:9090", None),
+            Err("forbidden host")
+        );
+        assert!(check(Some(cfg), false, "clash.lan:9091", None).is_err());
+        assert!(
+            check(
+                Some(cfg),
+                false,
+                "dash.example",
+                Some("http://dash.example")
+            )
+            .is_err()
         );
     }
 }

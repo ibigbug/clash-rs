@@ -163,6 +163,41 @@ async fn test_no_secret_controller_rejects_foreign_origins_and_hosts() {
         get_version_with(port_base, &local, Some("https://evil.example")).await,
         forbidden
     );
+    // CORS does not cover WebSocket upgrades; the guard does.
+    let ws_url = format!("http://127.0.0.1:{port_base}/connections");
+    let ws = hyper::Request::get(&ws_url)
+        .header(http::header::HOST, &local)
+        .header(http::header::ORIGIN, "https://evil.example")
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket")
+        .header(http::header::SEC_WEBSOCKET_VERSION, "13")
+        .header(http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let res = send_http_request(ws_url.parse().unwrap(), ws)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), forbidden);
+
+    // Local dashboards may close connections cross-origin.
+    let preflight = hyper::Request::options(&ws_url)
+        .header(http::header::HOST, &local)
+        .header(http::header::ORIGIN, "http://localhost:5173")
+        .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let res = send_http_request(ws_url.parse().unwrap(), preflight)
+        .await
+        .unwrap();
+    assert!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("DELETE")),
+        "{:?}",
+        res.headers()
+    );
+
     // DNS rebinding: a foreign name resolved to loopback.
     let rebound = format!("evil.example:{port_base}");
     assert_eq!(

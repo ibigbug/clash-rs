@@ -3,12 +3,10 @@ use axum::{
 };
 
 pub(crate) async fn fix_content_type(mut req: Request, next: Next) -> Response {
-    // metacubexd sends JSON string bodies without a Content-Type, so fetch()
-    // labels them text/plain.
+    // metacubexd sends JSON bodies as text/plain and `curl -d` as a form;
+    // the origin guard keeps cross-site forms out.
     if let Some(content_type) = req.headers().get("content-type")
-        && content_type
-            .to_str()
-            .is_ok_and(|v| v.to_ascii_lowercase().starts_with("text/plain"))
+        && content_type != "application/json"
     {
         // Modify headers to set correct content-type
         req.headers_mut()

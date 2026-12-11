@@ -511,9 +511,9 @@ pub struct Config {
     pub external_ui_url: Option<String>,
     /// external controller secret
     pub secret: Option<String>,
-    /// CORS policy for the external controller. Without `allow-origins`, any
-    /// origin may call it when `secret` is set, otherwise only pages served
-    /// from loopback addresses or `*.localhost`.
+    /// CORS policy for the external controller. When neither this nor
+    /// `cors-allow-origins` is set, any origin may call it if `secret` is set,
+    /// otherwise only pages served from loopback addresses or `*.localhost`.
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,

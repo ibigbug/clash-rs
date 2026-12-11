@@ -48,7 +48,8 @@ pub async fn serve_tcp(
                 .to_string(),
         ));
     }
-    let guard = RequestGuard::new(origin_policy, is_loopback);
+    let guard =
+        RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
     let app = router
         .route_layer(AuthMiddlewareLayer::new(auth_secret))
         .layer(middleware::from_fn_with_state(guard, guard_request));
