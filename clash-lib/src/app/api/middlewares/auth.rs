@@ -198,8 +198,10 @@ mod tests {
     async fn empty_token_and_public_paths_pass() {
         let req = get("/proxies").body(Body::empty()).unwrap();
         assert_eq!(status("", req).await, http::StatusCode::OK);
-        let ui = get("/ui/index.html").body(Body::empty()).unwrap();
-        assert_eq!(status("s3cret", ui).await, http::StatusCode::OK);
+        for path in ["/ui", "/ui/index.html"] {
+            let ui = get(path).body(Body::empty()).unwrap();
+            assert_eq!(status("s3cret", ui).await, http::StatusCode::OK, "{path}");
+        }
         let not_ui = get("/uix").body(Body::empty()).unwrap();
         assert_eq!(
             status("s3cret", not_ui).await,
@@ -212,5 +214,14 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(status("s3cret", preflight).await, http::StatusCode::OK);
+        let no_origin = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/proxies")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            status("s3cret", no_origin).await,
+            http::StatusCode::UNAUTHORIZED
+        );
     }
 }

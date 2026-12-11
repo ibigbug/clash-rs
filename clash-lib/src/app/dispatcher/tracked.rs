@@ -655,11 +655,22 @@ mod tests {
         assert!(is_sink_closed(&err));
     }
 
+    #[derive(Default)]
+    enum VectoredMode {
+        #[default]
+        Full,
+        Partial(usize),
+        Fail,
+        Pending,
+    }
+
     /// Writer that only takes vectored writes, recording the slice count.
     #[derive(Default)]
     struct VectoredSink {
         data: Vec<u8>,
         vectored_calls: usize,
+        mode: VectoredMode,
+        not_vectored: bool,
     }
 
     impl AsyncWrite for VectoredSink {
@@ -677,16 +688,22 @@ mod tests {
             bufs: &[std::io::IoSlice<'_>],
         ) -> Poll<std::io::Result<usize>> {
             self.vectored_calls += 1;
-            let mut n = 0;
-            for b in bufs {
-                self.data.extend_from_slice(b);
-                n += b.len();
-            }
+            let limit = match self.mode {
+                VectoredMode::Full => usize::MAX,
+                VectoredMode::Partial(n) => n,
+                VectoredMode::Fail => {
+                    return Poll::Ready(Err(std::io::ErrorKind::Other.into()));
+                }
+                VectoredMode::Pending => return Poll::Pending,
+            };
+            let all: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+            let n = all.len().min(limit);
+            self.data.extend_from_slice(&all[..n]);
             Poll::Ready(Ok(n))
         }
 
         fn is_write_vectored(&self) -> bool {
-            true
+            !self.not_vectored
         }
 
         fn poll_flush(
@@ -704,18 +721,25 @@ mod tests {
         }
     }
 
+    async fn tracked_sink(
+        manager: &Arc<Manager>,
+        sink: VectoredSink,
+    ) -> InstrumentedStreamWrapper<VectoredSink> {
+        let mut w = InstrumentedStreamWrapper::new(sink);
+        w.inst
+            .install(manager.clone(), Session::default(), None)
+            .await;
+        w
+    }
+
     #[tokio::test]
     async fn vectored_write_is_forwarded_and_counted() {
         use std::{io::IoSlice, sync::atomic::Ordering};
         use tokio::io::AsyncWriteExt;
 
         let manager = Manager::new();
-        let mut w = InstrumentedStreamWrapper::new(VectoredSink::default());
-        w.inst
-            .install(manager.clone(), Session::default(), None)
-            .await;
+        let mut w = tracked_sink(&manager, VectoredSink::default()).await;
         assert!(w.is_write_vectored());
-
         let n = w
             .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
             .await
@@ -726,18 +750,74 @@ mod tests {
         let info = w.inst.tracker_info().unwrap();
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 11);
 
+        let plain = VectoredSink {
+            not_vectored: true,
+            ..Default::default()
+        };
+        assert!(!tracked_sink(&manager, plain).await.is_write_vectored());
+
+        let partial = VectoredSink {
+            mode: VectoredMode::Partial(3),
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, partial).await;
+        let n = w
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+        let info = w.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 3);
+
+        let failing = VectoredSink {
+            mode: VectoredMode::Fail,
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, failing).await;
+        assert!(w.write_vectored(&[IoSlice::new(b"x")]).await.is_err());
+        let info = w.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
+    }
+
+    /// A vectored write parked on the inner writer wakes and fails on close.
+    #[tokio::test]
+    async fn pending_vectored_write_fails_on_manager_close() {
+        use std::{io::IoSlice, sync::atomic::Ordering, time::Duration};
+        use tokio::io::AsyncWriteExt;
+
+        let manager = Manager::new();
+        let pending = VectoredSink {
+            mode: VectoredMode::Pending,
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, pending).await;
+        let info = w.inst.tracker_info().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            let r = std::future::poll_fn(|cx| {
+                let r =
+                    Pin::new(&mut w).poll_write_vectored(cx, &[IoSlice::new(b"x")]);
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                r
+            })
+            .await;
+            (r, w)
+        });
+        started_rx.await.unwrap();
         manager.close(info.uuid).await;
-        // close() signals from a spawned task; wait until the wrapper sees it.
-        std::future::poll_fn(|cx| {
-            w.inst
-                .poll_closed(cx)
-                .map_or(Poll::Pending, |_| Poll::Ready(()))
-        })
-        .await;
+
+        let (r, mut w) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("close must wake the parked write")
+            .unwrap();
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(w.inner.vectored_calls, 1, "closed stream must not write");
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
         let err = w.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-        assert_eq!(w.inner.vectored_calls, 1, "closed stream must not write");
-        assert_eq!(info.upload_total.load(Ordering::Relaxed), 11);
     }
 
     /// Sink whose `start_send` always fails.
@@ -773,7 +853,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn datagram_upload_counted_only_after_send_succeeds() {
+    async fn datagram_upload_counted_only_after_inner_accepts() {
         use std::sync::atomic::Ordering;
 
         let manager = Manager::new();
