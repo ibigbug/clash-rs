@@ -72,3 +72,41 @@ export function resultText(result: McpCallResult): string {
     .filter(Boolean)
     .join('\n');
 }
+
+export interface McpClient {
+  id: string;
+  clientId: string;
+  clientName: string;
+  scope: string;
+  /** Unix seconds. */
+  createdAt: number;
+  lastUsed?: number | null;
+}
+
+async function controller(path: string, method = 'GET'): Promise<Response> {
+  const secret = getSecret();
+  const res = await fetch(`${getApiUrl()}${path}`, {
+    method,
+    headers: secret ? { Authorization: `Bearer ${secret}` } : {},
+  });
+  if (!res.ok && res.status !== 404) throw new McpError(`HTTP ${res.status}`, res.status);
+  return res;
+}
+
+/** Authorized agents, or `null` when MCP is off on this core. */
+export async function listClients(): Promise<McpClient[] | null> {
+  const res = await controller('/mcp/clients');
+  if (res.status === 404) return null;
+  return ((await res.json()) as { clients: McpClient[] }).clients;
+}
+
+export async function revokeClient(id: string): Promise<void> {
+  await controller(`/mcp/clients/${encodeURIComponent(id)}`, 'DELETE');
+}
+
+/** URL for agents on the core's machine; OAuth only answers loopback hosts. */
+export function agentEndpoint(): string {
+  const url = new URL(getApiUrl());
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) url.hostname = '127.0.0.1';
+  return `${url.origin}/mcp`;
+}

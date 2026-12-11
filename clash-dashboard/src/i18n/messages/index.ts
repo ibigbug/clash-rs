@@ -11,6 +11,7 @@ import { rules } from './rules';
 import { logs } from './logs';
 import { dns } from './dns';
 import { chat } from './chat';
+import { mcp } from './mcp';
 
 const catalog = {
   common,
@@ -25,6 +26,7 @@ const catalog = {
   logs,
   dns,
   chat,
+  mcp,
 };
 
 type Catalog = typeof catalog;
