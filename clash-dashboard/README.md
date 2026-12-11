@@ -1,6 +1,6 @@
 # Clash RS Dashboard
 
-A web dashboard for [clash-rs](https://github.com/watfaq/clash-rs) proxy software.
+A web dashboard for [clash-rs](https://github.com/oxi-proxy/clash-rs) proxy software.
 
 ## Stack
 

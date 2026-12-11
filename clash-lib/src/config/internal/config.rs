@@ -46,10 +46,37 @@ pub struct Config {
     pub proxy_providers: HashMap<String, OutboundProxyProviderDef>,
     pub listeners: HashSet<InboundOpts>,
     pub inbound_providers: HashMap<String, InboundProviderDef>,
+    pub plugins: HashMap<String, def::PluginDef>,
 }
 
 impl Config {
     pub fn validate(self) -> Result<Self, crate::Error> {
+        #[cfg(feature = "plugin")]
+        if let Some(name) = self
+            .plugins
+            .keys()
+            .find(|n| super::proxy::builtin_types().contains(&n.as_str()))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "plugin `{name}` has the name of a built-in proxy type"
+            )));
+        }
+        #[cfg(feature = "plugin")]
+        for proxy in self.proxies.values() {
+            use super::proxy::{OutboundProxyProtocol, builtin_types};
+            if let OutboundProxy::ProxyServer(OutboundProxyProtocol::Plugin(p)) =
+                proxy
+                && !self.plugins.contains_key(&p.plugin)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy `{}` has unknown type `{}`: expected one of {} or a \
+                     type declared under `plugins`",
+                    p.name,
+                    p.plugin,
+                    builtin_types().join(", ")
+                )));
+            }
+        }
         for r in self.rules.iter() {
             if !self.proxies.contains_key(r.target())
                 && !self.proxy_groups.contains_key(r.target())

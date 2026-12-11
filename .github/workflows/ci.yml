@@ -25,6 +25,8 @@ env:
 jobs:
   build:
     name: Build
+    permissions:
+      contents: write
     uses: rust-proxy/workflows/.github/workflows/rust-build.yml@b662c8715350dc868ca2057c84b7f0155816cbe0
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
@@ -42,29 +44,17 @@ jobs:
       only-clippy-tests-on-pr: true
       cross-docker-tests: true
 
-  release-watfaq:
-    name: Release (Watfaq)
+  release:
+    name: Release
     if: *publishes-release
     needs: [build]
+    permissions:
+      contents: write
+      pull-requests: read
     uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
-    secrets:
-      token: ${{ secrets.ADMIN_PAT }}
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
-      target-repository: 'Watfaq/clash-rs'
-
-  release-local:
-    name: Release (local)
-    if: *publishes-release
-    needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
-    secrets:
-      token: ${{ secrets.ADMIN_PAT }}
-    with:
-      cliff-config: '.github/cliff.toml'
-      create-latest-on-push: true
-      target-repository: 'ibigbug/clash-rs'
 
   docker:
     name: Docker
@@ -72,6 +62,9 @@ jobs:
     # without publishing anything useful.
     if: *publishes-release
     needs: [build]
+    permissions:
+      contents: read
+      packages: write
     uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@8f9f159e4bbdd0f33e6f1cb6868977e5c924a0b7
     with:
       docker-file: '.github/Dockerfile'

@@ -286,7 +286,7 @@ fn main() -> anyhow::Result<()> {
             .authors(env!("CARGO_PKG_AUTHORS"))
             .homepage(env!("CARGO_PKG_HOMEPAGE"))
             .support(
-                "Open an issue on GitHub: https://github.com/Watfaq/clash-rs/issues"
+                "Open an issue on GitHub: https://github.com/oxi-proxy/clash-rs/issues"
             )
     );
 

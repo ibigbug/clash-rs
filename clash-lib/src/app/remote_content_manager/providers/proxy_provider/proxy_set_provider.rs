@@ -23,7 +23,7 @@ use crate::{
     common::errors::map_io_error,
     config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths},
     proxy::{
-        AnyOutboundHandler, anytls,
+        AnyOutboundHandler, Plugins, anytls,
         direct::{self},
         hysteria2, reject, socks, trojan,
         utils::{
@@ -88,6 +88,8 @@ impl ProxySetProvider {
         #[cfg_attr(not(feature = "tailscale"), allow(unused_variables))] cwd: Option<
             std::path::PathBuf,
         >,
+        #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
+        plugins: Plugins,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -186,6 +188,18 @@ impl ProxySetProvider {
                 proxies
                     .into_iter()
                     .filter_map(|x| match OutboundProxyProtocol::try_from(x) {
+                        #[cfg(feature = "plugin")]
+                        Ok(OutboundProxyProtocol::Plugin(p))
+                            if !plugins.contains(&p.plugin) =>
+                        {
+                            warn!(
+                                provider = n.as_str(),
+                                "skipping proxy {} with unknown type `{}`",
+                                p.name,
+                                p.plugin
+                            );
+                            None
+                        }
                         Ok(p) => Some(p),
                         Err(e) => {
                             warn!(
@@ -275,6 +289,12 @@ impl ProxySetProvider {
                                     tscfg.resolve_state_dir(cwd);
                                 }
                                 let h: tailscale::Handler = tscfg.try_into()?;
+                                Ok(Arc::new(h) as _)
+                            }
+                            #[cfg(feature = "plugin")]
+                            OutboundProxyProtocol::Plugin(p) => {
+                                let h =
+                                    crate::proxy::plugin::Handler::new(p, &plugins)?;
                                 Ok(Arc::new(h) as _)
                             }
                         }
@@ -461,6 +481,7 @@ mod tests {
             hc,
             None,
             Some(dir.path().into()),
+            Default::default(),
         )
         .unwrap();
 
@@ -517,6 +538,7 @@ proxies:
             hc,
             None,
             None,
+            Default::default(),
         )
         .unwrap();
 

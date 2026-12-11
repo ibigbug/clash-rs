@@ -41,7 +41,7 @@ use self::other as platform;
 use self::windows as platform;
 
 #[cfg(target_os = "freebsd")]
-pub use freebsd::ensure_tun_device;
+pub use freebsd::{destroy_tun_device, ensure_tun_device};
 use platform::add_route;
 pub use platform::maybe_routes_clean_up;
 

@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://github.com/Watfaq/clash-rs">
-    <img width="200" src="https://github.com/ibigbug/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
+  <a href="https://github.com/oxi-proxy/clash-rs">
+    <img width="200" src="https://github.com/oxi-proxy/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
   </a>
 </p>
 
@@ -10,8 +10,8 @@
 
 A high-performance, rule-based network proxy core written in Rust.
 
-[![CI](https://github.com/ibigbug/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Watfaq/clash-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/ibigbug/clash-rs/graph/badge.svg?token=ZQK5WB63KR)](https://codecov.io/gh/ibigbug/clash-rs)
+[![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
 
 English | [简体中文](README.zh_CN.md)
 
@@ -44,8 +44,8 @@ mcp:
 
 ## 📦 Downloads & Clients
 
-- **Prebuilt Binaries**: [GitHub Releases](https://github.com/Watfaq/clash-rs/releases)
-- **Container Images**: [ghcr.io/watfaq/clash-rs](https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs)
+- **Prebuilt Binaries**: [GitHub Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **Container Images**: [ghcr.io/oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs/pkgs/container/clash-rs)
   - Published `amd64` and `arm64` images run the glibc build on distroless Debian 13. Mount your configuration at `/root/.config/clash/`. To inspect YAML, run the bundled `yq` directly with `--entrypoint /usr/bin/yq`.
 - **Android**: [clash-android](https://github.com/rust-proxy/clash-android)
 - **iOS / iPadOS**: [ChocLite](https://apps.apple.com/app/id6467517938) (official iOS client built on ClashRS; beta builds on [TestFlight](https://testflight.apple.com/join/cLy4Ub5C))
@@ -59,7 +59,7 @@ mcp:
 To build an XCFramework for iOS and macOS:
 
 ```shell
-git clone https://github.com/Watfaq/clash-rs.git
+git clone https://github.com/oxi-proxy/clash-rs.git
 cd clash-rs
 chmod +x scripts/build_apple.sh
 ./scripts/build_apple.sh
@@ -74,7 +74,7 @@ This generates `build/clashrs.xcframework`.
 ## 🤝 Contributing & Community
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
-- [Roadmap](https://github.com/Watfaq/clash-rs/issues/59)
+- [Roadmap](https://github.com/oxi-proxy/clash-rs/issues/59)
 - [Telegram User Group](https://t.me/thisisnotclash)
 
 Install Git hooks with [pre-commit](https://pre-commit.com/) before submitting changes:
