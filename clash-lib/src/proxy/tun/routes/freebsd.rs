@@ -571,25 +571,8 @@ fn default_gateway_and_iface(ipv6: bool) -> io::Result<Option<(NextHop, u32)>> {
 pub fn ensure_tun_device(name: &str) -> io::Result<()> {
     // `_IOWR('i', 124, struct ifreq)`, as `ifconfig create` uses.
     const SIOCIFCREATE2: libc::c_ulong = 0xc020_697c;
-    const _: () = assert!(size_of::<libc::ifreq>() == 32);
 
-    // SAFETY: an all-zero ifreq is valid.
-    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    if name.is_empty() || name.contains('\0') || name.len() >= ifr.ifr_name.len() {
-        return Err(new_io_error(format!("invalid tun name: {name:?}")));
-    }
-    for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
-        *dst = src as std::ffi::c_char;
-    }
-    // SAFETY: plain socket(2) call; the result is checked below.
-    let fd = unsafe {
-        libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just opened and is owned by nothing else.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (fd, mut ifr) = interface_request(name)?;
     let mut create = || {
         // SAFETY: SIOCIFCREATE2 reads and writes one ifreq, which `ifr` is.
         match unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFCREATE2, &mut ifr) } {
@@ -625,6 +608,49 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
             format!("creating tun interface {name} failed: {e}"),
         )),
     }
+}
+
+/// Destroys the interface [`ensure_tun_device`] created, like `ifconfig
+/// <name> destroy`.
+pub fn destroy_tun_device(name: &str) -> io::Result<()> {
+    // `_IOW('i', 121, struct ifreq)`.
+    const SIOCIFDESTROY: libc::c_ulong = 0x8020_6979;
+
+    let (fd, mut ifr) = interface_request(name)?;
+    // SAFETY: SIOCIFDESTROY reads one ifreq, which `ifr` is.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFDESTROY, &mut ifr) } == 0 {
+        info!("freebsd: destroyed tun interface {name}");
+        Ok(())
+    } else {
+        let e = io::Error::last_os_error();
+        Err(io::Error::new(
+            e.kind(),
+            format!("destroying tun interface {name} failed: {e}"),
+        ))
+    }
+}
+
+/// A socket and an `ifreq` naming `name`, for an interface ioctl.
+fn interface_request(name: &str) -> io::Result<(OwnedFd, libc::ifreq)> {
+    const _: () = assert!(size_of::<libc::ifreq>() == 32);
+
+    // SAFETY: an all-zero ifreq is valid.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    if name.is_empty() || name.contains('\0') || name.len() >= ifr.ifr_name.len() {
+        return Err(new_io_error(format!("invalid tun name: {name:?}")));
+    }
+    for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
+        *dst = src as std::ffi::c_char;
+    }
+    // SAFETY: plain socket(2) call; the result is checked below.
+    let fd = unsafe {
+        libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok((unsafe { OwnedFd::from_raw_fd(fd) }, ifr))
 }
 
 /// Per-destination route used when `route_all` is disabled (the same role as
@@ -932,7 +958,10 @@ mod tests {
         assert_ne!(interface_index("tun91"), 0);
         // Again: it exists.
         ensure_tun_device("tun91").unwrap();
-        sh("ifconfig tun91 destroy");
+        destroy_tun_device("tun91").unwrap();
+        assert_eq!(interface_index("tun91"), 0);
+        // Gone already.
+        assert!(destroy_tun_device("tun91").is_err());
         // No cloner by that name, with if_tuntap loaded.
         assert!(ensure_tun_device("clashnope0").is_err());
     }
