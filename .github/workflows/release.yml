@@ -20,10 +20,19 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # Pushes made with github.token do not trigger CI, so the release tag
+      # would never build: push as the release GitHub App instead.
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.ADMIN_PAT || github.token }}
+          token: ${{ steps.app-token.outputs.token || secrets.ADMIN_PAT || github.token }}
 
       - name: Configure Git
         run: |
@@ -60,7 +69,5 @@ jobs:
         env:
           TAG_NAME: ${{ steps.version.outputs.version }}
         run: |
-          git push https://github.com/Watfaq/clash-rs.git master
-          git push https://github.com/Watfaq/clash-rs.git "$TAG_NAME"
           git push origin master
           git push origin "$TAG_NAME"

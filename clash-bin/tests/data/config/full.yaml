@@ -4,7 +4,7 @@
 # It is NOT a working configuration — many values are examples/placeholders.
 # See the other config files in this directory for real working examples.
 #
-# clash-rs repository: https://github.com/watfaq/clash-rs
+# clash-rs repository: https://github.com/oxi-proxy/clash-rs
 
 # ── Inbound Ports ─────────────────────────────────────────────────────────────
 # Simple port bindings for the most common inbound types.

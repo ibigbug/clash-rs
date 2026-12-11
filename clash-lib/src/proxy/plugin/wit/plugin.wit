@@ -1,0 +1,79 @@
+package oxi-proxy:plugin@0.1.0;
+
+interface types {
+    /// `host` is a domain name or an IP literal.
+    record address {
+        host: string,
+        port: u16,
+    }
+
+    /// `addr` is the destination when sent and the source when received.
+    record packet {
+        data: list<u8>,
+        addr: address,
+    }
+
+    record tls-options {
+        /// Defaults to the dialed host.
+        sni: option<string>,
+        alpn: list<string>,
+        skip-cert-verify: bool,
+    }
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+}
+
+/// Everything a plugin may reach on the network. Connections go through the
+/// core's dialer, so `dialer-proxy`, interface binding and routing marks
+/// apply to them.
+interface host {
+    use types.{address, packet, tls-options, log-level};
+
+    /// Network access for one proxied connection.
+    resource dialer {
+        /// Bytes written to `tx` are sent; the returned stream yields the
+        /// bytes received.
+        connect-tcp: async func(addr: address, tx: stream<u8>) -> result<stream<u8>, string>;
+        /// Same as `connect-tcp`, with TLS done by the host.
+        connect-tls: async func(addr: address, tls: tls-options, tx: stream<u8>) -> result<stream<u8>, string>;
+        /// Packets written to `tx` are sent to their `addr`; the returned
+        /// stream yields received packets, `addr` being the sender. `remote`
+        /// is the peer the socket mostly talks to. Ending `tx` closes the
+        /// socket.
+        bind-udp: async func(remote: address, tx: stream<packet>) -> result<stream<packet>, string>;
+        /// Resolves through the core's DNS; returns IP literals.
+        resolve: async func(host: string) -> result<list<string>, string>;
+    }
+
+    log: func(level: log-level, message: string);
+}
+
+interface outbound {
+    use types.{address, packet};
+    use host.{dialer};
+
+    resource proxy {
+        /// `options` is the proxy's config entry as JSON.
+        create: static func(options: string) -> result<proxy, string>;
+        supports-udp: func() -> bool;
+        /// Bytes written to `tx` come from the client; the returned stream
+        /// carries the bytes sent back to it.
+        connect-stream: async func(dialer: dialer, target: address, tx: stream<u8>) -> result<stream<u8>, string>;
+        /// Packets in `tx` come from the client, `addr` being the
+        /// destination. Packets written to the returned stream go back to the
+        /// client, `addr` being the source. `tx` ends when the client goes
+        /// away; the plugin should then end the returned stream.
+        connect-datagram: async func(dialer: dialer, tx: stream<packet>) -> result<stream<packet>, string>;
+    }
+}
+
+world plugin {
+    import host;
+    export outbound;
+}

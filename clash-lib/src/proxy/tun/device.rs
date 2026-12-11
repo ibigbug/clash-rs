@@ -472,11 +472,10 @@ mod desktop {
     #[cfg(target_os = "freebsd")]
     impl Drop for CreatedInterface<'_> {
         fn drop(&mut self) {
-            if let Some(name) = self.0 {
-                let _ = std::process::Command::new("ifconfig")
-                    .arg(name)
-                    .arg("destroy")
-                    .output();
+            if let Some(name) = self.0
+                && let Err(e) = crate::proxy::tun::routes::destroy_tun_device(name)
+            {
+                tracing::warn!("{e}");
             }
         }
     }

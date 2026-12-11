@@ -585,6 +585,11 @@ mod tests {
                 Level::WARN
             ));
             assert!(event_enabled!(target: "clash_lib::app::dns", Level::WARN));
+            // Plugin host code, including what plugins log through it.
+            assert!(event_enabled!(
+                target: "clash_lib::proxy::plugin::engine",
+                Level::WARN
+            ));
         });
     }
 

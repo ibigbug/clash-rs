@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://github.com/Watfaq/clash-rs">
-    <img width="200" src="https://github.com/ibigbug/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
+  <a href="https://github.com/oxi-proxy/clash-rs">
+    <img width="200" src="https://github.com/oxi-proxy/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
   </a>
 </p>
 
@@ -10,8 +10,8 @@
 
 使用 Rust 编写的高性能、基于规则的网络代理核心。
 
-[![CI](https://github.com/ibigbug/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Watfaq/clash-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/ibigbug/clash-rs/graph/badge.svg?token=ZQK5WB63KR)](https://codecov.io/gh/ibigbug/clash-rs)
+[![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
 
 [English](README.md) | 简体中文
 
@@ -44,8 +44,8 @@ mcp:
 
 ## 📦 下载与客户端
 
-- **预编译二进制**：[GitHub Releases](https://github.com/Watfaq/clash-rs/releases)
-- **容器镜像**：[ghcr.io/watfaq/clash-rs](https://github.com/Watfaq/clash-rs/pkgs/container/clash-rs)
+- **预编译二进制**：[GitHub Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **容器镜像**：[ghcr.io/oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs/pkgs/container/clash-rs)
   - 发布的 `amd64` 与 `arm64` 镜像基于 distroless Debian 13 运行 glibc 构建版本。请将配置文件挂载到 `/root/.config/clash/`。如需在容器内检查 YAML，可通过 `--entrypoint /usr/bin/yq` 直接调用内置的 `yq`。
 - **Android**：[clash-android](https://github.com/rust-proxy/clash-android)
 - **iOS / iPadOS**：[ChocLite](https://apps.apple.com/app/id6467517938)（基于 ClashRS 构建的官方 iOS 客户端；测试版见 [TestFlight](https://testflight.apple.com/join/cLy4Ub5C)）
@@ -59,7 +59,7 @@ mcp:
 为 iOS 与 macOS 构建 XCFramework：
 
 ```shell
-git clone https://github.com/Watfaq/clash-rs.git
+git clone https://github.com/oxi-proxy/clash-rs.git
 cd clash-rs
 chmod +x scripts/build_apple.sh
 ./scripts/build_apple.sh
@@ -74,7 +74,7 @@ chmod +x scripts/build_apple.sh
 ## 🤝 参与贡献与社区
 
 - [CONTRIBUTING.md](CONTRIBUTING.md)
-- [Roadmap（路线图）](https://github.com/Watfaq/clash-rs/issues/59)
+- [Roadmap（路线图）](https://github.com/oxi-proxy/clash-rs/issues/59)
 - [Telegram 用户群](https://t.me/thisisnotclash)
 
 提交改动前，请使用 [pre-commit](https://pre-commit.com/) 安装 Git 钩子：

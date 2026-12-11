@@ -36,7 +36,7 @@ use crate::{
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
     proxy::{
-        AnyOutboundHandler, anytls,
+        AnyOutboundHandler, Plugins, anytls,
         direct::{self},
         fallback,
         group::smart,
@@ -99,6 +99,7 @@ impl OutboundManager {
         cwd: String,
         fw_mark: Option<SocketMark>,
         registry: OutboundHandlerRegistry,
+        plugins: Plugins,
     ) -> Result<Self, Error> {
         let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
         Self::new_with_proxy_manager(
@@ -111,6 +112,7 @@ impl OutboundManager {
             cwd,
             proxy_manager,
             registry,
+            plugins,
         )
         .await
     }
@@ -125,6 +127,7 @@ impl OutboundManager {
         cwd: String,
         proxy_manager: ProxyManager,
         registry: OutboundHandlerRegistry,
+        plugins: Plugins,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -141,7 +144,7 @@ impl OutboundManager {
         };
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver)
+        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
             .await?;
 
         debug!("initializing handlers");
@@ -396,6 +399,8 @@ impl OutboundManager {
             allow(unused_variables)
         )]
         cwd: &std::path::Path,
+        #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
+        plugins: &Plugins,
     ) -> Vec<AnyOutboundHandler> {
         outbounds
             .into_iter()
@@ -564,6 +569,16 @@ impl OutboundManager {
                                 "failed to load tailscale outbound {}: {}",
                                 name, e
                             );
+                        })
+                        .ok()
+                }
+                #[cfg(feature = "plugin")]
+                OutboundProxyProtocol::Plugin(p) => {
+                    let name = p.name.clone();
+                    crate::proxy::plugin::Handler::new(p, plugins)
+                        .map(|x| Arc::new(x) as AnyOutboundHandler)
+                        .inspect_err(|e| {
+                            error!("failed to load plugin outbound {}: {}", name, e);
                         })
                         .ok()
                 }
@@ -1016,6 +1031,7 @@ impl OutboundManager {
         cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
+        plugins: Plugins,
     ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
@@ -1037,6 +1053,7 @@ impl OutboundManager {
                     hc,
                     Some(registry.clone()),
                     Some(provider_cwd.clone()),
+                    plugins.clone(),
                 )
                 .map(|p| Arc::new(p) as ArcProxyProvider)
                 .map_err(|x| {
@@ -1158,6 +1175,7 @@ mod tests {
             ".".to_owned(),
             None,
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1216,6 +1234,7 @@ mod tests {
             ".".to_string(),
             None,
             registry,
+            Default::default(),
         )
         .await
         .expect("build outbound manager");
@@ -1270,6 +1289,7 @@ mod tests {
             ".".to_string(),
             None,
             registry,
+            Default::default(),
         )
         .await
         .expect("build outbound manager");
@@ -1323,6 +1343,7 @@ mod tests {
                 ThreadSafeCacheFile::new("", false),
                 dir.path().to_str().unwrap().to_owned(),
                 proxy_manager.clone(),
+                Default::default(),
                 Default::default(),
             )
             .await
