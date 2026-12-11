@@ -1,4 +1,4 @@
-use self::{stream::VlessStream, vision::VisionStream};
+use self::{stream::VlessStream, vision::new_vision_stream};
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse,
@@ -100,7 +100,7 @@ impl Handler {
         )?;
 
         if use_vision {
-            Ok(Box::new(VisionStream::new(
+            Ok(Box::new(new_vision_stream(
                 Box::new(vless_stream),
                 self.opts.uuid.clone(),
                 vision_opts,

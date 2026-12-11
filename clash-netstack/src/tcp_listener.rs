@@ -1,7 +1,7 @@
 use crate::{
-    Packet, device::NetstackDevice, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, stack::IfaceEvent,
-    tcp_close_state::TcpCloseState, tcp_stream::TcpStream,
+    Packet, device::NetstackDevice, kick::StackKick, packet::IpPacket,
+    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState,
+    tcp_stream::TcpStream,
 };
 use futures::task::AtomicWaker;
 use log::{error, trace, warn};
@@ -49,6 +49,9 @@ fn new_tcp_socket() -> tcp::Socket<'static> {
 /// side may be backpressured) before it is dropped anyway.
 const RST_FLUSH_LIMIT: Duration = Duration::from_secs(1);
 
+/// A socket created for a SYN, handed to the stack task to register.
+type NewSocket = (tcp::Socket<'static>, Arc<TcpStreamHandle>);
+
 pub(crate) struct TcpStreamHandle {
     pub(crate) recv_buffer: LockFreeRingBuffer,
     pub(crate) recv_waker: AtomicWaker,
@@ -90,7 +93,6 @@ impl Drop for TcpStreamHandle {
 
 pub struct TcpListener {
     socket_stream: mpsc::UnboundedReceiver<TcpStream>,
-    socket_stream_waker: Arc<AtomicWaker>,
 
     task_handle: tokio::task::JoinHandle<()>,
 }
@@ -107,13 +109,13 @@ impl TcpListener {
         inbound: mpsc::UnboundedReceiver<Packet>,
         outbound: mpsc::Sender<Packet>,
     ) -> Self {
-        // the global bus that drives the iface polling
-        let (iface_notifier, iface_notifier_rx) = mpsc::unbounded_channel();
+        let (new_socket_tx, new_socket_rx) = mpsc::unbounded_channel();
+        let kick = Arc::new(StackKick::default());
 
         let mut config =
             smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
-        let mut device = NetstackDevice::new(outbound, iface_notifier.clone());
+        let mut device = NetstackDevice::new(outbound);
         let mut iface = smoltcp::iface::Interface::new(
             config,
             &mut device,
@@ -145,14 +147,11 @@ impl TcpListener {
         let (socket_stream_emitter, socket_stream) =
             mpsc::unbounded_channel::<TcpStream>();
 
-        let socket_stream_waker = Arc::new(AtomicWaker::new());
-
-        let waker = socket_stream_waker.clone();
         let task_handle = tokio::spawn(async move {
             let rv = tokio::select! {
                 biased;
-                rv = Self::poll_packets(inbound, device.create_injector(), iface_notifier, socket_stream_emitter, waker) => rv,
-                rv = Self::poll_sockets(&mut iface, &mut device, iface_notifier_rx) => rv,
+                rv = Self::poll_packets(inbound, device.create_injector(), new_socket_tx, kick.clone(), socket_stream_emitter) => rv,
+                rv = Self::poll_sockets(&mut iface, &mut device, new_socket_rx, &kick) => rv,
             };
             if let Err(e) = rv {
                 error!("Error in TCP listener: {e}");
@@ -162,16 +161,15 @@ impl TcpListener {
         TcpListener {
             socket_stream,
             task_handle,
-            socket_stream_waker,
         }
     }
 
     async fn poll_packets(
         mut inbound: mpsc::UnboundedReceiver<Packet>,
         device_injector: mpsc::UnboundedSender<Packet>,
-        iface_notifier: mpsc::UnboundedSender<IfaceEvent<'static>>,
+        new_socket_tx: mpsc::UnboundedSender<NewSocket>,
+        kick: Arc<StackKick>,
         tcp_stream_emitter: mpsc::UnboundedSender<TcpStream>,
-        tcp_stream_waker: Arc<AtomicWaker>,
     ) -> std::io::Result<()> {
         let mut packet_buf = Vec::with_capacity(32);
         let mut syn_tracker: HashMap<(SocketAddr, SocketAddr), std::time::Instant> =
@@ -189,6 +187,7 @@ impl TcpListener {
             }
 
             trace!("Received {n} packets from inbound channel");
+            let mut injected = false;
             for frame in packet_buf.drain(..) {
                 let packet = match IpPacket::new_checked(frame.data()) {
                     Ok(packet) => packet,
@@ -202,19 +201,10 @@ impl TcpListener {
                 if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6)
                 {
                     match device_injector.send(frame) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!("Failed to send packet to device: {err}");
-                            continue;
-                        }
-                    };
-                    match iface_notifier.send(IfaceEvent::Icmp) {
-                        Ok(_) => continue,
-                        Err(err) => {
-                            warn!("Failed to send ICMP event: {err}");
-                            continue;
-                        }
+                        Ok(_) => injected = true,
+                        Err(err) => warn!("Failed to send packet to device: {err}"),
                     }
+                    continue;
                 }
 
                 let src_ip = packet.src_addr();
@@ -252,6 +242,7 @@ impl TcpListener {
                                 "Failed to inject retransmitted SYN packet",
                             )
                         })?;
+                        injected = true;
                         continue;
                     }
 
@@ -279,19 +270,16 @@ impl TcpListener {
                             remote_addr: dst_addr,
 
                             handle: handle.clone(),
-                            stack_notifier: iface_notifier.clone(),
+                            stack_kick: kick.clone(),
                         })
                         .map_err(|e| {
                             error!("Failed to send TCP stream: {e}");
                             std::io::Error::other("Failed to send TCP stream")
                         })?;
-                    iface_notifier
-                        .send(IfaceEvent::TcpStream(Box::new((socket, handle))))
-                        .map_err(|e| {
-                            error!("Failed to send TCP stream event: {e}");
-                            std::io::Error::other("Failed to send TCP stream event")
-                        })?;
-                    tcp_stream_waker.wake();
+                    new_socket_tx.send((socket, handle)).map_err(|e| {
+                        error!("Failed to register TCP socket: {e}");
+                        std::io::Error::other("Failed to register TCP socket")
+                    })?;
                 } else {
                     // Non-SYN packet: the connection has progressed past the
                     // handshake, so remove the tracker entry to free the slot.
@@ -302,13 +290,13 @@ impl TcpListener {
                     error!("Failed to send packet to device: {e}");
                     std::io::Error::other("Failed to inject packet to device")
                 })?;
+                injected = true;
             }
 
-            // trigger another poll to drive the socket state machine
-            iface_notifier.send(IfaceEvent::DeviceReady).map_err(|e| {
-                error!("Failed to send device ready event: {e}");
-                std::io::Error::other("Failed to send device ready event")
-            })?;
+            // The kick also covers ICMP: the stack polls while rx is pending.
+            if injected {
+                kick.kick();
+            }
         }
 
         Ok(())
@@ -317,7 +305,8 @@ impl TcpListener {
     async fn poll_sockets(
         iface: &mut Interface,
         device: &mut NetstackDevice,
-        mut notifier_rx: mpsc::UnboundedReceiver<IfaceEvent<'_>>,
+        mut new_socket_rx: mpsc::UnboundedReceiver<NewSocket>,
+        kick: &StackKick,
     ) -> std::io::Result<()> {
         // Create a socket set for TCP sockets
         let mut sockets = smoltcp::iface::SocketSet::new(vec![]);
@@ -345,7 +334,7 @@ impl TcpListener {
             HashMap::new();
         let tx_waiter = device.tx_waiter();
         let mut next_poll = None;
-        // Poll on the next iteration even with no sockets (ICMP, or the TX
+        // Poll on the next iteration even with no sockets (queued rx, or the TX
         // channel regaining room). Going through the normal path drains
         // pending TcpStream events first, so a SYN injected right after its
         // socket was queued is never seen by smoltcp without a listener.
@@ -378,10 +367,10 @@ impl TcpListener {
             if should_poll_now {
                 trace!("Woke up to poll sockets");
 
-                // Drain any pending notifier events before calling
+                // Register any new sockets before calling
                 // iface.poll().
                 //
-                // The critical case is IfaceEvent::TcpStream: poll_packets
+                // The critical case is a new socket: poll_packets
                 // creates a smoltcp socket and queues it here
                 // *before* injecting the raw SYN packet into
                 // the device buffer.  If iface.poll() runs before the
@@ -393,22 +382,13 @@ impl TcpListener {
                 // keeping should_poll_now=true and never
                 // entering the else branch below. Draining here
                 // ensures sockets are always registered in time.
-                loop {
-                    match notifier_rx.try_recv() {
-                        Ok(IfaceEvent::TcpStream(stream)) => {
-                            let socket_handle = sockets.add(stream.0);
-                            socket_maps.insert(socket_handle, stream.1);
-                            added_at
-                                .insert(socket_handle, std::time::Instant::now());
-                        }
-                        Ok(_) => {
-                            // DeviceReady, TcpSocketReady, TcpSocketClosed:
-                            // these mean "poll
-                            // soon", which we're already about to do.
-                        }
-                        Err(_) => break,
-                    }
+                while let Ok((socket, handle)) = new_socket_rx.try_recv() {
+                    let socket_handle = sockets.add(socket);
+                    socket_maps.insert(socket_handle, handle);
+                    added_at.insert(socket_handle, std::time::Instant::now());
                 }
+                // Readiness kicked before this point is served by this poll.
+                kick.take();
 
                 // `tx_full` describes this poll only: a stale flag from an
                 // earlier one would keep the `tx_waiter` branch firing on a
@@ -733,8 +713,8 @@ impl TcpListener {
                         Some(delay.into())
                     }
                     // No socket has a deadline: nothing to do until a packet
-                    // arrives or the app reads/writes, both of which send a
-                    // notifier event. Polling again right away would spin,
+                    // arrives or the app reads/writes, both of which kick the
+                    // stack. Polling again right away would spin,
                     // e.g. on a TimeWait-expired socket kept only to deliver
                     // a stashed RX tail into a ring the app is not draining.
                     None => Some(Duration::MAX),
@@ -759,30 +739,19 @@ impl TcpListener {
                 tokio::task::yield_now().await;
             } else {
                 tokio::select! {
-                    Some(event) = notifier_rx.recv() => {
-                        trace!("Received iface event: {event:?}, will poll sockets");
+                    Some((socket, handle)) = new_socket_rx.recv() => {
                         next_poll = None; // reset the next poll time
-                        match event {
-                            IfaceEvent::TcpStream(stream) => {
-                                let socket_handle = sockets.add(stream.0);
-                                socket_maps.insert(socket_handle, stream.1);
-                            added_at.insert(socket_handle, std::time::Instant::now());
-                                trace!("Added new TCP socket: {socket_handle:?}");
-                            }
-                            IfaceEvent::TcpSocketReady => {
-                                trace!("TCP socket is ready to read/write");
-                            }
-                            IfaceEvent::TcpSocketClosed => {
-                                trace!("TCP socket closed by application");
-                            }
-                            IfaceEvent::DeviceReady => {
-                                trace!("Device generated some packets, will poll sockets");
-                            }
-                            IfaceEvent::Icmp => {
-                                trace!("ICMP packet received, will poll sockets");
-                                force_poll = true;
-                            }
-                        }
+                        let socket_handle = sockets.add(socket);
+                        socket_maps.insert(socket_handle, handle);
+                        added_at.insert(socket_handle, std::time::Instant::now());
+                        trace!("Added new TCP socket: {socket_handle:?}");
+                    }
+                    _ = kick.kicked() => {
+                        trace!("Stack kicked, will poll sockets");
+                        next_poll = None;
+                        // With no sockets, still let smoltcp answer queued
+                        // packets (e.g. RST for a stray segment).
+                        force_poll |= device.rx_pending();
                     }
                     // The TUN writer drained the outbound channel that made
                     // the last poll stall (inbound packets are left queued
@@ -815,28 +784,7 @@ impl futures::Stream for TcpListener {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        match self.socket_stream.try_recv() {
-            Ok(stream) => std::task::Poll::Ready(Some(stream)),
-            Err(e) => match e {
-                mpsc::error::TryRecvError::Empty => {
-                    // Register waker FIRST, then re-check to close the TOCTOU
-                    // window: if poll_packets calls tcp_stream_waker.wake()
-                    // between try_recv() and register(), the wake is lost.
-                    self.socket_stream_waker.register(cx.waker());
-                    match self.socket_stream.try_recv() {
-                        Ok(stream) => std::task::Poll::Ready(Some(stream)),
-                        Err(mpsc::error::TryRecvError::Empty) => {
-                            std::task::Poll::Pending
-                        }
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            std::task::Poll::Ready(None)
-                        }
-                    }
-                }
-                mpsc::error::TryRecvError::Disconnected => {
-                    std::task::Poll::Ready(None)
-                }
-            },
-        }
+        // Ends once the stack task exits and drops the emitter.
+        self.socket_stream.poll_recv(cx)
     }
 }

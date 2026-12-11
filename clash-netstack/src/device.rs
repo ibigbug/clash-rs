@@ -1,4 +1,4 @@
-use crate::{Packet, stack::IfaceEvent};
+use crate::Packet;
 use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
@@ -22,15 +22,10 @@ pub struct NetstackDevice {
     /// would only spin.
     tx_full: bool,
     capabilities: DeviceCapabilities,
-
-    iface_notifier: mpsc::UnboundedSender<IfaceEvent<'static>>,
 }
 
 impl NetstackDevice {
-    pub fn new(
-        tx_sender: mpsc::Sender<Packet>,
-        iface_notifier: mpsc::UnboundedSender<IfaceEvent<'static>>,
-    ) -> Self {
+    pub fn new(tx_sender: mpsc::Sender<Packet>) -> Self {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = 1500;
         capabilities.medium = Medium::Ip;
@@ -44,7 +39,6 @@ impl NetstackDevice {
             tx_blocked: false,
             tx_full: false,
             capabilities,
-            iface_notifier,
         }
     }
 
@@ -101,9 +95,6 @@ impl Device for NetstackDevice {
 
         let rx_token = RxTokenImpl { packet };
         let tx_token = TxTokenImpl { tx_sender: permit };
-        self.iface_notifier
-            .send(IfaceEvent::DeviceReady)
-            .expect("Failed to notify iface event");
         Some((rx_token, tx_token))
     }
 
@@ -166,9 +157,7 @@ mod tests {
     #[tokio::test]
     async fn test_receive_drops_inbound_packet_when_tx_channel_full() {
         let (tx_sender, mut tx_receiver) = tokio::sync::mpsc::channel::<Packet>(1);
-        let (iface_notifier, _iface_rx) =
-            tokio::sync::mpsc::unbounded_channel::<IfaceEvent<'static>>();
-        let mut device = NetstackDevice::new(tx_sender, iface_notifier);
+        let mut device = NetstackDevice::new(tx_sender);
         let injector = device.create_injector();
 
         // Fill the tx channel to its capacity of 1
