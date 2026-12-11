@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { closeAllConnections, closeConnection, getWsUrl } from '../lib/api';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -56,6 +56,16 @@ export function Connections() {
   // Row order captured while the pointer is over the table, so live updates
   // don't move rows (and their close buttons) under the cursor.
   const [frozenOrder, setFrozenOrder] = useState<string[] | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement>(null);
+
+  // pointerleave can be skipped when the row under the pointer is removed.
+  useEffect(() => {
+    const onOver = (e: PointerEvent) => {
+      if (!tbodyRef.current?.contains(e.target as Node)) setFrozenOrder(null);
+    };
+    document.addEventListener('pointerover', onOver);
+    return () => document.removeEventListener('pointerover', onOver);
+  }, []);
   const wsUrl = getWsUrl('/ws/connections');
   const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
 
@@ -93,6 +103,7 @@ export function Connections() {
   }
 
   function toggleSort(key: SortKey) {
+    setFrozenOrder(null);
     setSort((prev) => {
       const firstDir: SortDir = NUMERIC_SORT_KEYS.includes(key) ? 'desc' : 'asc';
       if (prev?.key !== key) return { key, dir: firstDir };
@@ -184,7 +195,7 @@ export function Connections() {
           aria-label={t('connections.filterAriaLabel')}
           placeholder={t('connections.filterPlaceholder')}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => { setSearch(e.target.value); setFrozenOrder(null); }}
           className="w-full pl-10 pr-4 py-2.5 rounded-xl text-[15px] focus:outline-none transition-shadow"
           style={{
             background: 'var(--color-input-bg)',
@@ -227,6 +238,7 @@ export function Connections() {
             </tr>
           </thead>
           <tbody
+            ref={tbodyRef}
             onPointerEnter={() => setFrozenOrder(rows.map((c) => c.id))}
             onPointerLeave={() => setFrozenOrder(null)}
           >
