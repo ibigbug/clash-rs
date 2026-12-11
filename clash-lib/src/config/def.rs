@@ -573,6 +573,28 @@ pub struct Config {
     #[serde(rename = "inbound-providers")]
     /// Remote or file-based inbound listener providers. Keyed by provider name.
     pub inbound_provider: Option<HashMap<String, InboundProviderDef>>,
+
+    /// Outbound protocol plugins (WebAssembly components), keyed by the proxy
+    /// `type` they serve. Needs the `plugin` feature.
+    /// # Example
+    /// ```yaml
+    /// plugins:
+    ///   my-proto:
+    ///     path: plugins/my-proto.wasm
+    /// proxies:
+    ///   - name: p1
+    ///     type: my-proto
+    ///     server: 1.2.3.4
+    ///     port: 443
+    /// ```
+    pub plugins: Option<HashMap<String, PluginDef>>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub struct PluginDef {
+    /// Path to the plugin's `.wasm` component.
+    pub path: String,
 }
 
 impl TryFrom<PathBuf> for Config {
@@ -1086,18 +1108,25 @@ mod tests {
         assert_eq!(c.port, Some(Port(9090)));
     }
 
-    /// Verify that unknown proxy types (snell, ssr, bare http) now fail at YAML
-    /// parse time rather than silently passing and failing later at conversion.
+    /// Verify that unknown proxy types (snell, ssr, bare http) fail while the
+    /// config loads rather than silently passing and failing later. With the
+    /// `plugin` feature they parse as plugin proxies and conversion rejects
+    /// them, since no plugin of that name is declared.
     #[test]
     fn parse_rejects_unknown_proxy_type() {
+        fn rejected(yaml: &str) -> bool {
+            yaml.parse::<Config>().map_or(true, |c| {
+                crate::config::internal::config::Config::try_from(c).is_err()
+            })
+        }
         let snell = "proxies:\n  - name: x\n    type: snell\n    server: s\n    \
                      port: 1\n    psk: p\n";
-        assert!(snell.parse::<Config>().is_err(), "snell should be rejected");
+        assert!(rejected(snell), "snell should be rejected");
 
         let ssr = "proxies:\n  - name: x\n    type: ssr\n    server: s\n    port: \
                    1\n    cipher: chacha20-ietf\n    password: p\n    obfs: \
                    plain\n    protocol: origin\n";
-        assert!(ssr.parse::<Config>().is_err(), "ssr should be rejected");
+        assert!(rejected(ssr), "ssr should be rejected");
     }
 
     #[test]

@@ -1,0 +1,299 @@
+//! `tests/data/plugins/direct.wasm` is built from `tests/plugins/direct`:
+//! `cargo build --release --target wasm32-wasip2` there.
+
+use std::{collections::HashMap, path::Path, sync::Arc};
+
+use futures::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
+
+use super::{Handler, install};
+use crate::{
+    app::dns::{SystemResolver, ThreadSafeDNSResolver},
+    config::{
+        def::PluginDef,
+        internal::proxy::{OutboundProxyProtocol, builtin_types},
+    },
+    proxy::{OutboundHandler, datagram::UdpPacket},
+    session::{Network, Session, SocksAddr},
+};
+
+fn install_direct() {
+    let defs = HashMap::from([(
+        "direct-plugin".to_owned(),
+        PluginDef {
+            path: "tests/data/plugins/direct.wasm".to_owned(),
+        },
+    )]);
+    install(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+}
+
+fn parse(yaml: &str) -> crate::Result<OutboundProxyProtocol> {
+    serde_yaml::from_str(yaml)
+        .map_err(|e| crate::Error::InvalidConfig(e.to_string()))
+}
+
+fn handler(extra: &str) -> Handler {
+    install_direct();
+    let OutboundProxyProtocol::Plugin(cfg) =
+        parse(&format!("name: p\ntype: direct-plugin\n{extra}")).unwrap()
+    else {
+        panic!("expected a plugin proxy");
+    };
+    Handler::try_from(cfg).unwrap()
+}
+
+fn resolver() -> ThreadSafeDNSResolver {
+    Arc::new(SystemResolver::new(false).unwrap())
+}
+
+async fn echo_tcp() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn builtin_types_come_from_the_enum() {
+    let types = builtin_types();
+    assert!(types.contains(&"trojan"));
+    assert!(types.contains(&"direct"));
+    assert!(!types.contains(&"direct-plugin"));
+}
+
+#[test]
+fn unknown_type_parses_as_plugin() {
+    let p =
+        parse("name: p\ntype: my-proto\nserver: 1.2.3.4\nport: 443\nk: v").unwrap();
+    let OutboundProxyProtocol::Plugin(p) = p else {
+        panic!("expected a plugin proxy");
+    };
+    assert_eq!(p.plugin, "my-proto");
+    assert_eq!(p.server.as_deref(), Some("1.2.3.4"));
+    assert_eq!(p.raw.get("k").and_then(|v| v.as_str()), Some("v"));
+}
+
+#[test]
+fn builtin_type_errors_are_kept() {
+    let err = parse("name: t\ntype: trojan\nserver: a\nport: 1")
+        .expect_err("trojan without a password must fail")
+        .to_string();
+    assert!(err.contains("password"), "{err}");
+}
+
+#[test]
+fn missing_plugin_is_an_error() {
+    install_direct();
+    let OutboundProxyProtocol::Plugin(cfg) = parse("name: p\ntype: nope").unwrap()
+    else {
+        panic!("expected a plugin proxy");
+    };
+    assert!(Handler::try_from(cfg).is_err());
+}
+
+#[test]
+fn plugin_cannot_shadow_builtin() {
+    let defs = HashMap::from([(
+        "trojan".to_owned(),
+        PluginDef {
+            path: "tests/data/plugins/direct.wasm".to_owned(),
+        },
+    )]);
+    assert!(install(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).is_err());
+}
+
+async fn round_trip(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
+    let target = echo_tcp().await;
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    for i in 0..3 {
+        let msg = vec![i as u8; 100_000];
+        s.write_all(&msg).await.unwrap();
+        let mut got = vec![0; msg.len()];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, msg);
+    }
+}
+
+#[tokio::test]
+async fn tcp_passthrough() {
+    round_trip("passthrough").await;
+}
+
+#[tokio::test]
+async fn tcp_copy() {
+    round_trip("copy").await;
+}
+
+#[tokio::test]
+async fn tcp_connect_error_is_reported() {
+    let h = handler("");
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let sess = Session {
+        destination: SocksAddr::Ip(closed),
+        ..Default::default()
+    };
+    assert!(h.connect_stream(&sess, resolver()).await.is_err());
+}
+
+#[tokio::test]
+async fn udp_round_trip() {
+    let h = handler("");
+    assert!(h.support_udp().await);
+
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], from).await;
+        }
+    });
+
+    let sess = Session {
+        network: Network::Udp,
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    d.send(UdpPacket::new(
+        b"ping".to_vec(),
+        SocksAddr::any_ipv4(),
+        SocksAddr::Ip(target),
+    ))
+    .await
+    .unwrap();
+    let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), d.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pkt.data, b"ping");
+    assert_eq!(pkt.src_addr, SocksAddr::Ip(target));
+}
+
+async fn half_close(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
+    let target = echo_tcp().await;
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    s.write_all(b"bye").await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut got))
+        .await
+        .expect("EOF must reach the client")
+        .unwrap();
+    assert_eq!(got, b"bye");
+}
+
+#[tokio::test]
+async fn tcp_half_close_passthrough() {
+    half_close("passthrough").await;
+}
+
+#[tokio::test]
+async fn tcp_half_close_copy() {
+    half_close("copy").await;
+}
+
+#[tokio::test]
+async fn tcp_concurrent_connections() {
+    let h = Arc::new(handler("mode: copy"));
+    let target = echo_tcp().await;
+    let tasks = (0..32u8).map(|i| {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let sess = Session {
+                destination: SocksAddr::Ip(target),
+                ..Default::default()
+            };
+            let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+            let msg = vec![i; 50_000];
+            s.write_all(&msg).await.unwrap();
+            let mut got = vec![0; msg.len()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, msg);
+        })
+    });
+    for t in tasks {
+        t.await.unwrap();
+    }
+}
+
+async fn assert_echo(h: &Handler, target: std::net::SocketAddr) {
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    s.write_all(b"hello").await.unwrap();
+    let mut got = [0; 5];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hello");
+}
+
+#[tokio::test]
+async fn instance_recovers_from_a_trap() {
+    let h = handler("panic-port: 1");
+    let target = echo_tcp().await;
+    assert_echo(&h, target).await;
+    let bad = Session {
+        destination: SocksAddr::Ip("127.0.0.1:1".parse().unwrap()),
+        ..Default::default()
+    };
+    assert!(h.connect_stream(&bad, resolver()).await.is_err());
+    assert_echo(&h, target).await;
+}
+
+#[tokio::test]
+async fn closing_a_datagram_keeps_the_instance() {
+    let h = handler("");
+    let sess = Session {
+        network: Network::Udp,
+        destination: SocksAddr::Ip("127.0.0.1:9".parse().unwrap()),
+        ..Default::default()
+    };
+    let d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(d);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_echo(&h, echo_tcp().await).await;
+}
+
+#[tokio::test]
+async fn connections_outlive_the_handler() {
+    let h = handler("mode: copy");
+    let target = echo_tcp().await;
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    drop(h);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    s.write_all(b"still here").await.unwrap();
+    let mut got = [0; 10];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"still here");
+}

@@ -796,6 +796,13 @@ async fn create_components(
             .map_err(|x| Error::DNSError(x.to_string()))?,
     );
 
+    #[cfg(feature = "plugin")]
+    proxy::plugin::install(&config.plugins, &cwd)?;
+    #[cfg(not(feature = "plugin"))]
+    if !config.plugins.is_empty() {
+        warn!("plugins are configured but this build has no `plugin` feature");
+    }
+
     debug!("initializing bootstrap outbounds");
 
     let plain_outbounds = OutboundManager::load_plain_outbounds(

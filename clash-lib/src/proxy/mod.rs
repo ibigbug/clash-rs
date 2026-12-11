@@ -30,6 +30,8 @@ pub mod http;
 pub mod mixed;
 #[cfg(feature = "naive")]
 pub mod naive;
+#[cfg(feature = "plugin")]
+pub mod plugin;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tproxy"))]
 pub mod tproxy;
 
@@ -38,6 +40,7 @@ pub mod redir;
 
 #[cfg(any(
     feature = "tun",
+    feature = "plugin",
     all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
 ))]
 mod channel_datagram;
@@ -202,6 +205,7 @@ pub enum OutboundType {
     Ssh,
     Tailscale,
     ShadowQuic,
+    Plugin,
 
     #[serde(rename = "URLTest")]
     UrlTest,
@@ -232,6 +236,7 @@ impl Display for OutboundType {
             OutboundType::Ssh => write!(f, "ssh"),
             OutboundType::Tailscale => write!(f, "Tailscale"),
             OutboundType::ShadowQuic => write!(f, "ShadowQuic"),
+            OutboundType::Plugin => write!(f, "Plugin"),
 
             OutboundType::UrlTest => write!(f, "URLTest"),
             OutboundType::Selector => write!(f, "Selector"),

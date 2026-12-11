@@ -1,0 +1,238 @@
+//! Outbound protocols provided by WebAssembly component plugins.
+//!
+//! A plugin implements the `oxi-proxy:plugin` world in `wit/plugin.wit`. It
+//! reaches the network only through the host dialer, so `dialer-proxy`,
+//! interface binding and routing marks apply to its connections.
+
+mod io;
+mod runtime;
+
+use std::{
+    collections::HashMap,
+    fmt::Debug,
+    path::Path,
+    sync::{Arc, LazyLock, RwLock},
+};
+
+use async_trait::async_trait;
+use erased_serde::Serialize as ErasedSerialize;
+use tracing::{debug, info};
+
+use self::runtime::{DialerInner, Instance, LoadedPlugin};
+use crate::{
+    Error,
+    app::{
+        dispatcher::{
+            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
+            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
+            InstrumentedStreamWrapper,
+        },
+        dns::ThreadSafeDNSResolver,
+    },
+    config::{
+        def::PluginDef,
+        internal::proxy::{OutboundPlugin, builtin_types},
+    },
+    proxy::{
+        ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
+        PlainProxyAPIResponse,
+        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    },
+    session::Session,
+};
+
+static REGISTRY: LazyLock<RwLock<HashMap<String, Arc<LoadedPlugin>>>> =
+    LazyLock::new(Default::default);
+
+/// Compiles the configured plugins and makes them the active set.
+pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Error> {
+    let mut loaded = HashMap::with_capacity(defs.len());
+    for (name, def) in defs {
+        if builtin_types().contains(&name.as_str()) {
+            return Err(Error::InvalidConfig(format!(
+                "plugin `{name}` has the name of a built-in proxy type"
+            )));
+        }
+        let path = cwd.join(&def.path);
+        let plugin = LoadedPlugin::load(name, &path).map_err(|e| {
+            Error::InvalidConfig(format!("failed to load plugin `{name}`: {e:#}"))
+        })?;
+        info!("loaded plugin `{name}` from {}", path.display());
+        loaded.insert(name.clone(), Arc::new(plugin));
+    }
+    *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = loaded;
+    Ok(())
+}
+
+fn lookup(name: &str) -> Option<Arc<LoadedPlugin>> {
+    REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .cloned()
+}
+
+pub struct Handler {
+    cfg: OutboundPlugin,
+    plugin: Arc<LoadedPlugin>,
+    options: String,
+    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    instance: tokio::sync::Mutex<Option<Arc<Instance>>>,
+}
+
+impl Debug for Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plugin")
+            .field("name", &self.cfg.name)
+            .field("plugin", &self.plugin.name())
+            .finish()
+    }
+}
+
+impl TryFrom<OutboundPlugin> for Handler {
+    type Error = Error;
+
+    fn try_from(cfg: OutboundPlugin) -> Result<Self, Self::Error> {
+        let plugin = lookup(&cfg.plugin).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "proxy `{}`: unknown type `{}` (no built-in protocol or plugin by \
+                 that name)",
+                cfg.name, cfg.plugin
+            ))
+        })?;
+        let options = serde_json::to_string(&cfg.raw)
+            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+        Ok(Self {
+            cfg,
+            plugin,
+            options,
+            connector: Default::default(),
+            instance: Default::default(),
+        })
+    }
+}
+
+impl Handler {
+    // Starts the plugin on first use, and again if a trap stopped it.
+    async fn instance(&self) -> std::io::Result<Arc<Instance>> {
+        let mut guard = self.instance.lock().await;
+        if let Some(i) = guard.as_ref().filter(|i| i.is_alive()) {
+            return Ok(i.clone());
+        }
+        debug!(
+            "starting plugin `{}` for {}",
+            self.plugin.name(),
+            self.cfg.name
+        );
+        let i = Arc::new(
+            Instance::start(&self.plugin, self.options.clone())
+                .await
+                .map_err(std::io::Error::other)?,
+        );
+        *guard = Some(i.clone());
+        Ok(i)
+    }
+
+    async fn dialer(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> DialerInner {
+        let connector = self
+            .connector
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
+        DialerInner {
+            connector,
+            resolver,
+            iface: sess.iface.clone(),
+            so_mark: sess.so_mark,
+        }
+    }
+}
+
+#[async_trait]
+impl DialWithConnector for Handler {
+    fn support_dialer(&self) -> Option<&str> {
+        self.cfg.connect_via.as_deref()
+    }
+
+    async fn register_connector(&self, connector: Arc<dyn RemoteConnector>) {
+        *self.connector.write().await = Some(connector);
+    }
+}
+
+#[async_trait]
+impl OutboundHandler for Handler {
+    fn name(&self) -> &str {
+        &self.cfg.name
+    }
+
+    fn server_name(&self) -> Option<&str> {
+        self.cfg.server.as_deref()
+    }
+
+    fn proto(&self) -> OutboundType {
+        OutboundType::Plugin
+    }
+
+    async fn support_udp(&self) -> bool {
+        self.instance().await.is_ok_and(|i| i.supports_udp())
+    }
+
+    async fn connect_stream(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> std::io::Result<BoxedInstrumentedStream> {
+        let dialer = self.dialer(sess, resolver).await;
+        let s = self
+            .instance()
+            .await?
+            .connect_stream(dialer, &sess.destination)
+            .await?;
+        let s = InstrumentedStreamWrapper::new(s);
+        s.append_to_chain(self.name()).await;
+        Ok(Box::new(s))
+    }
+
+    async fn connect_datagram(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+        let dialer = self.dialer(sess, resolver).await;
+        let d = self.instance().await?.connect_datagram(dialer).await?;
+        let d = InstrumentedDatagramWrapper::new(d);
+        d.append_to_chain(self.name()).await;
+        Ok(Box::new(d))
+    }
+
+    async fn support_connector(&self) -> ConnectorType {
+        ConnectorType::None
+    }
+
+    fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
+        Some(self as _)
+    }
+}
+
+#[async_trait]
+impl PlainProxyAPIResponse for Handler {
+    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
+        let mut m = HashMap::new();
+        m.insert(
+            "plugin".to_owned(),
+            Box::new(self.plugin.name().to_owned()) as _,
+        );
+        if let Some(server) = &self.cfg.server {
+            m.insert("server".to_owned(), Box::new(server.clone()) as _);
+        }
+        m
+    }
+}
+
+#[cfg(test)]
+mod tests;

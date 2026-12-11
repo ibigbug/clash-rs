@@ -567,6 +567,16 @@ impl OutboundManager {
                         })
                         .ok()
                 }
+                #[cfg(feature = "plugin")]
+                OutboundProxyProtocol::Plugin(p) => {
+                    let name = p.name.clone();
+                    crate::proxy::plugin::Handler::try_from(p)
+                        .map(|x| Arc::new(x) as AnyOutboundHandler)
+                        .inspect_err(|e| {
+                            error!("failed to load plugin outbound {}: {}", name, e);
+                        })
+                        .ok()
+                }
             })
             .collect()
     }

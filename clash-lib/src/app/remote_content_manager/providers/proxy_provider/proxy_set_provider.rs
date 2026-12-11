@@ -277,6 +277,12 @@ impl ProxySetProvider {
                                 let h: tailscale::Handler = tscfg.try_into()?;
                                 Ok(Arc::new(h) as _)
                             }
+                            #[cfg(feature = "plugin")]
+                            OutboundProxyProtocol::Plugin(p) => {
+                                let h: crate::proxy::plugin::Handler =
+                                    p.try_into()?;
+                                Ok(Arc::new(h) as _)
+                            }
                         }
                     })
                     .collect::<Result<Vec<_>, Error>>()
