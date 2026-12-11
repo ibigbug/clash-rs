@@ -11,7 +11,7 @@ use crate::{
         logging::{self, LogEvent},
         net::{
             InterfaceSelection, OutboundInterface, SharedOutboundInterface,
-            SocketMark, set_net_config,
+            set_net_config,
         },
         outbound::manager::OutboundManager,
         profile,
@@ -647,7 +647,6 @@ pub struct RuntimeComponents {
     #[cfg(feature = "tun")]
     tun_runner: tun::TunRunner,
     default_interface: SharedOutboundInterface,
-    tun_mark: Option<SocketMark>,
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
@@ -693,7 +692,7 @@ impl RuntimeComponents {
         // Hold the handle while publishing, so a network watcher replacing the
         // interface meanwhile publishes after this, not before.
         let interface = self.default_interface.read().await;
-        set_net_config(interface.clone(), self.tun_mark).await;
+        set_net_config(interface.clone()).await;
     }
 
     fn start_listeners(&self) {
@@ -761,10 +760,10 @@ async fn create_components(
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
-    let (selection, default_interface, tun_mark) = if config.tun.enable {
+    let (selection, default_interface) = if config.tun.enable {
         let selection = tun_interface_selection(&config)?;
         let interface = resolve_interface_selection(&selection)?;
-        (selection, interface, config.tun.so_mark)
+        (selection, interface)
     } else {
         // Without TUN, only a configured `interface-name` binds outbound
         // sockets; one that is missing leaves them unbound, as before.
@@ -775,7 +774,7 @@ async fn create_components(
             }
             resolved
         });
-        (InterfaceSelection::Disabled, interface, None)
+        (InterfaceSelection::Disabled, interface)
     };
     #[cfg(not(feature = "tun"))]
     let _ = selection;
@@ -1016,7 +1015,6 @@ async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         default_interface,
-        tun_mark,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
