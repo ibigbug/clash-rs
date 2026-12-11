@@ -1,6 +1,6 @@
 use super::{
     codec::{self, Fragments, Hy2TcpCodec},
-    congestion::{Burtal, DynController},
+    congestion::{Burtal, DynCongestion, DynController},
     datagram::{HysteriaDatagramOutbound, UdpSession},
     stream::HystStream,
 };
@@ -51,7 +51,7 @@ use std::{
     sync::{Arc, RwLock, atomic::AtomicU32},
 };
 use tokio::sync::Mutex;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 #[derive(Clone)]
 pub struct SalamanderObfs {
@@ -90,6 +90,7 @@ pub struct HystOption {
     pub tls_key: Option<String>,
 }
 
+#[derive(Debug)]
 enum CcRx {
     Auto,
     Fixed(#[allow(dead_code)] u64),
@@ -160,8 +161,7 @@ impl Handler {
             tracing::debug!("disable mtu discovery");
             transport.mtu_discovery_config(None);
         }
-        // TODO
-        // transport.congestion_controller_factory(DynCongestion);
+        transport.congestion_controller_factory(Arc::new(DynCongestion));
         transport.max_idle_timeout(Some(
             Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
         ));
@@ -281,21 +281,64 @@ impl Handler {
             .connect(server_socket_addr, self.opts.sni.as_deref().unwrap_or(""))?
             .await?;
         tracing::trace!("hysteria2 QUIC connection established");
-        let (guard, _rx, udp) = Self::auth(&session, &self.opts.passwd).await?;
+        // Hysteria2 bandwidth negotiation: config up/down are Mbps
+        // (mihomo semantics); the protocol speaks bytes/sec.
+        let (up_mbps, down_mbps) = self.opts.up_down.unwrap_or((0, 0));
+        let up_bps = up_mbps * 125_000;
+        let down_bps = down_mbps * 125_000;
+        let (guard, cc_rx, udp) =
+            Self::auth(&session, &self.opts.passwd, down_bps).await?;
         tracing::trace!("hysteria2 authentication successful, udp={}", udp);
         *self.support_udp.write().unwrap() = udp;
-        // todo set congestion controller according to cc_rx
 
+        // Mirror the reference (sing-quic) client: when the server
+        // names a fixed receive rate and a local `up` is configured,
+        // send with Brutal at min(server_rx, up); otherwise keep the
+        // BBR controller that DynCongestion builds by default.
+        let tx_bps = match &cc_rx {
+            CcRx::Fixed(rx) if up_bps > 0 => {
+                if *rx == 0 || *rx > up_bps {
+                    up_bps
+                } else {
+                    *rx
+                }
+            }
+            _ => 0,
+        };
         match session
             .congestion_state()
             .into_any()
             .downcast::<DynController>()
         {
             Ok(any) => {
-                any.set_controller(Box::new(Burtal::new(0, session.clone())));
+                if tx_bps > 0 {
+                    tracing::info!(
+                        "hysteria2 {}: brutal tx {} B/s (cc_rx={:?}, up={} Mbps, down={} Mbps)",
+                        self.opts.name,
+                        tx_bps,
+                        cc_rx,
+                        up_mbps,
+                        down_mbps
+                    );
+                    any.set_controller(Box::new(Burtal::new(
+                        tx_bps,
+                        session.clone(),
+                    )));
+                } else {
+                    tracing::info!(
+                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} Mbps, down={} Mbps)",
+                        self.opts.name,
+                        cc_rx,
+                        up_mbps,
+                        down_mbps
+                    );
+                }
             }
             Err(_) => {
-                trace!("congestion controller is not set");
+                tracing::warn!(
+                    "hysteria2 {}: congestion controller is not DynController; cannot set brutal",
+                    self.opts.name
+                );
             }
         }
 
@@ -305,6 +348,7 @@ impl Handler {
     async fn auth(
         conn: &quinn::Connection,
         passwd: &str,
+        rx_bps: u64,
     ) -> anyhow::Result<(H3ClientGuard, CcRx, bool)> {
         let h3_conn = H3QuinnConnection::new(conn.clone());
 
@@ -313,7 +357,7 @@ impl Handler {
 
         let req = http::Request::post("https://hysteria/auth")
             .header("Hysteria-Auth", passwd)
-            .header("Hysteria-CC-RX", "0")
+            .header("Hysteria-CC-RX", rx_bps.to_string())
             .header("Hysteria-Padding", codec::padding(64..=512))
             .body(())
             .unwrap();
