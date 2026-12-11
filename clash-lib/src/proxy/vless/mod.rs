@@ -15,7 +15,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
     },
     impl_default_connector,
-    proxy::vless::datagram::OutboundDatagramVless,
+    proxy::framed_datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     session::Session,
 };
 use async_trait::async_trait;
@@ -23,7 +23,6 @@ use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::Arc};
 use tracing::debug;
 
-mod datagram;
 mod stream;
 mod vision;
 
@@ -217,7 +216,11 @@ impl OutboundHandler for Handler {
             .await?;
 
         let stream = self.inner_proxy_stream(stream, sess, true).await?;
-        let d = OutboundDatagramVless::new(stream, sess.destination.clone());
+        let d = FramedDatagram::new(
+            stream,
+            LengthPacketCodec::new(sess.destination.clone(), EmptyPacket::Skip),
+            "vless",
+        );
 
         let chained = InstrumentedDatagramWrapper::new(d);
         chained.append_to_chain(self.name()).await;

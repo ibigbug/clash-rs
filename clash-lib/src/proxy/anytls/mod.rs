@@ -26,9 +26,21 @@ use super::{
     OutboundHandler, OutboundType, PlainProxyAPIResponse,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
-mod datagram;
-use datagram::OutboundDatagramAnytls;
 pub mod inbound;
+
+/// UoT v2 connect mode: `u16 BE len | payload`; empty packets are valid.
+pub(crate) fn new_datagram(
+    stream: AnyStream,
+    peer: crate::session::SocksAddr,
+) -> super::framed_datagram::FramedDatagram<super::framed_datagram::LengthPacketCodec>
+{
+    use super::framed_datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec};
+    FramedDatagram::new(
+        stream,
+        LengthPacketCodec::new(peer, EmptyPacket::Deliver),
+        "anytls",
+    )
+}
 
 // AnyTLS frame command bytes (see the anytls protocol spec).
 const CMD_WASTE: u8 = 0;
@@ -501,7 +513,7 @@ impl OutboundHandler for Handler {
         stream.write_all(&request).await?;
         stream.flush().await?;
 
-        let datagram = OutboundDatagramAnytls::new(stream, sess.destination.clone());
+        let datagram = new_datagram(stream, sess.destination.clone());
         let chained =
             crate::app::dispatcher::InstrumentedDatagramWrapper::new(datagram);
         chained.append_to_chain(self.name()).await;
@@ -837,7 +849,7 @@ mod tests {
     async fn test_datagram_write_length_prefix() {
         let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
         let (client, mut server) = duplex(4096);
-        let mut dg = datagram::OutboundDatagramAnytls::new(Box::new(client), target);
+        let mut dg = new_datagram(Box::new(client), target);
 
         let payload = b"hello world";
         dg.send(UdpPacket {
@@ -867,8 +879,7 @@ mod tests {
         wire.extend_from_slice(payload);
 
         let (client, mut server) = duplex(4096);
-        let mut dg =
-            datagram::OutboundDatagramAnytls::new(Box::new(client), target.clone());
+        let mut dg = new_datagram(Box::new(client), target.clone());
 
         server.write_all(&wire).await.unwrap();
 
@@ -878,24 +889,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_datagram_oversized_packet_rejected() {
+    async fn test_datagram_oversized_packet_dropped() {
         let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let (client, _server) = duplex(4096);
-        let mut dg = datagram::OutboundDatagramAnytls::new(Box::new(client), target);
+        let (client, mut server) = duplex(1 << 17);
+        let mut dg = new_datagram(Box::new(client), target);
 
-        let oversized = vec![0u8; u16::MAX as usize + 1];
-        let result = dg
-            .send(UdpPacket {
-                data: oversized,
-                src_addr: SocksAddr::any_ipv4(),
-                dst_addr: SocksAddr::any_ipv4(),
-                inbound_user: None,
-            })
-            .await;
-        assert!(
-            result.is_err(),
-            "sending oversized packet should return an error"
-        );
+        dg.send(UdpPacket {
+            data: vec![0u8; u16::MAX as usize + 1],
+            ..Default::default()
+        })
+        .await
+        .expect("oversized packet is dropped, not an error");
+        dg.send(UdpPacket::default()).await.unwrap();
+        dg.close().await.unwrap();
+
+        let mut raw = Vec::new();
+        server.read_to_end(&mut raw).await.unwrap();
+        assert_eq!(raw, [0, 0], "only the empty packet is on the wire");
+    }
+
+    #[tokio::test]
+    async fn test_datagram_reads_empty_packet() {
+        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+        let (client, mut server) = duplex(4096);
+        let mut dg = new_datagram(Box::new(client), target);
+        server.write_all(&[0, 0, 0, 1, b'x']).await.unwrap();
+        assert!(dg.next().await.unwrap().data.is_empty());
+        assert_eq!(dg.next().await.unwrap().data, b"x");
     }
 
     // ---- docker integration tests ----
