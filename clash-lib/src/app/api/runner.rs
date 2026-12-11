@@ -94,7 +94,7 @@ impl Runner for ApiRunner {
                 header::HeaderName::from_static("mcp-name"),
             ])
             .allow_private_network(controller_cfg.cors_allow_private_network)
-            .allow_origin(origins.clone());
+            .allow_origin(origin_policy.cors_allow_origin());
         let cors = CorsLayer::new()
             .allow_methods([
                 Method::GET,
