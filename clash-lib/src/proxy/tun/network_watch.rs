@@ -159,7 +159,8 @@ impl NetworkWatch {
             }
             retry = match self.refresh(affected).await {
                 Outcome::Rebound => return Ok(()),
-                Outcome::Missing if affected => {
+                // None at all: the current one may be gone too.
+                Outcome::Missing => {
                     if retry.is_none_or(|d| d.is_zero()) {
                         warn!(
                             "no outbound interface available, keeping the current \
@@ -170,8 +171,6 @@ impl NetworkWatch {
                         (d * 2).clamp(MISSING_FIRST, MISSING_MAX)
                     }))
                 }
-                // Events of other interfaces don't end the wait.
-                Outcome::Missing => retry,
                 Outcome::Unchanged | Outcome::Reset => None,
             };
         }
@@ -457,28 +456,6 @@ mod tests {
         assert!(waited >= QUIET + MISSING_FIRST * 7, "{waited:?}");
         assert!(waited < QUIET + MISSING_FIRST * 8, "{waited:?}");
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
-        drop(tx);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn other_interfaces_do_not_start_the_search() {
-        let local = local_interface();
-        let (watch, _) = watch(&local, local.clone(), 0);
-        watch
-            .unresolved
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut events = Channel(rx);
-        tx.send(event(local.index + 1)).unwrap();
-        tokio::select! {
-            r = watch.until_rebound(&mut events, false) => panic!("{r:?}"),
-            () = sleep(MISSING_MAX * 2) => {}
-        }
-        // Looked for once; a second lookup would have reset DNS.
-        assert_eq!(
-            watch.unresolved.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
         drop(tx);
     }
 
