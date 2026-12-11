@@ -25,7 +25,7 @@
 use std::{future::Future, io, sync::Mutex, time::Duration};
 
 use tokio::time::{Instant, sleep, sleep_until};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::app::{
     dns::ThreadSafeDNSResolver,
@@ -114,6 +114,10 @@ impl NetworkWatch {
 
     /// Whether `event` concerns the interface outbound traffic uses.
     async fn affects_outbound(&self, event: LinkEvent) -> bool {
+        debug!(
+            "network change: {:?} on interface {}",
+            event.kind, event.index
+        );
         // Index 0: the interface is unknown, e.g. a `route change` request.
         event.index == 0
             || self
