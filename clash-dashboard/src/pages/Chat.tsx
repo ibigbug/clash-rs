@@ -110,7 +110,9 @@ export function Chat() {
   const patchTool = (id: string, patch: Partial<Extract<Item, { kind: 'tool' }>>) =>
     setItems((prev) => prev.map((it) => (it.kind === 'tool' && it.id === id ? { ...it, ...patch } : it)));
 
-  useEffect(() => bottomRef.current?.scrollIntoView({ block: 'end' }), [items]);
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: 'end' });
+  }, [items]);
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const decide = (id: string, ok: boolean) => {
@@ -133,8 +135,6 @@ export function Chat() {
     abortRef.current = abort;
     session.history = withUserText(session.history, text);
     setItems((prev) => [...prev, { kind: 'user', text }]);
-    // Each streamed step starts a new assistant bubble once text arrives.
-    let streaming = false;
     try {
       const end = await runTurn({
         apiKey,
@@ -146,15 +146,13 @@ export function Chat() {
           onText: (delta) => {
             setItems((prev) => {
               const last = prev[prev.length - 1];
-              if (streaming && last?.kind === 'assistant') {
+              if (last?.kind === 'assistant') {
                 return [...prev.slice(0, -1), { ...last, text: last.text + delta }];
               }
               return [...prev, { kind: 'assistant', text: delta }];
             });
-            streaming = true;
           },
           onToolStart: (id, name, toolInput, needsApproval) => {
-            streaming = false;
             setItems((prev) => [...prev, { kind: 'tool', id, name, input: toolInput, state: needsApproval ? 'pending' : 'running' }]);
           },
           approve: (id) =>
