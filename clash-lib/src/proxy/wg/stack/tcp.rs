@@ -71,13 +71,20 @@ impl Stream for FromDevice {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let was_full = self.rx.capacity() == 0;
         let data = ready!(self.rx.poll_recv(cx));
-        // The device stops reading the socket while the channel is full.
-        if was_full {
+        // The device stops reading the socket while the channel is full; the
+        // check follows the receive so a fill racing with it is not missed.
+        if data.is_some() && self.rx.capacity() <= 1 {
             self.kick.notify_one();
         }
         Poll::Ready(data.map(Ok))
+    }
+}
+
+impl Drop for FromDevice {
+    fn drop(&mut self) {
+        self.rx.close();
+        self.kick.notify_one();
     }
 }
 
@@ -124,6 +131,15 @@ impl Sink<Bytes> for ToDevice {
             self.kick.notify_one();
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for ToDevice {
+    fn drop(&mut self) {
+        if !self.tx.is_closed() {
+            self.tx.close();
+            self.kick.notify_one();
+        }
     }
 }
 
@@ -219,8 +235,11 @@ mod tests {
     async fn shutdown_closes_the_write_channel() {
         let (mut socket, _to_local, mut from_local, kick) = pair(4);
         socket.write_all(b"tail").await.unwrap();
-        socket.shutdown().await.unwrap();
         kick.notified().await;
+        socket.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("shutdown kicks the device");
         assert_eq!(from_local.recv().await.unwrap(), &b"tail"[..]);
         assert!(from_local.recv().await.is_none(), "the device sees the FIN");
     }
@@ -239,5 +258,16 @@ mod tests {
 
         drop(to_local);
         assert_eq!(socket.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_socket_kicks_the_device() {
+        let (socket, to_local, mut from_local, kick) = pair(1);
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("a dropped socket kicks the device");
+        assert!(to_local.is_closed());
+        assert!(from_local.recv().await.is_none());
     }
 }

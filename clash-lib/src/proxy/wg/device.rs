@@ -62,6 +62,8 @@ struct TcpPipe {
     from_local: Receiver<Bytes>,
     /// Received but not yet accepted by the smoltcp send buffer.
     pending: Option<Bytes>,
+    /// Taken out of a TIME-WAIT socket, which drops its buffer on expiry.
+    unread: VecDeque<Bytes>,
     fin_sent: bool,
 }
 
@@ -71,8 +73,23 @@ impl TcpPipe {
             to_local: Some(to_local),
             from_local,
             pending: None,
+            unread: VecDeque::new(),
             fin_sent: false,
         }
+    }
+
+    fn recv(socket: &mut tcp::Socket<'static>) -> Option<Bytes> {
+        match socket.recv(|data| (data.len(), Bytes::copy_from_slice(data))) {
+            Ok(data) => Some(data),
+            Err(e) => {
+                warn!("failed to receive tcp packet: {:?}", e);
+                None
+            }
+        }
+    }
+
+    fn has_unread(&self, socket: &tcp::Socket<'static>) -> bool {
+        socket.can_recv() || !self.unread.is_empty()
     }
 
     /// Move data between `socket` and the channels as far as both allow.
@@ -81,7 +98,15 @@ impl TcpPipe {
 
         let mut reader_gone = false;
         if let Some(tx) = &self.to_local {
-            while socket.can_recv() {
+            if socket.state() == State::TimeWait {
+                while socket.can_recv() {
+                    let Some(data) = Self::recv(socket) else {
+                        break;
+                    };
+                    self.unread.push_back(data);
+                }
+            }
+            while self.has_unread(socket) {
                 // A full channel leaves data in the socket, closing the TCP
                 // window; the reader kicks the device once it makes room.
                 let permit = match tx.try_reserve() {
@@ -92,21 +117,21 @@ impl TcpPipe {
                         break;
                     }
                 };
-                match socket.recv(|data| (data.len(), Bytes::copy_from_slice(data)))
-                {
-                    Ok(data) => permit.send(data),
-                    Err(e) => {
-                        warn!("failed to receive tcp packet: {:?}", e);
-                        break;
-                    }
-                }
+                let data = match self.unread.pop_front() {
+                    Some(data) => data,
+                    None => match Self::recv(socket) {
+                        Some(data) => data,
+                        None => break,
+                    },
+                };
+                permit.send(data);
             }
             reader_gone |= tx.is_closed();
             let remote_fin = matches!(
                 socket.state(),
                 State::CloseWait | State::LastAck | State::Closing | State::TimeWait
             );
-            if remote_fin && !socket.can_recv() {
+            if remote_fin && !self.has_unread(socket) {
                 self.to_local = None;
             }
         }
@@ -154,13 +179,44 @@ impl TcpPipe {
             }
         }
 
-        // Nobody will read the rest and everything we sent was acknowledged.
-        if reader_gone && self.fin_sent && socket.state() == State::FinWait2 {
-            trace!("tcp reader gone after FIN, aborting");
-            socket.abort();
+        match socket.state() {
+            // Nobody will use a connection still being set up.
+            State::SynSent | State::SynReceived
+                if reader_gone && self.from_local.is_closed() =>
+            {
+                trace!("tcp socket dropped while connecting, aborting");
+                socket.abort();
+            }
+            // Nobody will read the rest and everything we sent was acknowledged.
+            State::FinWait2 if reader_gone && self.fin_sent => {
+                trace!("tcp reader gone after FIN, aborting");
+                socket.abort();
+            }
+            _ => {}
+        }
+        // Nobody waits on this connection: stop retransmitting to a dead peer.
+        if self.fin_sent && (reader_gone || self.to_local.is_none()) {
+            socket.set_timeout(Some(CLOSE_TIMEOUT));
         }
     }
+
+    /// Whether the socket can be removed.
+    fn finished(&self, socket: &tcp::Socket<'static>) -> bool {
+        if socket.is_active() {
+            return false;
+        }
+        // An aborted socket sends its RST on the next poll.
+        if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some()
+        {
+            return false;
+        }
+        let reader_waits = self.to_local.as_ref().is_some_and(|tx| !tx.is_closed());
+        !(self.has_unread(socket) && reader_waits)
+    }
 }
+
+const CLOSE_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(60);
 
 pub struct DeviceManager {
     addr: Ipv4Addr,
@@ -643,9 +699,9 @@ impl DeviceManager {
 
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
-                            SenderType::Tcp(_) => {
+                            SenderType::Tcp(pipe) => {
                                 let socket = sockets.get::<tcp::Socket>(*handle);
-                                if socket.is_active() {
+                                if !pipe.finished(socket) {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -904,5 +960,161 @@ mod tests {
             );
             assert_eq!(read.await.expect("EOF, not a hang").unwrap(), 0);
         }
+    }
+
+    use smoltcp::{
+        phy::{Loopback, Medium},
+        wire::{HardwareAddress, IpAddress},
+    };
+    use tcp::State;
+
+    /// A client `TcpPipe` and a server socket on one loopback interface.
+    struct Net {
+        iface: Interface,
+        device: Loopback,
+        sockets: SocketSet<'static>,
+        client: SocketHandle,
+        server: SocketHandle,
+        pipe: TcpPipe,
+        reader: Option<Receiver<Bytes>>,
+        writer: Option<Sender<Bytes>>,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let mut device = Loopback::new(Medium::Ip);
+            let mut iface = Interface::new(
+                Config::new(HardwareAddress::Ip),
+                &mut device,
+                Instant::now(),
+            );
+            iface.update_ip_addrs(|addrs| {
+                addrs
+                    .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
+                    .unwrap();
+            });
+            let mut sockets = SocketSet::new(Vec::new());
+            let mut server = DeviceManager::new_client_socket();
+            server.listen(80).unwrap();
+            let server = sockets.add(server);
+            let mut client = DeviceManager::new_client_socket();
+            client
+                .connect(
+                    iface.context(),
+                    (IpAddress::v4(10, 0, 0, 1), 80),
+                    (IpAddress::v4(10, 0, 0, 1), 4000),
+                )
+                .unwrap();
+            let client = sockets.add(client);
+            let (to_local, reader) = tokio::sync::mpsc::channel(1);
+            let (writer, from_local) = tokio::sync::mpsc::channel(1);
+            Self {
+                iface,
+                device,
+                sockets,
+                client,
+                server,
+                pipe: TcpPipe::new(to_local, from_local),
+                reader: Some(reader),
+                writer: Some(writer),
+            }
+        }
+
+        fn step(&mut self) {
+            for _ in 0..10 {
+                self.iface
+                    .poll(Instant::now(), &mut self.device, &mut self.sockets);
+                self.pipe
+                    .pump(self.sockets.get_mut::<tcp::Socket>(self.client));
+            }
+        }
+
+        fn client(&self) -> &tcp::Socket<'static> {
+            self.sockets.get::<tcp::Socket>(self.client)
+        }
+
+        fn server(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(self.server)
+        }
+
+        fn finished(&self) -> bool {
+            self.pipe.finished(self.client())
+        }
+
+        fn established() -> Self {
+            let mut net = Self::new();
+            net.step();
+            assert_eq!(net.client().state(), State::Established);
+            net
+        }
+    }
+
+    #[test]
+    fn data_left_in_time_wait_still_reaches_the_reader() {
+        let mut net = Net::established();
+        drop(net.writer.take());
+        net.server().send_slice(b"hello").unwrap();
+        net.step();
+        // The channel is full: the rest stays in the socket.
+        net.server().send_slice(b"world").unwrap();
+        net.server().close();
+        net.step();
+        assert_eq!(net.client().state(), State::TimeWait);
+        assert!(!net.finished(), "unread data is kept for the reader");
+
+        // TIME-WAIT expires and smoltcp clears the socket.
+        let later = Instant::now() + smoltcp::time::Duration::from_secs(60);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "unread data outlives TIME-WAIT");
+
+        let mut reader = net.reader.take().unwrap();
+        assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+        net.pipe
+            .pump(net.sockets.get_mut::<tcp::Socket>(net.client));
+        assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+        assert!(net.finished());
+    }
+
+    #[test]
+    fn dropped_while_connecting_aborts() {
+        let mut net = Net::new();
+        drop(net.reader.take());
+        drop(net.writer.take());
+        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
+        assert_eq!(socket.state(), State::SynSent);
+        net.pipe.pump(socket);
+        assert_eq!(net.client().state(), State::Closed);
+    }
+
+    #[test]
+    fn dropped_after_fin_times_out() {
+        let mut net = Net::established();
+        drop(net.reader.take());
+        drop(net.writer.take());
+        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
+        net.pipe.pump(socket);
+        assert_eq!(net.client().state(), State::FinWait1);
+        assert_eq!(net.client().timeout(), Some(CLOSE_TIMEOUT));
+    }
+
+    #[test]
+    fn abort_in_fin_wait_2_resets_the_peer() {
+        let mut net = Net::established();
+        drop(net.writer.take());
+        net.step();
+        assert_eq!(net.client().state(), State::FinWait2);
+        drop(net.reader.take());
+        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
+        net.pipe.pump(socket);
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "the RST is not sent yet");
+
+        net.iface
+            .poll(Instant::now(), &mut net.device, &mut net.sockets);
+        assert!(net.finished());
+        net.iface
+            .poll(Instant::now(), &mut net.device, &mut net.sockets);
+        assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
     }
 }
