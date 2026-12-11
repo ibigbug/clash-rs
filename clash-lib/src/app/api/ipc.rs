@@ -317,6 +317,31 @@ mod tests {
         }
     }
 
+    /// Waits until the server has created the pipe, then disconnects.
+    #[cfg(windows)]
+    async fn wait_for_pipe(path: &str) -> std::io::Result<()> {
+        use std::time::Duration;
+        use tokio::{net::windows::named_pipe::ClientOptions, time::Instant};
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match ClientOptions::new().open(path) {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                    ) && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn test_router() -> Router {
         Router::new().route(
             "/test",
@@ -423,7 +448,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_pipe(path).await?;
 
         let client_result = timeout(Duration::from_secs(5), async {
             use anyhow::Context;
@@ -666,7 +691,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_pipe(path).await?;
 
         let mut handles = vec![];
         for i in 0..3 {
@@ -737,7 +762,6 @@ mod tests {
     #[cfg(windows)]
     async fn test_serve_ipc_windows_websocket() -> anyhow::Result<()> {
         use futures::SinkExt;
-        use tokio::time::Duration;
         use tokio_tungstenite::tungstenite::{
             client::IntoClientRequest, protocol::Message,
         };
@@ -752,7 +776,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_pipe(path).await?;
 
         let client = match open_pipe(path).await {
             Ok(client) => client,
