@@ -11,12 +11,19 @@ use tokio::{
 
 use super::{Handler, install};
 use crate::{
-    app::dns::{SystemResolver, ThreadSafeDNSResolver},
+    app::{
+        dns::{SystemResolver, ThreadSafeDNSResolver},
+        net::{OutboundInterface, SocketMark},
+    },
     config::{
         def::PluginDef,
         internal::proxy::{OutboundProxyProtocol, builtin_types},
     },
-    proxy::{OutboundHandler, datagram::UdpPacket},
+    proxy::{
+        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler,
+        datagram::UdpPacket,
+        utils::{DirectConnector, RemoteConnector},
+    },
     session::{Network, Session, SocksAddr},
 };
 
@@ -127,6 +134,13 @@ async fn round_trip(mode: &str) {
         s.read_exact(&mut got).await.unwrap();
         assert_eq!(got, msg);
     }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn plugin_logs_reach_the_host() {
+    round_trip("passthrough").await;
+    assert!(logs_contain("direct plugin created"));
 }
 
 #[tokio::test]
@@ -328,6 +342,68 @@ async fn unavailable_dialer_proxy_is_not_bypassed() {
     };
     let err = h.connect_stream(&sess, resolver()).await.err().unwrap();
     assert!(err.to_string().contains("upstream"), "{err}");
+}
+
+/// Records what the plugin's dials ask for, then dials direct without the
+/// mark (setting one needs privileges).
+#[derive(Debug, Default)]
+struct RecordingConnector(std::sync::Mutex<Vec<(String, u16, Option<SocketMark>)>>);
+
+#[async_trait::async_trait]
+impl RemoteConnector for RecordingConnector {
+    async fn connect_stream(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        address: &str,
+        port: u16,
+        iface: Option<&OutboundInterface>,
+        packet_mark: Option<SocketMark>,
+    ) -> std::io::Result<AnyStream> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((address.to_owned(), port, packet_mark));
+        DirectConnector::new()
+            .connect_stream(resolver, address, port, iface, None)
+            .await
+    }
+
+    async fn connect_datagram(
+        &self,
+        _: ThreadSafeDNSResolver,
+        _: Option<std::net::SocketAddr>,
+        _: SocksAddr,
+        _: Option<&OutboundInterface>,
+        _: Option<SocketMark>,
+    ) -> std::io::Result<AnyOutboundDatagram> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn dials_go_through_the_dialer_proxy() {
+    let h = handler("mode: passthrough\ndialer-proxy: upstream");
+    let recorder = Arc::new(RecordingConnector::default());
+    h.register_connector(recorder.clone()).await;
+    let target = echo_tcp().await;
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        so_mark: Some(SocketMark::from(42)),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut got = [0; 4];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        vec![(
+            target.ip().to_string(),
+            target.port(),
+            Some(SocketMark::from(42))
+        )]
+    );
 }
 
 #[tokio::test]

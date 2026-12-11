@@ -4,8 +4,8 @@
 //! reaches the network only through the host dialer, so `dialer-proxy`,
 //! interface binding and routing marks apply to its connections.
 
+mod engine;
 mod io;
-mod runtime;
 
 use std::{
     collections::HashMap,
@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 use tracing::{debug, info};
 
-use self::runtime::{DialerInner, Instance, LoadedPlugin};
+use self::engine::{DialerInner, Instance, LoadedPlugin};
 use crate::{
     Error,
     app::{
