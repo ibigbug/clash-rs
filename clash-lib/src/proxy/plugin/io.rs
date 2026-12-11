@@ -198,14 +198,14 @@ where
 /// Drains a guest-written packet stream into a channel.
 pub struct PacketConsumer<T> {
     tx: PollSender<UdpPacket>,
-    map: fn(T) -> UdpPacket,
+    map: fn(T) -> Option<UdpPacket>,
     _live: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 impl<T> PacketConsumer<T> {
     pub fn new(
         tx: tokio::sync::mpsc::Sender<UdpPacket>,
-        map: fn(T) -> UdpPacket,
+        map: fn(T) -> Option<UdpPacket>,
         live: Option<tokio::sync::mpsc::Sender<()>>,
     ) -> Self {
         Self {
@@ -239,11 +239,10 @@ where
         }
         let mut item = None;
         src.read(store, &mut item)?;
-        if let Some(item) = item {
-            let pkt = (self.map)(item);
-            if self.tx.start_send_unpin(pkt).is_err() {
-                return Poll::Ready(Ok(StreamResult::Dropped));
-            }
+        if let Some(pkt) = item.and_then(self.map)
+            && self.tx.start_send_unpin(pkt).is_err()
+        {
+            return Poll::Ready(Ok(StreamResult::Dropped));
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }

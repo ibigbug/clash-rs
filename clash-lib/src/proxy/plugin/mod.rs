@@ -7,18 +7,14 @@
 mod engine;
 mod io;
 
-use std::{
-    collections::HashMap,
-    fmt::Debug,
-    path::Path,
-    sync::{Arc, LazyLock, RwLock},
-};
+use std::{collections::HashMap, fmt::Debug, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 use tracing::{debug, info};
 
-use self::engine::{DialerInner, Instance, LoadedPlugin};
+pub use self::engine::LoadedPlugin;
+use self::engine::{DialerInner, Instance};
 use crate::{
     Error,
     app::{
@@ -35,22 +31,30 @@ use crate::{
     },
     proxy::{
         ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        PlainProxyAPIResponse, Plugins,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
     session::Session,
 };
 
-static REGISTRY: LazyLock<RwLock<HashMap<String, Arc<LoadedPlugin>>>> =
-    LazyLock::new(Default::default);
+/// Compiles the plugins a configuration declares. Runs on a blocking thread:
+/// compiling a large component takes seconds.
+pub async fn load(
+    defs: &HashMap<String, PluginDef>,
+    cwd: &Path,
+) -> Result<Plugins, Error> {
+    let defs = defs.clone();
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || load_blocking(&defs, &cwd))
+        .await
+        .map_err(|e| Error::InvalidConfig(format!("loading plugins: {e}")))?
+}
 
-/// Compiles the configured plugins and adds them to the registry.
-///
-/// Plugins from earlier configurations stay registered: a reload that fails
-/// halfway keeps the previous configuration running, and its providers still
-/// need their plugins. Config validation decides which types are usable.
-pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Error> {
-    let mut loaded = Vec::with_capacity(defs.len());
+fn load_blocking(
+    defs: &HashMap<String, PluginDef>,
+    cwd: &Path,
+) -> Result<Plugins, Error> {
+    let mut by_type = HashMap::with_capacity(defs.len());
     for (name, def) in defs {
         if builtin_types().contains(&name.as_str()) {
             return Err(Error::InvalidConfig(format!(
@@ -62,31 +66,27 @@ pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Erro
             Error::InvalidConfig(format!("failed to load plugin `{name}`: {e:#}"))
         })?;
         info!("loaded plugin `{name}` from {}", path.display());
-        loaded.push((name.clone(), Arc::new(plugin)));
+        by_type.insert(name.clone(), Arc::new(plugin));
     }
     // Compiling a large component (e.g. a Python one) leaves hundreds of MB
     // of freed heap that glibc keeps otherwise.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if !loaded.is_empty() {
+    if !by_type.is_empty() {
         unsafe { libc::malloc_trim(0) };
     }
-    REGISTRY
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(loaded);
-    Ok(())
+    Ok(Plugins {
+        by_type: Arc::new(by_type),
+    })
 }
 
-pub fn is_installed(name: &str) -> bool {
-    lookup(name).is_some()
-}
+impl Plugins {
+    pub fn contains(&self, ty: &str) -> bool {
+        self.by_type.contains_key(ty)
+    }
 
-fn lookup(name: &str) -> Option<Arc<LoadedPlugin>> {
-    REGISTRY
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(name)
-        .cloned()
+    fn get(&self, ty: &str) -> Option<Arc<LoadedPlugin>> {
+        self.by_type.get(ty).cloned()
+    }
 }
 
 pub struct Handler {
@@ -95,6 +95,8 @@ pub struct Handler {
     options: String,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
     instance: tokio::sync::Mutex<Option<Arc<Instance>>>,
+    /// What the plugin reported, once it has started.
+    udp: std::sync::OnceLock<bool>,
 }
 
 impl Debug for Handler {
@@ -106,11 +108,9 @@ impl Debug for Handler {
     }
 }
 
-impl TryFrom<OutboundPlugin> for Handler {
-    type Error = Error;
-
-    fn try_from(cfg: OutboundPlugin) -> Result<Self, Self::Error> {
-        let plugin = lookup(&cfg.plugin).ok_or_else(|| {
+impl Handler {
+    pub fn new(cfg: OutboundPlugin, plugins: &Plugins) -> Result<Self, Error> {
+        let plugin = plugins.get(&cfg.plugin).ok_or_else(|| {
             Error::InvalidConfig(format!(
                 "proxy `{}`: unknown type `{}` (no built-in protocol or plugin by \
                  that name)",
@@ -125,6 +125,7 @@ impl TryFrom<OutboundPlugin> for Handler {
             options,
             connector: Default::default(),
             instance: Default::default(),
+            udp: Default::default(),
         })
     }
 }
@@ -146,6 +147,7 @@ impl Handler {
                 .await
                 .map_err(std::io::Error::other)?,
         );
+        let _ = self.udp.set(i.supports_udp());
         *guard = Some(i.clone());
         Ok(i)
     }
@@ -172,6 +174,8 @@ impl Handler {
             resolver,
             iface: sess.iface.clone(),
             so_mark: sess.so_mark,
+            via_proxy: self.cfg.connect_via.is_some(),
+            closed: Default::default(),
         })
     }
 }
@@ -201,8 +205,9 @@ impl OutboundHandler for Handler {
         OutboundType::Plugin
     }
 
+    /// Doesn't start the plugin: before its first use, UDP is assumed.
     async fn support_udp(&self) -> bool {
-        self.instance().await.is_ok_and(|i| i.supports_udp())
+        self.udp.get().copied().unwrap_or(true)
     }
 
     async fn connect_stream(
@@ -227,7 +232,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
         let dialer = self.dialer(sess, resolver).await?;
-        let d = self.instance().await?.connect_datagram(dialer).await?;
+        let instance = self.instance().await?;
+        if !instance.supports_udp() {
+            return Err(std::io::Error::other(format!(
+                "{}: plugin `{}` does not support UDP",
+                self.cfg.name,
+                self.plugin.name()
+            )));
+        }
+        let d = instance.connect_datagram(dialer).await?;
         let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))

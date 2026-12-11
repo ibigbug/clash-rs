@@ -9,7 +9,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
 };
 
-use super::{Handler, install};
+use super::Handler;
 use crate::{
     app::{
         dns::{SystemResolver, ThreadSafeDNSResolver},
@@ -20,21 +20,24 @@ use crate::{
         internal::proxy::{OutboundProxyProtocol, builtin_types},
     },
     proxy::{
-        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler,
+        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler, Plugins,
         datagram::UdpPacket,
         utils::{DirectConnector, RemoteConnector},
     },
     session::{Network, Session, SocksAddr},
 };
 
-fn install_direct() {
-    let defs = HashMap::from([(
-        "direct-plugin".to_owned(),
-        PluginDef {
-            path: "tests/data/plugins/direct.wasm".to_owned(),
-        },
-    )]);
-    install(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+fn direct_plugin() -> Plugins {
+    static PLUGINS: std::sync::LazyLock<Plugins> = std::sync::LazyLock::new(|| {
+        let defs = HashMap::from([(
+            "direct-plugin".to_owned(),
+            PluginDef {
+                path: "tests/data/plugins/direct.wasm".to_owned(),
+            },
+        )]);
+        super::load_blocking(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap()
+    });
+    PLUGINS.clone()
 }
 
 fn parse(yaml: &str) -> crate::Result<OutboundProxyProtocol> {
@@ -43,13 +46,12 @@ fn parse(yaml: &str) -> crate::Result<OutboundProxyProtocol> {
 }
 
 fn handler(extra: &str) -> Handler {
-    install_direct();
     let OutboundProxyProtocol::Plugin(cfg) =
         parse(&format!("name: p\ntype: direct-plugin\n{extra}")).unwrap()
     else {
         panic!("expected a plugin proxy");
     };
-    Handler::try_from(cfg).unwrap()
+    Handler::new(cfg, &direct_plugin()).unwrap()
 }
 
 fn resolver() -> ThreadSafeDNSResolver {
@@ -100,12 +102,11 @@ fn builtin_type_errors_are_kept() {
 
 #[test]
 fn missing_plugin_is_an_error() {
-    install_direct();
     let OutboundProxyProtocol::Plugin(cfg) = parse("name: p\ntype: nope").unwrap()
     else {
         panic!("expected a plugin proxy");
     };
-    assert!(Handler::try_from(cfg).is_err());
+    assert!(Handler::new(cfg, &direct_plugin()).is_err());
 }
 
 #[test]
@@ -116,7 +117,20 @@ fn plugin_cannot_shadow_builtin() {
             path: "tests/data/plugins/direct.wasm".to_owned(),
         },
     )]);
-    assert!(install(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).is_err());
+    assert!(
+        super::load_blocking(&defs, Path::new(env!("CARGO_MANIFEST_DIR"))).is_err()
+    );
+}
+
+#[test]
+fn config_check_rejects_plugin_named_like_builtin() {
+    let cfg: crate::config::def::Config =
+        "plugins:\n  trojan:\n    path: x.wasm\n".parse().unwrap();
+    let err = crate::config::internal::config::Config::try_from(cfg)
+        .err()
+        .expect("a plugin named `trojan` must be rejected")
+        .to_string();
+    assert!(err.contains("built-in"), "{err}");
 }
 
 async fn round_trip(mode: &str) {
@@ -281,6 +295,106 @@ async fn instance_recovers_from_a_trap() {
     assert_echo(&h, target).await;
 }
 
+/// A plugin stuck in a loop stalls its own instance, but must not hold the
+/// runtime thread the rest of clash-rs runs on.
+#[tokio::test]
+async fn spinning_guest_code_does_not_block_the_runtime() {
+    let h = Arc::new(handler("spin-port: 1"));
+    let target = echo_tcp().await;
+    assert_echo(&h, target).await;
+    let spinning = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let bad = Session {
+                destination: SocksAddr::Ip("127.0.0.1:1".parse().unwrap()),
+                ..Default::default()
+            };
+            let _ = h.connect_stream(&bad, resolver()).await;
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // This test runs on a single-threaded runtime.
+    let direct = async {
+        let mut s = tokio::net::TcpStream::connect(target).await.unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut got = [0; 4];
+        s.read_exact(&mut got).await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), direct)
+        .await
+        .expect("the runtime stalled behind spinning guest code");
+    spinning.abort();
+}
+
+#[tokio::test]
+async fn memory_limit_stops_a_greedy_plugin() {
+    let h = handler("alloc-port: 1");
+    let target = echo_tcp().await;
+    let bad = Session {
+        destination: SocksAddr::Ip("127.0.0.1:1".parse().unwrap()),
+        ..Default::default()
+    };
+    assert!(h.connect_stream(&bad, resolver()).await.is_err());
+    assert_echo(&h, target).await;
+}
+
+#[tokio::test]
+async fn udp_support_is_known_after_start_without_starting_early() {
+    let h = handler("udp: false");
+    assert!(h.support_udp().await, "assumed before the plugin starts");
+    assert!(
+        h.instance.lock().await.is_none(),
+        "asking must not start it"
+    );
+    let sess = Session {
+        network: Network::Udp,
+        destination: SocksAddr::Ip("127.0.0.1:9".parse().unwrap()),
+        ..Default::default()
+    };
+    let err = h.connect_datagram(&sess, resolver()).await.err().unwrap();
+    assert!(err.to_string().contains("does not support UDP"), "{err}");
+    assert!(!h.support_udp().await);
+}
+
+#[tokio::test]
+async fn resolve_works_without_a_dialer_proxy() {
+    let h = handler("resolve-first: true");
+    let target = echo_tcp().await;
+    let sess = Session {
+        destination: SocksAddr::Domain("localhost".into(), target.port()),
+        ..Default::default()
+    };
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut got = [0; 4];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+}
+
+#[tokio::test]
+async fn resolve_is_refused_with_a_dialer_proxy() {
+    let h = handler("resolve-first: true\ndialer-proxy: upstream");
+    h.register_connector(Arc::new(RecordingConnector::default()))
+        .await;
+    let sess = Session {
+        destination: SocksAddr::Domain("localhost".into(), 9),
+        ..Default::default()
+    };
+    let err = h.connect_stream(&sess, resolver()).await.err().unwrap();
+    assert!(err.to_string().contains("dialer-proxy"), "{err}");
+}
+
+#[tokio::test]
+async fn invalid_alpn_is_an_error_not_a_panic() {
+    let h = handler("tls-alpn: ['']");
+    let sess = Session {
+        destination: SocksAddr::Ip(echo_tcp().await),
+        ..Default::default()
+    };
+    let err = h.connect_stream(&sess, resolver()).await.err().unwrap();
+    assert!(err.to_string().contains("ALPN"), "{err}");
+}
+
 async fn close_datagram(mode: &str) {
     let h = handler(&format!("mode: {mode}"));
     let sess = Session {
@@ -297,6 +411,77 @@ async fn close_datagram(mode: &str) {
     assert_echo(&h, echo_tcp().await).await;
     let after = h.instance.lock().await.clone().unwrap();
     assert!(Arc::ptr_eq(&before, &after));
+}
+
+/// Once the handler and every connection are gone, the instance must stop.
+async fn assert_stops(stopped: tokio_util::sync::CancellationToken) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stopped.cancelled())
+        .await
+        .expect("instance still running after its connections closed");
+}
+
+async fn udp_session_releases_the_instance(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sess = Session {
+        network: Network::Udp,
+        destination: SocksAddr::Ip(silent.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    d.send(UdpPacket::new(
+        b"ping".to_vec(),
+        SocksAddr::any_ipv4(),
+        SocksAddr::Ip(silent.local_addr().unwrap()),
+    ))
+    .await
+    .unwrap();
+    let stopped = h.instance.lock().await.as_ref().unwrap().stopped();
+    drop(d);
+    drop(h);
+    assert_stops(stopped).await;
+}
+
+#[tokio::test]
+async fn udp_session_releases_the_instance_passthrough() {
+    udp_session_releases_the_instance("passthrough").await;
+}
+
+#[tokio::test]
+async fn udp_session_releases_the_instance_copy() {
+    udp_session_releases_the_instance("copy").await;
+}
+
+async fn tcp_session_releases_the_instance(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
+    // Accepts and holds connections without ever reading or writing.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+        }
+    });
+    let sess = Session {
+        destination: SocksAddr::Ip(target),
+        ..Default::default()
+    };
+    let s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let stopped = h.instance.lock().await.as_ref().unwrap().stopped();
+    drop(s);
+    drop(h);
+    assert_stops(stopped).await;
+}
+
+#[tokio::test]
+async fn tcp_session_releases_the_instance_passthrough() {
+    tcp_session_releases_the_instance("passthrough").await;
+}
+
+#[tokio::test]
+async fn tcp_session_releases_the_instance_copy() {
+    tcp_session_releases_the_instance("copy").await;
 }
 
 #[tokio::test]

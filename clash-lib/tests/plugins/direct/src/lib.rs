@@ -32,6 +32,18 @@ struct Options {
     udp: bool,
     /// Panics (traps) when asked to connect to this port.
     panic_port: Option<u16>,
+    /// Loops forever without awaiting when asked to connect to this port.
+    spin_port: Option<u16>,
+    /// Allocates 1 GiB when asked to connect to this port.
+    alloc_port: Option<u16>,
+    /// Resolves the target host through the dialer before connecting.
+    #[serde(default)]
+    resolve_first: bool,
+    /// Connects with `connect-tls` and these ALPN protocols.
+    tls_alpn: Option<Vec<String>>,
+    /// Pads outgoing UDP payloads to this size (copy mode).
+    #[serde(default)]
+    udp_pad: usize,
 }
 
 fn default_true() -> bool {
@@ -66,10 +78,13 @@ fn pump(mut from: StreamReader<u8>) -> StreamReader<u8> {
 }
 
 // Moves every packet from `from` to a new stream, returning its read end.
-fn pump_packets(mut from: StreamReader<Packet>) -> StreamReader<Packet> {
+fn pump_packets(mut from: StreamReader<Packet>, pad: usize) -> StreamReader<Packet> {
     let (mut tx, rx) = wit_stream::new::<Packet>();
     wit_bindgen::spawn_local(async move {
-        while let Some(p) = from.next().await {
+        while let Some(mut p) = from.next().await {
+            if p.data.len() < pad {
+                p.data.resize(pad, 0);
+            }
             if tx.write_one(p).await.is_some() {
                 break;
             }
@@ -98,6 +113,28 @@ impl GuestProxy for DirectProxy {
         if self.opts.panic_port == Some(target.port) {
             panic!("asked to panic");
         }
+        if self.opts.spin_port == Some(target.port) {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        if self.opts.alloc_port == Some(target.port) {
+            let v = vec![1u8; 1 << 30];
+            core::hint::black_box(&v);
+        }
+        let mut target = target;
+        if self.opts.resolve_first {
+            let ips = dialer.resolve(target.host.clone()).await?;
+            target.host = ips.into_iter().next().ok_or("no address")?;
+        }
+        if let Some(alpn) = &self.opts.tls_alpn {
+            let tls = oxi_proxy::plugin::types::TlsOptions {
+                sni: None,
+                alpn: alpn.clone(),
+                skip_cert_verify: true,
+            };
+            return dialer.connect_tls(target, tls, tx).await;
+        }
         match self.opts.mode {
             Mode::Passthrough => dialer.connect_tcp(target, tx).await,
             Mode::Copy => {
@@ -119,8 +156,10 @@ impl GuestProxy for DirectProxy {
         match self.opts.mode {
             Mode::Passthrough => dialer.bind_udp(remote, tx).await,
             Mode::Copy => {
-                let rx = dialer.bind_udp(remote, pump_packets(tx)).await?;
-                Ok(pump_packets(rx))
+                let rx = dialer
+                    .bind_udp(remote, pump_packets(tx, self.opts.udp_pad))
+                    .await?;
+                Ok(pump_packets(rx, 0))
             }
         }
     }

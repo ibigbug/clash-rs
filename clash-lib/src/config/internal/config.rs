@@ -52,6 +52,16 @@ pub struct Config {
 impl Config {
     pub fn validate(self) -> Result<Self, crate::Error> {
         #[cfg(feature = "plugin")]
+        if let Some(name) = self
+            .plugins
+            .keys()
+            .find(|n| super::proxy::builtin_types().contains(&n.as_str()))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "plugin `{name}` has the name of a built-in proxy type"
+            )));
+        }
+        #[cfg(feature = "plugin")]
         for proxy in self.proxies.values() {
             use super::proxy::{OutboundProxyProtocol, builtin_types};
             if let OutboundProxy::ProxyServer(OutboundProxyProtocol::Plugin(p)) =

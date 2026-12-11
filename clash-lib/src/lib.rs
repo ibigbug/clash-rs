@@ -797,11 +797,14 @@ async fn create_components(
     );
 
     #[cfg(feature = "plugin")]
-    proxy::plugin::install(&config.plugins, &cwd)?;
+    let plugins = proxy::plugin::load(&config.plugins, &cwd).await?;
     #[cfg(not(feature = "plugin"))]
-    if !config.plugins.is_empty() {
-        warn!("plugins are configured but this build has no `plugin` feature");
-    }
+    let plugins = {
+        if !config.plugins.is_empty() {
+            warn!("plugins are configured but this build has no `plugin` feature");
+        }
+        proxy::Plugins::default()
+    };
 
     debug!("initializing bootstrap outbounds");
 
@@ -815,6 +818,7 @@ async fn create_components(
             })
             .collect(),
         &cwd,
+        &plugins,
     );
 
     // Create a shared outbound registry seeded with plain outbounds.
@@ -904,6 +908,7 @@ async fn create_components(
                 default_interface.clone(),
             ),
             outbound_registry.clone(),
+            plugins,
         )
         .await?,
     );

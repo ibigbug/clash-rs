@@ -32,6 +32,14 @@ pub mod mixed;
 pub mod naive;
 #[cfg(feature = "plugin")]
 pub mod plugin;
+
+/// The plugins one configuration declares, by the proxy type they provide.
+/// Always empty without the `plugin` feature.
+#[derive(Clone, Default)]
+pub struct Plugins {
+    #[cfg(feature = "plugin")]
+    by_type: Arc<HashMap<String, Arc<plugin::LoadedPlugin>>>,
+}
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tproxy"))]
 pub mod tproxy;
 
