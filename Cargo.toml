@@ -46,6 +46,6 @@ redundant_clone = "deny"
 needless_collect = "deny"
 
 [patch.crates-io]
-rustls = { git = "https://github.com/Watfaq/rustls.git", branch = "watfaq/0.23.46" }
-tokio-rustls = { git = "https://github.com/Watfaq/tokio-rustls.git", branch = "watfaq/0.26.4" }
+rustls = { git = "https://github.com/oxi-proxy/rustls.git", branch = "watfaq/0.23.46" }
+tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", branch = "watfaq/0.26.4" }
 
