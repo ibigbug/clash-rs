@@ -384,7 +384,8 @@ impl InboundManager {
         inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
         cancellation_token: tokio_util::sync::CancellationToken,
         dns_resolver: Option<ThreadSafeDNSResolver>,
-    ) {
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
         for (opts, entry) in inbound_handlers.write().await.iter_mut() {
             let cancellation_token = cancellation_token.clone();
             let name = opts.common_opts().name.clone();
@@ -421,6 +422,17 @@ impl InboundManager {
                 dns_resolver.clone(),
             )
             .map(|r| {
+                let failures = failures.clone();
+                let r = r.into_iter().map(move |f| {
+                    let failures = failures.clone();
+                    let name = name.clone();
+                    async move {
+                        if let Err(e) = f.await {
+                            failures.lock().unwrap().push(format!("{name}: {e}"));
+                        }
+                    }
+                });
+                let name = opts.common_opts().name.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = futures::future::join_all(r) => {
@@ -433,24 +445,14 @@ impl InboundManager {
                 })
             });
         }
+        failures
     }
 
-    async fn stop_all_listeners(&self) {
+    async fn stop_static_listeners(&self) {
         for (opt, entry) in self.inbound_handlers.write().await.iter_mut() {
             if let Some(handler) = entry.handle.take() {
                 warn!("Shutting down inbound handler: {}", opt.common_opts().name);
                 handler.abort();
-            }
-        }
-        for handles in self.provider_handles.write().await.values_mut() {
-            for (opt, entry) in handles.iter_mut() {
-                if let Some(h) = entry.handle.take() {
-                    warn!(
-                        "Shutting down provider inbound handler: {}",
-                        opt.common_opts().name
-                    );
-                    h.abort();
-                }
             }
         }
     }
@@ -495,15 +497,19 @@ impl InboundManager {
     }
 
     // RESTFUL API handlers below
+    /// Restarts the static listeners (provider listeners are left running)
+    /// and reports listeners that fail to start, such as a port in use.
     pub async fn restart(&self) -> Result<(), crate::Error> {
-        self.stop_all_listeners().await;
+        self.stop_static_listeners().await;
+        // Let aborted tasks release their sockets before binding again.
+        tokio::task::yield_now().await;
 
         let inbound_handlers = self.inbound_handlers.clone();
         let dispatcher = self.dispatcher.clone();
         let authenticator = self.authenticator.clone();
         let cancellation_token = self.cancellation_token.clone();
         let dns_resolver = self.dns_resolver.clone();
-        Self::start_all_listeners(
+        let failures = Self::start_all_listeners(
             dispatcher,
             authenticator,
             inbound_handlers,
@@ -511,7 +517,17 @@ impl InboundManager {
             dns_resolver,
         )
         .await;
-        Ok(())
+        // Bind errors surface right away; a listener that is up keeps running.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let failures = std::mem::take(&mut *failures.lock().unwrap());
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::Error::Operation(format!(
+                "listeners failed to start: {}",
+                failures.join("; ")
+            )))
+        }
     }
 
     pub async fn get_ports(&self) -> Ports {
