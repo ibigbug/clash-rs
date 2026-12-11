@@ -54,7 +54,7 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
           </span>
         </div>
       </div>
-      <LatencyBars history={proxy.history} className="h-7 w-16 flex-shrink-0" />
+      <LatencyBars history={proxy.history} dimmed={down} className="h-7 w-16 flex-shrink-0" />
       <button
         onClick={onTest}
         disabled={testing}

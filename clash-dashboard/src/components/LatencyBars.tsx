@@ -5,6 +5,8 @@ interface LatencyBarsProps {
   history: Proxy['history'];
   /** How many recent probes to show (right-aligned). */
   rounds?: number;
+  /** Fade the bars when the proxy is currently down, so old green probes don't contradict it. */
+  dimmed?: boolean;
   className?: string;
 }
 
@@ -14,7 +16,7 @@ interface LatencyBarsProps {
  * relative to the window max and color follows the dashboard thresholds.
  * Empty slots are faint; a failed probe (delay 0) is a full-height dim red.
  */
-export function LatencyBars({ history, rounds = 5, className }: LatencyBarsProps) {
+export function LatencyBars({ history, rounds = 5, dimmed = false, className }: LatencyBarsProps) {
   const values = (history ?? []).slice(-rounds).map((h) => h.delay);
   const ceil = Math.max(...values.filter((v) => v > 0), 1);
   const slots: (number | undefined)[] = Array.from(
@@ -23,7 +25,7 @@ export function LatencyBars({ history, rounds = 5, className }: LatencyBarsProps
   );
 
   return (
-    <div className={`flex items-end gap-0.5 ${className ?? ''}`} aria-hidden="true">
+    <div className={`flex items-end gap-0.5 ${className ?? ''}`} style={dimmed ? { opacity: 0.35 } : undefined} aria-hidden="true">
       {slots.map((value, i) => {
         if (value === undefined) {
           return (

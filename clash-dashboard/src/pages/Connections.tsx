@@ -53,6 +53,9 @@ export function Connections() {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>(null);
+  // Row order captured while the pointer is over the table, so live updates
+  // don't move rows (and their close buttons) under the cursor.
+  const [frozenOrder, setFrozenOrder] = useState<string[] | null>(null);
   const wsUrl = getWsUrl('/ws/connections');
   const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
 
@@ -81,6 +84,13 @@ export function Connections() {
         return sort.dir === 'asc' ? cmp : -cmp;
       })
     : filtered;
+
+  let rows = sorted;
+  if (frozenOrder) {
+    const pos = new Map(frozenOrder.map((id, i) => [id, i]));
+    // New connections go after the frozen ones, in their sorted order.
+    rows = [...sorted].sort((a, b) => (pos.get(a.id) ?? pos.size) - (pos.get(b.id) ?? pos.size));
+  }
 
   function toggleSort(key: SortKey) {
     setSort((prev) => {
@@ -216,15 +226,18 @@ export function Connections() {
               <th className="px-4 py-3 w-10"></th>
             </tr>
           </thead>
-          <tbody>
-            {sorted.length === 0 ? (
+          <tbody
+            onPointerEnter={() => setFrozenOrder(rows.map((c) => c.id))}
+            onPointerLeave={() => setFrozenOrder(null)}
+          >
+            {rows.length === 0 ? (
               <tr>
                 <td colSpan={9} className="text-center py-10 text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
                   {t('connections.noActive')}
                 </td>
               </tr>
             ) : (
-              sorted.map((conn: Connection) => (
+              rows.map((conn: Connection) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"

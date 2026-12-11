@@ -4,7 +4,7 @@ import { getProxies, getProxyProviders, selectProxy, getGroupDelay, getProxyDela
 import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
-import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
+import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, getGroupTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
@@ -16,14 +16,6 @@ function getGroupAccentColor(type: string): string {
   if (type === 'Fallback') return '#ff9500';
   if (type === 'LoadBalance') return '#af52de';
   return '#8e8e93';
-}
-
-function getTypeBadgeStyle(type: string): { background: string; color: string } {
-  if (type === 'Selector') return { background: 'rgba(0,113,227,0.1)', color: '#0071e3' };
-  if (type === 'URLTest') return { background: 'rgba(52,199,89,0.1)', color: '#34c759' };
-  if (type === 'Fallback') return { background: 'rgba(255,149,0,0.1)', color: '#ff9500' };
-  if (type === 'LoadBalance') return { background: 'rgba(175,82,222,0.1)', color: '#af52de' };
-  return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
 }
 
 interface ProxyGroupsProps {
@@ -193,7 +185,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
         const isExpanded = expanded.has(group.name);
         const isSelector = group.type === 'Selector';
         const accentColor = getGroupAccentColor(group.type);
-        const typeBadge = getTypeBadgeStyle(group.type);
+        const typeBadge = getGroupTypeBadgeStyle(group.type);
         // Group's own latency: from last test result, falling back to group history
         const groupProxy = proxies[group.name];
         const historyLatency = getLastDelay(groupProxy?.history);
