@@ -49,7 +49,7 @@ pub fn map_serde_error(
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
-#[serde(tag = "type")]
+#[serde(tag = "type", remote = "Self")]
 pub enum OutboundProxyProtocol {
     #[serde(rename = "direct")]
     Direct(OutboundDirect),
@@ -91,6 +91,10 @@ pub enum OutboundProxyProtocol {
     #[serde(rename = "tailscale")]
     #[cfg(feature = "tailscale")]
     Tailscale(OutboundTailscale),
+    /// Any `type` that is not built in, served by a plugin of that name.
+    #[cfg(feature = "plugin")]
+    #[serde(skip)]
+    Plugin(OutboundPlugin),
 }
 
 impl OutboundProxyProtocol {
@@ -122,7 +126,116 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(sq) => &sq.common_opts.name,
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(ts) => &ts.name,
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => &p.name,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for OutboundProxyProtocol {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[cfg(feature = "plugin")]
+        {
+            use serde::de::Error as _;
+            let value = Value::deserialize(deserializer)?;
+            if let Some(typ) = value.get("type").and_then(Value::as_str)
+                && !builtin_types().contains(&typ)
+            {
+                return OutboundPlugin::from_value(value)
+                    .map(OutboundProxyProtocol::Plugin)
+                    .map_err(D::Error::custom);
+            }
+            OutboundProxyProtocol::deserialize(value).map_err(D::Error::custom)
+        }
+        #[cfg(not(feature = "plugin"))]
+        OutboundProxyProtocol::deserialize(deserializer)
+    }
+}
+
+impl serde::Serialize for OutboundProxyProtocol {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => p.raw.serialize(serializer),
+            _ => OutboundProxyProtocol::serialize(self, serializer),
+        }
+    }
+}
+
+/// The `type` values handled by built-in protocols in this build.
+#[cfg(feature = "plugin")]
+pub fn builtin_types() -> &'static [&'static str] {
+    use std::sync::LazyLock;
+
+    // serde names every known variant when it rejects an unknown tag.
+    #[derive(Debug)]
+    struct Probe(&'static [&'static str]);
+    impl std::fmt::Display for Probe {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "probe")
+        }
+    }
+    impl std::error::Error for Probe {}
+    impl serde::de::Error for Probe {
+        fn custom<T: Display>(_: T) -> Self {
+            Probe(&[])
+        }
+
+        fn unknown_variant(_: &str, expected: &'static [&'static str]) -> Self {
+            Probe(expected)
+        }
+    }
+
+    static TYPES: LazyLock<&'static [&'static str]> = LazyLock::new(|| {
+        let probe = MapDeserializer::<_, Probe>::new(std::iter::once((
+            "type",
+            "\0not-a-type",
+        )));
+        match OutboundProxyProtocol::deserialize(probe) {
+            Err(Probe(types)) => types,
+            Ok(_) => &[],
+        }
+    });
+    *TYPES
+}
+
+/// A proxy whose `type` names a plugin. The whole entry is handed to the
+/// plugin as its options.
+#[cfg(feature = "plugin")]
+#[derive(Debug, Clone)]
+pub struct OutboundPlugin {
+    pub name: String,
+    /// The plugin serving this proxy: the entry's `type`.
+    pub plugin: String,
+    pub server: Option<String>,
+    pub connect_via: Option<String>,
+    pub raw: Value,
+}
+
+#[cfg(feature = "plugin")]
+impl OutboundPlugin {
+    fn from_value(raw: Value) -> Result<Self, String> {
+        // Absent or null is `None`; any other non-string is an error.
+        let field = |k: &str| match raw.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("field `{k}` must be a string")),
+        };
+        let name = field("name")?.ok_or("missing field `name`")?;
+        let plugin = field("type")?.ok_or("missing field `type`")?;
+        Ok(Self {
+            name,
+            plugin,
+            server: field("server")?,
+            connect_via: field("dialer-proxy")?.or(field("connect-via")?),
+            raw,
+        })
     }
 }
 
@@ -137,7 +250,7 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
                 "missing field `name` in outbound proxy protocol".to_owned(),
             ))?
             .to_owned();
-        OutboundProxyProtocol::deserialize(MapDeserializer::new(mapping.into_iter()))
+        <Self as Deserialize>::deserialize(MapDeserializer::new(mapping.into_iter()))
             .map_err(map_serde_error(name))
     }
 }
@@ -169,6 +282,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::ShadowQuic(_) => write!(f, "ShadowQUIC"),
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(_) => write!(f, "Tailscale"),
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => write!(f, "Plugin({})", p.plugin),
         }
     }
 }

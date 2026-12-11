@@ -374,6 +374,9 @@ impl SafePaths {
                 InboundProviderDef::File(p) => self.asset(&mut p.path)?,
             }
         }
+        for p in config.plugins.values_mut() {
+            self.asset(&mut p.path)?;
+        }
         Ok(())
     }
 }

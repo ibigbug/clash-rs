@@ -10,7 +10,7 @@ authors = { workspace = true }
 default = ["standard", "dashboard"]
 standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir", "mcp"]
 
-plus = ["standard", "onion"]
+plus = ["standard", "onion", "plugin"]
 perf = ["plus", "jemallocator"]
 
 android = ["shadowsocks", "tuic", "wireguard", "clash-lib/zero_copy", "tproxy"]
@@ -27,6 +27,7 @@ onion = ["clash-lib/onion"]
 shadowquic = ["clash-lib/shadowquic"]
 wireguard = ["clash-lib/wireguard"]
 tailscale = ["clash-lib/tailscale"]
+plugin = ["clash-lib/plugin"]
 tproxy = ["clash-lib/tproxy"]
 redir = ["clash-lib/redir"]
 tun = ["clash-lib/tun"]
