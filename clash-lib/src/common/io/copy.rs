@@ -35,7 +35,7 @@ const YIELD_EVERY_BYTES: u64 = 256 * 1024;
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Upper bound on flushing and shutting down one write half.
-pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `a` is the left (local) side, `b` the right (remote) side.
 #[derive(Clone, Copy)]
@@ -83,7 +83,7 @@ pub(super) struct CopyBuffer {
 impl CopyBuffer {
     pub(super) fn new_with_capacity(size: usize) -> io::Result<Self> {
         let mut buf = Vec::new();
-        buf.try_reserve(size)
+        buf.try_reserve_exact(size)
             .map_err(|e| io::Error::other(format!("new buffer failed: {e}")))?;
         buf.resize(size, 0);
         Ok(Self {
@@ -124,7 +124,7 @@ where
             n <= end - self.pos,
             "writer returned length larger than input slice"
         );
-        self.pos = (self.pos + n).min(self.cap);
+        self.pos = self.pos.saturating_add(n).min(end);
         Poll::Ready(Ok(n))
     }
 
@@ -190,7 +190,7 @@ impl<T> Half<T> {
                         self.dir = Dir::Flushing(Instant::now() + CLOSE_TIMEOUT)
                     }
                     Poll::Ready(Ok(_)) => {
-                        idle.last = Instant::now();
+                        idle.progress = true;
                         self.dir = Dir::Writing;
                     }
                     Poll::Ready(Err(e)) => {
@@ -208,7 +208,12 @@ impl<T> Half<T> {
                     }
                 },
                 Dir::Writing => {
-                    let max = (YIELD_EVERY_BYTES - self.since_yield) as usize;
+                    // only split a buffer that alone exceeds the yield budget
+                    let max = if self.xfer.buffered() > YIELD_EVERY_BYTES as usize {
+                        (YIELD_EVERY_BYTES - self.since_yield) as usize
+                    } else {
+                        usize::MAX
+                    };
                     let n = ready!(self.xfer.poll_drain(cx, w.as_mut(), max))
                         .map_err(|e| ws.err(e))?;
                     if n == 0 {
@@ -220,8 +225,8 @@ impl<T> Half<T> {
                     self.amt += n as u64;
                     self.since_yield += n as u64;
                     self.need_flush = true;
+                    idle.progress = true;
                     if self.xfer.buffered() == 0 {
-                        idle.last = Instant::now();
                         self.dir = Dir::Reading;
                     }
                     if self.since_yield >= YIELD_EVERY_BYTES {
@@ -240,7 +245,7 @@ impl<T> Half<T> {
                 Dir::ShuttingDown(_) => {
                     ready!(w.as_mut().poll_shutdown(cx)).map_err(|e| ws.err(e))?;
                     self.dir = Dir::Done;
-                    idle.last = Instant::now();
+                    idle.progress = true;
                     return Poll::Ready(Ok(()));
                 }
                 Dir::Done => return Poll::Ready(Ok(())),
@@ -278,6 +283,8 @@ struct Idle {
     sleep: Pin<Box<Sleep>>,
     armed: Instant,
     last: Instant,
+    /// set by halves on progress; folded into `last` once per poll
+    progress: bool,
     timeout: Duration,
 }
 
@@ -314,6 +321,7 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
                 sleep: Box::pin(tokio::time::sleep_until(armed)),
                 armed,
                 last: now,
+                progress: false,
                 timeout: idle_timeout,
             },
         }
@@ -398,6 +406,9 @@ where
                 return Poll::Ready(Err(e));
             }
 
+            if std::mem::take(&mut this.idle.progress) {
+                this.idle.last = Instant::now();
+            }
             let Some(next) = this.next_deadline() else {
                 return Poll::Ready(Ok(this.amounts()));
             };
@@ -598,6 +609,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn grace_counts_partial_writes_as_progress() {
+        let (mut client, mut a) = duplex(64 * 1024);
+        // tiny pipe so one 4 KiB buffer drains in 1 KiB steps
+        let (b, mut server) = duplex(1024);
+        let mut b = Faulty::new(b);
+
+        let peers = tokio::spawn(async move {
+            server.shutdown().await.unwrap();
+            client.write_all(&[9u8; 16 * 1024]).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                // slower than one buffer per 10s grace, faster than 10s per
+                // step
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let n = server.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got.len()
+        });
+
+        let res = driver(&mut a, &mut b).await.unwrap();
+        assert_eq!(res, (16 * 1024, 0));
+        assert_eq!(peers.await.unwrap(), 16 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_rearms_after_late_activity() {
+        let (mut client, mut a) = duplex(16 * 1024);
+        let (b, mut server) = duplex(16 * 1024);
+        let mut b = Faulty::new(b);
+        let start = Instant::now();
+
+        let peers = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1000)).await;
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            server.read_exact(&mut buf).await.unwrap();
+            (client, server)
+        });
+
+        let res = driver(&mut a, &mut b).await.unwrap();
+        assert_eq!(res, (4, 0));
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(1000) + DEFAULT_IDLE_TIMEOUT
+        );
+        drop(peers.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn grace_resets_on_progress() {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
@@ -605,8 +671,7 @@ mod tests {
 
         let peers = tokio::spawn(async move {
             client.shutdown().await.unwrap();
-            let mut buf = [0u8; 0];
-            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(server.read(&mut [0u8; 1]).await.unwrap(), 0);
             // keep streaming well past the 10s grace, one chunk per 5s
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_secs(5)).await;
