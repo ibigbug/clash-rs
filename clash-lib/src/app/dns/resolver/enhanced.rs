@@ -1296,7 +1296,7 @@ dns:
         }
     }
 
-    /// Regression test for https://github.com/Watfaq/clash-rs/issues/976
+    /// Regression test for https://github.com/oxi-proxy/clash-rs/issues/976
     /// IPv6 literal addresses must be returned directly even when dns.ipv6 is
     /// disabled, because they do not require DNS resolution.
     #[tokio::test]
