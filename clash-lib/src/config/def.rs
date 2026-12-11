@@ -75,6 +75,11 @@ pub struct TunConfig {
     /// An omitted DNS mode is automatic for shared profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_mode: Option<TunDnsMode>,
+    /// With Windows auto-routing, block off-TUN port 53 when DNS interception
+    /// is enabled. Also restrict IPv6 if the TUN lacks an IPv6 gateway.
+    /// See COMPATIBILITY.md for exceptions.
+    #[serde(default)]
+    pub strict_route: bool,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

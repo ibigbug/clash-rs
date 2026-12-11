@@ -73,6 +73,30 @@ bypass interception for an on-link DNS server.
 
 With `auto-route: false`, the native `route-all` and `routes` settings apply.
 
+### Windows strict routing
+
+Set `tun.strict-route: true` to enable Windows Filtering Platform rules while
+the TUN is forwarding with automatic routing. This setting defaults to
+`false`. It leaves the profile's DNS and IPv6 gateway defaults unchanged.
+Other platforms ignore it.
+
+When TUN DNS interception is enabled, Windows blocks other applications'
+off-TUN TCP and UDP connections to port 53, including in `native` and
+`hijack` DNS modes. Local DNS servers on IPv4 and IPv6 loopback remain
+reachable. The port 53 rule also applies to LAN and route-excluded destinations.
+Other IPv4 ports are unaffected.
+
+Without a TUN IPv6 gateway, the policy also blocks off-TUN IPv6 connections
+except for link-local and unique-local destinations, explicit IPv6
+`route-exclude-address` prefixes, and local network protocols such as neighbor
+discovery, DHCPv6, multicast listener discovery and multicast DNS. With a TUN
+IPv6 gateway, the configured routes determine where other IPv6 traffic goes.
+ClashRS can establish its own outbound connections in both cases.
+
+Stopping or replacing the TUN releases its rules. If forwarding exits with
+an error, filtering ends even if the ClashRS process is still running.
+Windows also removes the rules when the process exits.
+
 ## TUN outbound interface
 
 Set `tun.auto-detect-interface: false` to skip fallback outbound interface

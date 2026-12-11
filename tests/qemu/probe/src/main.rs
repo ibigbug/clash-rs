@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+mod strict_route_peer;
 mod tcp;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -13,6 +15,10 @@ const PAYLOAD: &[u8] = b"wintun-guest-udp-echo";
 
 fn main() -> io::Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    #[cfg(windows)]
+    if mode == "strict-route-peer" {
+        return strict_route_peer::serve();
+    }
     const MTU: u16 = 1500;
     let builder = tun_rs::DeviceBuilder::new().mtu(MTU);
     #[cfg(windows)]

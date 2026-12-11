@@ -12,6 +12,34 @@ TARGETS = {
     "macos-x64": "x86_64-apple-darwin",
 }
 PROBE_MANIFEST = HERE / "probe/Cargo.toml"
+CARGO_ARTIFACTS = {
+    "wintun-native-qa": ("bin", ["build", "--manifest-path", str(PROBE_MANIFEST)]),
+    "tun_reload": (
+        "test",
+        [
+            "test",
+            "-p",
+            "clash-lib",
+            "--no-default-features",
+            "--features",
+            "tun,wireguard,wind-tuic/aws-lc-rs",
+            "--test",
+            "tun_reload",
+            "--no-run",
+        ],
+    ),
+    "clash-rs": (
+        "bin",
+        [
+            "build",
+            "-p",
+            "clash-rs",
+            "--no-default-features",
+            "--features",
+            "tun,wireguard,tuic",
+        ],
+    ),
+}
 
 
 def cargo_executable(messages, name, kind):
@@ -28,31 +56,16 @@ def cargo_executable(messages, name, kind):
     return artifacts[0]
 
 
-def artifact(supplied, guest, *, reload=False):
+def artifact(supplied, guest, *, name="wintun-native-qa"):
     if supplied is not None:
         if not supplied.is_file():
             raise FileNotFoundError(supplied)
         return supplied.resolve()
 
-    if reload:
-        command = [
-            "cargo",
-            "test",
-            "-p",
-            "clash-lib",
-            "--no-default-features",
-            "--features",
-            "tun,wireguard,wind-tuic/aws-lc-rs",
-            "--test",
-            "tun_reload",
-            "--no-run",
-        ]
-        name, kind = "tun_reload", "test"
-    else:
-        command = ["cargo", "build", "--manifest-path", str(PROBE_MANIFEST)]
-        name, kind = "wintun-native-qa", "bin"
+    kind, command = CARGO_ARTIFACTS[name]
     result = subprocess.run(
         [
+            "cargo",
             *command,
             "--locked",
             "--target",

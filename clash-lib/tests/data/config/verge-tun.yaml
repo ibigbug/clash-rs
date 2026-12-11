@@ -1,0 +1,13 @@
+# Windows TUN settings written by Clash Verge's TUN dialog and enable switch.
+ipv6: true
+tun:
+  enable: true
+  stack: mips
+  device: Mihomo
+  auto-route: true
+  route-exclude-address: []
+  auto-detect-interface: true
+  dns-hijack: ['any:53']
+  dns-mode: ''
+  strict-route: false
+  mtu: 1500
