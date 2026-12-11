@@ -3,9 +3,9 @@ use std::{collections::BTreeSet, net::IpAddr};
 use ipnet::IpNet;
 use tracing::warn;
 
+use super::command::run;
 use crate::{
     app::net::OutboundInterface,
-    common::errors::new_io_error,
     config::internal::config::{TunConfig, TunDnsHijack},
 };
 
@@ -24,21 +24,13 @@ pub fn check_ip_command_installed() -> std::io::Result<()> {
 }
 
 pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
-    let cmd = std::process::Command::new("ip")
-        .arg("route")
-        .arg("add")
-        .arg(dest.to_string())
-        .arg("dev")
-        .arg(&via.name)
-        .output()?;
-    warn!("executing: ip route add {} dev {}", dest, via.name);
-    if !cmd.status.success() {
-        return Err(new_io_error(format!(
-            "add route failed: {}",
-            String::from_utf8_lossy(&cmd.stderr)
-        )));
-    }
-    Ok(())
+    run(std::process::Command::new("ip").args([
+        "route",
+        "add",
+        &dest.to_string(),
+        "dev",
+        &via.name,
+    ]))
 }
 
 struct PolicyEntry<'a> {
@@ -70,28 +62,15 @@ fn rule_protocol_supported() -> bool {
 
 impl PolicyEntry<'_> {
     fn change(&self, action: &str) -> std::io::Result<()> {
-        let args = [self.family, self.kind, action];
         let tag: &[&str] = if self.kind == "rule" && rule_protocol_supported() {
             &["protocol", RULE_PROTOCOL]
         } else {
             &[]
         };
-        let shown = [self.args.as_slice(), tag].concat().join(" ");
-        warn!("executing: ip {} {}", args.join(" "), shown);
-        let output = std::process::Command::new("ip")
-            .args(args)
+        run(std::process::Command::new("ip")
+            .args([self.family, self.kind, action])
             .args(&self.args)
-            .args(tag)
-            .output()?;
-        if !output.status.success() {
-            return Err(new_io_error(format!(
-                "ip {} {} failed: {}",
-                args.join(" "),
-                shown,
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        Ok(())
+            .args(tag))
     }
 }
 

@@ -82,8 +82,7 @@ fn route_dump(family: libc::c_int) -> io::Result<Vec<u8>> {
 }
 
 /// The interface the system routes `dst` through, by a routing socket
-/// `RTM_GET`. macOS has no socket marks.
-/// Routes do not depend on ports or marks here.
+/// `RTM_GET`. macOS routes depend on neither ports nor socket marks.
 pub fn route_interface(
     dst: std::net::SocketAddr,
     _protocol: socket2::Protocol,

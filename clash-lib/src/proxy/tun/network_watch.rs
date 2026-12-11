@@ -6,8 +6,9 @@
 //! collected until the network has been quiet for a moment, then the
 //! interface is chosen again from the current state:
 //!
-//! - if it now binds differently (another interface or address), it is replaced
-//!   and the TUN stack is rebuilt, so new sessions use it;
+//! - if it now binds differently (another interface, or an address family
+//!   gained or lost), it is replaced and the TUN stack is rebuilt, so new
+//!   sessions use it;
 //! - if the events concerned it, DNS connections are reset;
 //! - otherwise nothing happens.
 //!

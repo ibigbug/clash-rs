@@ -1,8 +1,11 @@
 use ipnet::IpNet;
 use tracing::{info, warn};
 
-use super::freebsd_route_get::{
-    default_is_ours, parse_route_get, route_absent, route_exists,
+use super::{
+    command::{run, run_unless},
+    freebsd_route_get::{
+        default_is_ours, parse_route_get, route_absent, route_exists,
+    },
 };
 use crate::{
     app::net::OutboundInterface, common::errors::new_io_error,
@@ -198,56 +201,10 @@ fn route_get_default(ipv6: bool) -> std::io::Result<Option<String>> {
     )))
 }
 
-/// Wrap a Command, execute it, log the invocation and return an io::Error on
-/// failure with the captured stderr.
-fn run(cmd: &mut std::process::Command) -> std::io::Result<()> {
-    let cmd_str = format!(
-        "{} {}",
-        cmd.get_program().to_string_lossy(),
-        cmd.get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    warn!("executing: {}", cmd_str);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(new_io_error(format!(
-            "{} failed: {}",
-            cmd_str,
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    Ok(())
-}
-
-/// Like [`run`] but tolerates "File exists" / "already exists" / EEXIST — i.e.
-/// the route is already installed from a previous run that did not clean up
-/// (crash, kill -9, or a dirty routing table). Idempotent re-installs are the
-/// expected case for tun setup, not an error.
+/// Like [`run`] but tolerates a route that is already installed, e.g. by a
+/// previous run that did not clean up (crash, kill -9).
 fn run_idempotent(cmd: &mut std::process::Command) -> std::io::Result<()> {
-    let cmd_str = format!(
-        "{} {}",
-        cmd.get_program().to_string_lossy(),
-        cmd.get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    warn!("executing: {}", cmd_str);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        // Reported on stdout by some versions.
-        if route_exists(&stderr)
-            || route_exists(&String::from_utf8_lossy(&out.stdout))
-        {
-            info!("{} (already present, ignoring)", cmd_str);
-            return Ok(());
-        }
-        return Err(new_io_error(format!("{} failed: {}", cmd_str, stderr)));
-    }
-    Ok(())
+    run_unless(cmd, route_exists)
 }
 
 // `libc::setfib` is not re-exported by the `libc` crate, so declare the
@@ -298,8 +255,8 @@ fn ensure_fibs(needed: u32) -> std::io::Result<()> {
         .arg(format!("net.fibs={}", needed)))
 }
 
-/// Like [`default_gateway`] but also returns the outgoing interface name the
-/// kernel uses to reach that gateway. The bypass FIB needs the latter to make
+/// The default gateway, and the outgoing interface name the kernel uses to
+/// reach it. The bypass FIB needs the latter to make
 /// the gateway on-link before installing a `default -> <gw>` route (otherwise
 /// `setfib N route add default <gw>` fails with `Invalid argument` because the
 /// new FIB has no on-link subnet entry to resolve the gateway).

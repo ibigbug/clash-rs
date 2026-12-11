@@ -10,9 +10,8 @@ use windows::Win32::{
 
 use crate::app::net::{OutboundInterface, find_interface, sys::is_receiving_tun};
 
-/// The interface the system routes `dst` through. Windows has no socket
-/// marks.
-/// Routes do not depend on ports or marks here.
+/// The interface the system routes `dst` through. Windows routes depend on
+/// neither ports nor socket marks.
 pub fn route_interface(
     dst: std::net::SocketAddr,
     _protocol: socket2::Protocol,
