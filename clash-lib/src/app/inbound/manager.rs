@@ -624,61 +624,68 @@ impl InboundManager {
         let mut guard = self.inbound_handlers.write().await;
 
         let listeners: HashMap<InboundOpts, StaticHandleEntry> = guard
-            .extract_if(|opts, _| match &opts {
-                InboundOpts::Http { common_opts } => {
-                    ports.port.is_some_and(|p| p != common_opts.port)
-                }
-                InboundOpts::Socks { common_opts, .. } => {
-                    ports.socks_port.is_some_and(|p| p != common_opts.port)
-                }
-                InboundOpts::Mixed { common_opts, .. } => {
-                    ports.mixed_port.is_some_and(|p| p != common_opts.port)
-                }
-                #[cfg(feature = "tproxy")]
-                InboundOpts::TProxy { common_opts, .. } => {
-                    ports.tproxy_port.is_some_and(|p| p != common_opts.port)
-                }
-                #[cfg(feature = "redir")]
-                InboundOpts::Redir { common_opts } => {
-                    ports.redir_port.is_some_and(|p| p != common_opts.port)
-                }
-                _ => false,
+            .extract_if(|opts, _| {
+                shortcut_port(opts, &ports)
+                    .is_some_and(|p| p != opts.common_opts().port)
             })
             .collect();
 
         let changed = !listeners.is_empty();
 
         for (mut opts, entry) in listeners {
-            // extract_if already guarantees the matching port field is Some.
-            // Use a plain match + if-let (stable) rather than if-let guards
-            // in match arms (which require the nightly `if_let_guard` feature).
-            let new_port = match &opts {
-                InboundOpts::Http { .. } => ports.port,
-                InboundOpts::Socks { .. } => ports.socks_port,
-                InboundOpts::Mixed { .. } => ports.mixed_port,
-                #[cfg(feature = "tproxy")]
-                InboundOpts::TProxy { .. } => ports.tproxy_port,
-                #[cfg(feature = "redir")]
-                InboundOpts::Redir { .. } => ports.redir_port,
-                _ => {
-                    warn!(
-                        "Port for listener '{}' is not changed",
-                        opts.common_opts().name
-                    );
-                    continue;
-                }
-            };
-            let Some(port) = new_port else {
-                warn!(
-                    "Port for listener '{}' is not changed",
-                    opts.common_opts().name
-                );
-                continue;
-            };
-            opts.common_opts_mut().port = port;
+            if let Some(port) = shortcut_port(&opts, &ports) {
+                opts.common_opts_mut().port = port;
+            }
             guard.insert(opts, entry);
         }
 
         changed
+    }
+}
+
+// New port for a top-level shortcut listener; named listeners keep theirs.
+fn shortcut_port(opts: &InboundOpts, ports: &Ports) -> Option<u16> {
+    let (name, port) = match opts {
+        InboundOpts::Http { .. } => ("HTTP-IN", ports.port),
+        InboundOpts::Socks { .. } => ("SOCKS-IN", ports.socks_port),
+        InboundOpts::Mixed { .. } => ("MIXED-IN", ports.mixed_port),
+        #[cfg(feature = "tproxy")]
+        InboundOpts::TProxy { .. } => ("TPROXY-IN", ports.tproxy_port),
+        #[cfg(feature = "redir")]
+        InboundOpts::Redir { .. } => ("REDIR-IN", ports.redir_port),
+        _ => return None,
+    };
+    port.filter(|_| opts.common_opts().name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::internal::listener::CommonInboundOpts;
+
+    fn http(name: &str, port: u16) -> InboundOpts {
+        InboundOpts::Http {
+            common_opts: CommonInboundOpts {
+                name: name.into(),
+                listen: BindAddress::default(),
+                allow_lan: false,
+                port,
+                fw_mark: None,
+            },
+        }
+    }
+
+    #[test]
+    fn shortcut_port_skips_named_listeners() {
+        let ports = Ports {
+            port: Some(7892),
+            ..Default::default()
+        };
+        assert_eq!(shortcut_port(&http("HTTP-IN", 7890), &ports), Some(7892));
+        assert_eq!(shortcut_port(&http("extra", 7891), &ports), None);
+        assert_eq!(
+            shortcut_port(&http("HTTP-IN", 7890), &Ports::default()),
+            None
+        );
     }
 }

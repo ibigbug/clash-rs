@@ -252,7 +252,9 @@ pub async fn require_token(
         req.extensions_mut().insert(McpAuth::controller());
         return next.run(req).await;
     }
-    let (Some(base), Some(shared)) = (base, gate.shared.as_ref()) else {
+    // OAuth tokens are for local agents, never for foreign pages.
+    let (Some(base), Some(shared), true) = (base, gate.shared.as_ref(), local_page)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let unauthorized = |error: Option<&str>| {

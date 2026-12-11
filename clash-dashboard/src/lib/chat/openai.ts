@@ -151,13 +151,16 @@ export async function runOpenAITurn(opts: {
     }
     // Ids must pair results with calls; some servers omit or reuse them.
     const used = new Set(history.flatMap((m) => (m.role === 'assistant' && m.tool_calls ? m.tool_calls.map((c) => c.id) : [])));
+    // randomUUID needs a secure context, which a LAN-hosted dashboard lacks.
+    let seq = 0;
     for (const c of reply.calls) {
-      if (!c.id || used.has(c.id)) c.id = `call_${crypto.randomUUID()}`;
+      while (!c.id || used.has(c.id)) c.id = `call_local_${Date.now().toString(36)}_${seq++}`;
       used.add(c.id);
     }
     if (reply.calls.length === 0) {
+      if (reply.finish === 'content_filter') return 'refusal';
       history.push({ role: 'assistant', content: reply.text });
-      return reply.finish === 'content_filter' ? 'refusal' : 'done';
+      return 'done';
     }
     if (reply.finish === 'length') throw new Error('tool arguments were cut off at the length limit');
 
