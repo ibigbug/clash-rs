@@ -44,9 +44,13 @@ use crate::{
 static REGISTRY: LazyLock<RwLock<HashMap<String, Arc<LoadedPlugin>>>> =
     LazyLock::new(Default::default);
 
-/// Compiles the configured plugins and makes them the active set.
+/// Compiles the configured plugins and adds them to the registry.
+///
+/// Plugins from earlier configurations stay registered: a reload that fails
+/// halfway keeps the previous configuration running, and its providers still
+/// need their plugins. Config validation decides which types are usable.
 pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Error> {
-    let mut loaded = HashMap::with_capacity(defs.len());
+    let mut loaded = Vec::with_capacity(defs.len());
     for (name, def) in defs {
         if builtin_types().contains(&name.as_str()) {
             return Err(Error::InvalidConfig(format!(
@@ -58,10 +62,17 @@ pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Erro
             Error::InvalidConfig(format!("failed to load plugin `{name}`: {e:#}"))
         })?;
         info!("loaded plugin `{name}` from {}", path.display());
-        loaded.insert(name.clone(), Arc::new(plugin));
+        loaded.push((name.clone(), Arc::new(plugin)));
     }
-    *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = loaded;
+    REGISTRY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(loaded);
     Ok(())
+}
+
+pub fn is_installed(name: &str) -> bool {
+    lookup(name).is_some()
 }
 
 fn lookup(name: &str) -> Option<Arc<LoadedPlugin>> {
@@ -137,19 +148,25 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> DialerInner {
-        let connector = self
-            .connector
-            .read()
-            .await
-            .clone()
-            .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
-        DialerInner {
+    ) -> std::io::Result<DialerInner> {
+        let connector =
+            match (self.connector.read().await.clone(), &self.cfg.connect_via) {
+                (Some(c), _) => c,
+                (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
+                // Never dial direct in place of a configured upstream.
+                (None, Some(via)) => {
+                    return Err(std::io::Error::other(format!(
+                        "{}: dialer-proxy `{via}` is not available",
+                        self.cfg.name
+                    )));
+                }
+            };
+        Ok(DialerInner {
             connector,
             resolver,
             iface: sess.iface.clone(),
             so_mark: sess.so_mark,
-        }
+        })
     }
 }
 
@@ -187,7 +204,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedStream> {
-        let dialer = self.dialer(sess, resolver).await;
+        let dialer = self.dialer(sess, resolver).await?;
         let s = self
             .instance()
             .await?
@@ -203,7 +220,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<BoxedInstrumentedDatagram> {
-        let dialer = self.dialer(sess, resolver).await;
+        let dialer = self.dialer(sess, resolver).await?;
         let d = self.instance().await?.connect_datagram(dialer).await?;
         let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;

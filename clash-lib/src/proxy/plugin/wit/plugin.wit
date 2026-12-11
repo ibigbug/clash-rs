@@ -35,11 +35,6 @@ interface types {
 interface host {
     use types.{address, packet, tls-options, log-level};
 
-    resource udp-socket {
-        send: async func(packet: packet) -> result<_, string>;
-        recv: async func() -> result<packet, string>;
-    }
-
     /// Network access for one proxied connection.
     resource dialer {
         /// Bytes written to `tx` are sent; the returned stream yields the
@@ -47,9 +42,11 @@ interface host {
         connect-tcp: async func(addr: address, tx: stream<u8>) -> result<stream<u8>, string>;
         /// Same as `connect-tcp`, with TLS done by the host.
         connect-tls: async func(addr: address, tls: tls-options, tx: stream<u8>) -> result<stream<u8>, string>;
-        /// `remote` is the peer the socket mostly talks to; packets may still
-        /// be addressed elsewhere.
-        bind-udp: async func(remote: address) -> result<udp-socket, string>;
+        /// Packets written to `tx` are sent to their `addr`; the returned
+        /// stream yields received packets, `addr` being the sender. `remote`
+        /// is the peer the socket mostly talks to. Ending `tx` closes the
+        /// socket.
+        bind-udp: async func(remote: address, tx: stream<packet>) -> result<stream<packet>, string>;
         /// Resolves through the core's DNS; returns IP literals.
         resolve: async func(host: string) -> result<list<string>, string>;
     }
@@ -61,13 +58,6 @@ interface outbound {
     use types.{address, packet};
     use host.{dialer};
 
-    resource datagram {
-        /// Sends a packet to `packet.addr`.
-        send: async func(packet: packet) -> result<_, string>;
-        /// Receives a packet; `addr` is where it came from.
-        recv: async func() -> result<packet, string>;
-    }
-
     resource proxy {
         /// `options` is the proxy's config entry as JSON.
         create: static func(options: string) -> result<proxy, string>;
@@ -75,7 +65,11 @@ interface outbound {
         /// Bytes written to `tx` come from the client; the returned stream
         /// carries the bytes sent back to it.
         connect-stream: async func(dialer: dialer, target: address, tx: stream<u8>) -> result<stream<u8>, string>;
-        connect-datagram: async func(dialer: dialer) -> result<datagram, string>;
+        /// Packets in `tx` come from the client, `addr` being the
+        /// destination. Packets written to the returned stream go back to the
+        /// client, `addr` being the source. `tx` ends when the client goes
+        /// away; the plugin should then end the returned stream.
+        connect-datagram: async func(dialer: dialer, tx: stream<packet>) -> result<stream<packet>, string>;
     }
 }
 

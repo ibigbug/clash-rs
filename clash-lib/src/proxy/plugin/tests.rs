@@ -154,9 +154,8 @@ async fn tcp_connect_error_is_reported() {
     assert!(h.connect_stream(&sess, resolver()).await.is_err());
 }
 
-#[tokio::test]
-async fn udp_round_trip() {
-    let h = handler("");
+async fn udp_round_trip(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
     assert!(h.support_udp().await);
 
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -221,21 +220,23 @@ async fn tcp_half_close_copy() {
 async fn tcp_concurrent_connections() {
     let h = Arc::new(handler("mode: copy"));
     let target = echo_tcp().await;
-    let tasks = (0..32u8).map(|i| {
-        let h = h.clone();
-        tokio::spawn(async move {
-            let sess = Session {
-                destination: SocksAddr::Ip(target),
-                ..Default::default()
-            };
-            let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
-            let msg = vec![i; 50_000];
-            s.write_all(&msg).await.unwrap();
-            let mut got = vec![0; msg.len()];
-            s.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, msg);
+    let tasks: Vec<_> = (0..32u8)
+        .map(|i| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                let sess = Session {
+                    destination: SocksAddr::Ip(target),
+                    ..Default::default()
+                };
+                let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+                let msg = vec![i; 50_000];
+                s.write_all(&msg).await.unwrap();
+                let mut got = vec![0; msg.len()];
+                s.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, msg);
+            })
         })
-    });
+        .collect();
     for t in tasks {
         t.await.unwrap();
     }
@@ -266,19 +267,22 @@ async fn instance_recovers_from_a_trap() {
     assert_echo(&h, target).await;
 }
 
-#[tokio::test]
-async fn closing_a_datagram_keeps_the_instance() {
-    let h = handler("");
+async fn close_datagram(mode: &str) {
+    let h = handler(&format!("mode: {mode}"));
     let sess = Session {
         network: Network::Udp,
         destination: SocksAddr::Ip("127.0.0.1:9".parse().unwrap()),
         ..Default::default()
     };
     let d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    let before = h.instance.lock().await.clone().unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     drop(d);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(before.is_alive(), "closing a datagram stopped the instance");
     assert_echo(&h, echo_tcp().await).await;
+    let after = h.instance.lock().await.clone().unwrap();
+    assert!(Arc::ptr_eq(&before, &after));
 }
 
 #[tokio::test]
@@ -296,4 +300,52 @@ async fn connections_outlive_the_handler() {
     let mut got = [0; 10];
     s.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"still here");
+}
+
+#[test]
+fn provider_entries_reach_plugins() {
+    let mapping = HashMap::from([
+        ("name".to_owned(), serde_yaml::Value::from("p")),
+        ("type".to_owned(), serde_yaml::Value::from("direct-plugin")),
+    ]);
+    assert!(matches!(
+        OutboundProxyProtocol::try_from(mapping),
+        Ok(OutboundProxyProtocol::Plugin(_))
+    ));
+}
+
+#[test]
+fn non_string_dialer_proxy_is_rejected() {
+    assert!(parse("name: p\ntype: x\ndialer-proxy: [a]").is_err());
+}
+
+#[tokio::test]
+async fn unavailable_dialer_proxy_is_not_bypassed() {
+    let h = handler("dialer-proxy: upstream");
+    let sess = Session {
+        destination: SocksAddr::Ip(echo_tcp().await),
+        ..Default::default()
+    };
+    let err = h.connect_stream(&sess, resolver()).await.err().unwrap();
+    assert!(err.to_string().contains("upstream"), "{err}");
+}
+
+#[tokio::test]
+async fn udp_passthrough() {
+    udp_round_trip("passthrough").await;
+}
+
+#[tokio::test]
+async fn udp_copy() {
+    udp_round_trip("copy").await;
+}
+
+#[tokio::test]
+async fn closing_a_datagram_keeps_the_instance_passthrough() {
+    close_datagram("passthrough").await;
+}
+
+#[tokio::test]
+async fn closing_a_datagram_keeps_the_instance_copy() {
+    close_datagram("copy").await;
 }

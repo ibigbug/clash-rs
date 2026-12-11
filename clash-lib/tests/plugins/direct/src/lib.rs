@@ -12,10 +12,8 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-use exports::oxi_proxy::plugin::outbound::{
-    Address, Datagram, Guest, GuestDatagram, GuestProxy, Packet, Proxy,
-};
-use oxi_proxy::plugin::host::{Dialer, LogLevel, UdpSocket, log};
+use exports::oxi_proxy::plugin::outbound::{Address, Guest, GuestProxy, Packet, Proxy};
+use oxi_proxy::plugin::host::{Dialer, LogLevel, log};
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -44,7 +42,6 @@ struct Component;
 
 impl Guest for Component {
     type Proxy = DirectProxy;
-    type Datagram = DirectDatagram;
 }
 
 struct DirectProxy {
@@ -61,6 +58,19 @@ fn pump(mut from: StreamReader<u8>) -> StreamReader<u8> {
                 break;
             }
             if !matches!(res, StreamResult::Complete(_)) {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+// Moves every packet from `from` to a new stream, returning its read end.
+fn pump_packets(mut from: StreamReader<Packet>) -> StreamReader<Packet> {
+    let (mut tx, rx) = wit_stream::new::<Packet>();
+    wit_bindgen::spawn_local(async move {
+        while let Some(p) = from.next().await {
+            if tx.write_one(p).await.is_some() {
                 break;
             }
         }
@@ -97,27 +107,22 @@ impl GuestProxy for DirectProxy {
         }
     }
 
-    async fn connect_datagram(&self, dialer: Dialer) -> Result<Datagram, String> {
+    async fn connect_datagram(
+        &self,
+        dialer: Dialer,
+        tx: StreamReader<Packet>,
+    ) -> Result<StreamReader<Packet>, String> {
         let remote = Address {
             host: "0.0.0.0".into(),
             port: 0,
         };
-        let sock = dialer.bind_udp(remote).await?;
-        Ok(Datagram::new(DirectDatagram { sock }))
-    }
-}
-
-struct DirectDatagram {
-    sock: UdpSocket,
-}
-
-impl GuestDatagram for DirectDatagram {
-    async fn send(&self, packet: Packet) -> Result<(), String> {
-        self.sock.send(packet).await
-    }
-
-    async fn recv(&self) -> Result<Packet, String> {
-        self.sock.recv().await
+        match self.opts.mode {
+            Mode::Passthrough => dialer.bind_udp(remote, tx).await,
+            Mode::Copy => {
+                let rx = dialer.bind_udp(remote, pump_packets(tx)).await?;
+                Ok(pump_packets(rx))
+            }
+        }
     }
 }
 

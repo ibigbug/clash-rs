@@ -221,14 +221,19 @@ pub struct OutboundPlugin {
 #[cfg(feature = "plugin")]
 impl OutboundPlugin {
     fn from_value(raw: Value) -> Result<Self, String> {
-        let field = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
-        let name = field("name").ok_or("missing field `name`")?;
-        let plugin = field("type").ok_or("missing field `type`")?;
+        // Absent or null is `None`; any other non-string is an error.
+        let field = |k: &str| match raw.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("field `{k}` must be a string")),
+        };
+        let name = field("name")?.ok_or("missing field `name`")?;
+        let plugin = field("type")?.ok_or("missing field `type`")?;
         Ok(Self {
             name,
             plugin,
-            server: field("server"),
-            connect_via: field("dialer-proxy").or_else(|| field("connect-via")),
+            server: field("server")?,
+            connect_via: field("dialer-proxy")?.or(field("connect-via")?),
             raw,
         })
     }
@@ -245,7 +250,7 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
                 "missing field `name` in outbound proxy protocol".to_owned(),
             ))?
             .to_owned();
-        OutboundProxyProtocol::deserialize(MapDeserializer::new(mapping.into_iter()))
+        <Self as Deserialize>::deserialize(MapDeserializer::new(mapping.into_iter()))
             .map_err(map_serde_error(name))
     }
 }

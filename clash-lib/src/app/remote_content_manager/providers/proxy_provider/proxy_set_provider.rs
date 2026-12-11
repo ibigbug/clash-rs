@@ -186,6 +186,18 @@ impl ProxySetProvider {
                 proxies
                     .into_iter()
                     .filter_map(|x| match OutboundProxyProtocol::try_from(x) {
+                        #[cfg(feature = "plugin")]
+                        Ok(OutboundProxyProtocol::Plugin(p))
+                            if !crate::proxy::plugin::is_installed(&p.plugin) =>
+                        {
+                            warn!(
+                                provider = n.as_str(),
+                                "skipping proxy {} with unknown type `{}`",
+                                p.name,
+                                p.plugin
+                            );
+                            None
+                        }
                         Ok(p) => Some(p),
                         Err(e) => {
                             warn!(

@@ -6,29 +6,25 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use futures::{
-    SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
-};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use futures::{SinkExt, StreamExt};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, trace, warn};
 use wasmtime::{
     Config, Engine, Store,
     component::{
-        Accessor, Component, HasData, Linker, Resource, ResourceAny, ResourceTable,
-        StreamReader,
+        Accessor, Component, HasData, Linker, Resource, ResourceTable, StreamReader,
     },
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use super::io::{ReadProducer, WriteConsumer};
+use super::io::{PacketConsumer, PacketProducer, ReadProducer, WriteConsumer};
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, SocketMark},
     },
     proxy::{
-        AnyOutboundDatagram, AnyStream,
+        AnyStream,
         datagram::UdpPacket,
         transport::{TlsClient, Transport},
         utils::RemoteConnector,
@@ -47,13 +43,12 @@ mod bindings {
         exports: { default: async | store },
         with: {
             "oxi-proxy:plugin/host.dialer": super::DialerCtx,
-            "oxi-proxy:plugin/host.udp-socket": super::UdpCtx,
         },
     });
 }
 
 use bindings::{
-    Plugin,
+    Plugin, PluginPre,
     exports::oxi_proxy::plugin::outbound::{Address, Packet},
     oxi_proxy::plugin::{host, types::TlsOptions},
 };
@@ -68,8 +63,7 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 /// A compiled plugin component, shared by every proxy that uses it.
 pub struct LoadedPlugin {
     name: String,
-    component: Component,
-    linker: Arc<Linker<State>>,
+    pre: PluginPre<State>,
 }
 
 impl LoadedPlugin {
@@ -81,10 +75,16 @@ impl LoadedPlugin {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         host::add_to_linker::<_, PluginHost>(&mut linker, |s| s)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Checks imports and exports now, without running guest code.
+        let pre = linker
+            .instantiate_pre(&component)
+            .and_then(PluginPre::new)
+            .map_err(|e| {
+                anyhow::anyhow!("not an oxi-proxy:plugin component: {e:#}")
+            })?;
         Ok(Self {
             name: name.to_owned(),
-            component,
-            linker: Arc::new(linker),
+            pre,
         })
     }
 
@@ -123,13 +123,6 @@ pub struct DialerInner {
     pub so_mark: Option<SocketMark>,
 }
 
-pub struct UdpCtx(Arc<UdpInner>);
-
-struct UdpInner {
-    sink: Mutex<SplitSink<AnyOutboundDatagram, UdpPacket>>,
-    stream: Mutex<SplitStream<AnyOutboundDatagram>>,
-}
-
 fn to_socks_addr(addr: &Address) -> SocksAddr {
     match addr.host.parse::<IpAddr>() {
         Ok(ip) => SocksAddr::Ip(SocketAddr::new(ip, addr.port)),
@@ -147,6 +140,29 @@ fn to_address(addr: &SocksAddr) -> Address {
             host: h.clone(),
             port: *p,
         },
+    }
+}
+
+// `addr` is the destination on the way out and the source on the way back.
+fn outgoing(p: Packet) -> UdpPacket {
+    UdpPacket::new(p.data, SocksAddr::any_ipv4(), to_socks_addr(&p.addr))
+}
+
+fn incoming(p: Packet) -> UdpPacket {
+    UdpPacket::new(p.data, to_socks_addr(&p.addr), SocksAddr::any_ipv4())
+}
+
+fn to_destination(p: UdpPacket) -> Packet {
+    Packet {
+        addr: to_address(&p.dst_addr),
+        data: p.data,
+    }
+}
+
+fn from_source(p: UdpPacket) -> Packet {
+    Packet {
+        addr: to_address(&p.src_addr),
+        data: p.data,
     }
 }
 
@@ -263,7 +279,8 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
         accessor: &Accessor<T, Self>,
         self_: Resource<DialerCtx>,
         remote: Address,
-    ) -> wasmtime::Result<Result<Resource<UdpCtx>, String>> {
+        mut tx: StreamReader<Packet>,
+    ) -> wasmtime::Result<Result<StreamReader<Packet>, String>> {
         let d = dialer_of(accessor, &self_)?;
         let datagram = d
             .connector
@@ -275,17 +292,30 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                 d.so_mark,
             )
             .await;
-        match datagram {
-            Ok(datagram) => {
-                let (sink, stream) = datagram.split();
-                let ctx = UdpCtx(Arc::new(UdpInner {
-                    sink: Mutex::new(sink),
-                    stream: Mutex::new(stream),
-                }));
-                Ok(Ok(accessor.with(|mut a| a.get().table.push(ctx))?))
+        let datagram = match datagram {
+            Ok(d) => d,
+            Err(e) => {
+                accessor.with(|mut a| tx.close(&mut a))?;
+                return Ok(Err(e.to_string()));
             }
-            Err(e) => Ok(Err(e.to_string())),
-        }
+        };
+        let (mut sink, stream) = datagram.split();
+        let (out, mut queued) = mpsc::channel::<UdpPacket>(64);
+        tokio::spawn(async move {
+            while let Some(pkt) = queued.recv().await {
+                if sink.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        accessor.with(|mut a| {
+            tx.pipe(&mut a, PacketConsumer::new(out, outgoing, None))?;
+            Ok(Ok(StreamReader::new(
+                &mut a,
+                PacketProducer::new(stream, from_source, None),
+            )?))
+        })
     }
 
     async fn resolve(
@@ -298,58 +328,6 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
             Ok(Some(ip)) => Ok(vec![ip.to_string()]),
             Ok(None) => Err(format!("no address for {host}")),
             Err(e) => Err(e.to_string()),
-        })
-    }
-}
-
-impl host::HostUdpSocket for State {}
-
-fn udp_of<T>(
-    accessor: &Accessor<T, PluginHost>,
-    sock: &Resource<UdpCtx>,
-) -> wasmtime::Result<Arc<UdpInner>> {
-    accessor.with(|mut a| Ok(a.get().table.get(sock)?.0.clone()))
-}
-
-impl<T: Send> host::HostUdpSocketWithStore<T> for PluginHost {
-    async fn drop(
-        accessor: &Accessor<T, Self>,
-        rep: Resource<UdpCtx>,
-    ) -> wasmtime::Result<()> {
-        accessor.with(|mut a| a.get().table.delete(rep))?;
-        Ok(())
-    }
-
-    async fn send(
-        accessor: &Accessor<T, Self>,
-        self_: Resource<UdpCtx>,
-        packet: Packet,
-    ) -> wasmtime::Result<Result<(), String>> {
-        let u = udp_of(accessor, &self_)?;
-        let pkt = UdpPacket::new(
-            packet.data,
-            SocksAddr::any_ipv4(),
-            to_socks_addr(&packet.addr),
-        );
-        Ok(u.sink
-            .lock()
-            .await
-            .send(pkt)
-            .await
-            .map_err(|e| e.to_string()))
-    }
-
-    async fn recv(
-        accessor: &Accessor<T, Self>,
-        self_: Resource<UdpCtx>,
-    ) -> wasmtime::Result<Result<Packet, String>> {
-        let u = udp_of(accessor, &self_)?;
-        Ok(match u.stream.lock().await.next().await {
-            Some(pkt) => Ok(Packet {
-                addr: to_address(&pkt.src_addr),
-                data: pkt.data,
-            }),
-            None => Err("socket closed".into()),
         })
     }
 }
@@ -388,10 +366,11 @@ impl Instance {
                 plugin: plugin.name.clone(),
             },
         );
-        let instance =
-            Plugin::instantiate_async(&mut store, &plugin.component, &plugin.linker)
-                .await
-                .map_err(|e| format!("failed to instantiate plugin: {e:#}"))?;
+        let instance = plugin
+            .pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| format!("failed to instantiate plugin: {e:#}"))?;
         let (ready_tx, ready_rx) = oneshot::channel();
         let (commands, rx) = mpsc::unbounded_channel();
         let name = plugin.name.clone();
@@ -534,24 +513,41 @@ async fn drive(
                 from_app,
                 done,
             } => {
-                let dialer = accessor.with(|mut a| a.get().table.push(dialer))?;
-                let datagram = match outbound
+                let from_app = futures::stream::unfold(from_app, |mut rx| async {
+                    rx.recv().await.map(|p| (p, rx))
+                })
+                .boxed();
+                let (dialer, tx) = accessor.with(|mut a| {
+                    let dialer = a.get().table.push(dialer)?;
+                    let producer = PacketProducer::new(
+                        from_app,
+                        to_destination,
+                        Some(live.clone()),
+                    );
+                    wasmtime::Result::<_>::Ok((
+                        dialer,
+                        StreamReader::new(&mut a, producer)?,
+                    ))
+                })?;
+                match outbound
                     .proxy()
-                    .call_connect_datagram(accessor, proxy, dialer)
+                    .call_connect_datagram(accessor, proxy, dialer, tx)
                     .await?
                 {
-                    Ok(d) => d,
+                    Ok(rx) => {
+                        accessor.with(|mut a| {
+                            rx.pipe(
+                                &mut a,
+                                PacketConsumer::new(to_app, incoming, Some(live)),
+                            )
+                        })?;
+                        let _ = done.send(Ok(()));
+                    }
                     Err(e) => {
                         let _ = done.send(Err(e));
-                        return Ok(());
                     }
-                };
-                let _ = done.send(Ok(()));
-                let res =
-                    relay_datagram(accessor, &outbound, datagram, to_app, from_app)
-                        .await;
-                drop(live);
-                res
+                }
+                Ok(())
             }
         })?;
     }
@@ -595,56 +591,4 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Guarded<T> {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
     }
-}
-
-async fn relay_datagram(
-    accessor: &Accessor<State>,
-    outbound: &bindings::exports::oxi_proxy::plugin::outbound::Guest,
-    datagram: ResourceAny,
-    to_app: mpsc::Sender<UdpPacket>,
-    mut from_app: mpsc::Receiver<UdpPacket>,
-) -> wasmtime::Result<()> {
-    let uplink = async {
-        while let Some(pkt) = from_app.recv().await {
-            let packet = Packet {
-                addr: to_address(&pkt.dst_addr),
-                data: pkt.data,
-            };
-            if let Err(e) = outbound
-                .datagram()
-                .call_send(accessor, datagram, packet)
-                .await?
-            {
-                debug!("plugin datagram send failed: {e}");
-                break;
-            }
-        }
-        wasmtime::Result::<()>::Ok(())
-    };
-    let downlink = async {
-        loop {
-            match outbound.datagram().call_recv(accessor, datagram).await? {
-                Ok(p) => {
-                    let pkt = UdpPacket::new(
-                        p.data,
-                        to_socks_addr(&p.addr),
-                        SocksAddr::any_ipv4(),
-                    );
-                    if to_app.send(pkt).await.is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    debug!("plugin datagram recv failed: {e}");
-                    break;
-                }
-            }
-        }
-        wasmtime::Result::<()>::Ok(())
-    };
-    tokio::select! {
-        r = uplink => r?,
-        r = downlink => r?,
-    }
-    datagram.resource_drop_concurrent(accessor).await
 }
