@@ -27,6 +27,7 @@ tun = [
     "dep:tun-rs",
     "dep:netlink-packet-core",
     "dep:netlink-packet-route",
+    "dep:route_manager",
     "dep:watfaq-netstack",
     "dep:smoltcp",
 ]
@@ -254,6 +255,10 @@ sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
 # The versions tun-rs already uses, through route_manager.
 netlink-packet-core = { version = "0.8", optional = true }
 netlink-packet-route = { version = "0.28", optional = true }
+
+[target.'cfg(target_os="macos")'.dependencies]
+# The version tun-rs already uses.
+route_manager = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 hyperlocal = { version = "0.9", features = ["client"] }

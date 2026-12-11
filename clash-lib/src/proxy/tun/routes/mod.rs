@@ -6,8 +6,6 @@
 //! Linux and FreeBSD also provide `setup_policy_routing`, which sends all
 //! traffic to the TUN while our own still reaches the network.
 
-#[cfg(target_os = "macos")]
-mod command;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 #[cfg(any(target_os = "freebsd", test))]

@@ -1413,6 +1413,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "route_manager",
  "russh",
  "rust-embed",
  "rustls",
