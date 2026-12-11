@@ -47,10 +47,16 @@ impl Decoder for TrojanUdpCodec {
     fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
         match parse_frame(src) {
             Ok(Some(frame)) => {
+                let frame_len = frame.header_len + frame.data_len;
+                if src.len() < frame_len {
+                    src.reserve(frame_len - src.len());
+                    return Ok(None);
+                }
                 src.advance(frame.header_len);
-                let data = src.split_to(frame.data_len);
+                let data = src[..frame.data_len].to_vec();
+                src.advance(frame.data_len);
                 Ok(Some(UdpPacket {
-                    data: data.to_vec(),
+                    data,
                     src_addr: self.remote_addr.clone(),
                     dst_addr: frame.addr,
                     inbound_user: None,
@@ -75,10 +81,10 @@ struct FrameHeader {
     data_len: usize,
 }
 
-/// Parse the frame at the start of `buf`.
+/// Parse the frame header at the start of `buf`; the payload may be partial.
 ///
-/// Returns `Ok(None)` until the whole frame, payload included, is buffered,
-/// and an error if the bytes can't be a valid frame.
+/// Returns `Ok(None)` until the header is buffered, and an error if the bytes
+/// can't be a valid frame.
 fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
     let Some(&atyp) = buf.first() else {
         return Ok(None);
@@ -111,9 +117,6 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
             io::ErrorKind::InvalidData,
             "invalid trojan udp frame: missing CRLF",
         ));
-    }
-    if buf.len() < header_len + data_len {
-        return Ok(None);
     }
 
     Ok(Some(FrameHeader {
@@ -322,12 +325,57 @@ mod tests {
         let crlf = addr.size() + 2;
         data[crlf] = b'X';
         assert!(parse_frame(&data).is_err());
-        // A prefix of a valid frame is just incomplete.
+        // A prefix of a valid header is just incomplete.
         let ok = frame(&addr, b"xyz");
-        for end in 0..ok.len() {
+        let header_len = addr.size() + 4;
+        for end in 0..header_len {
             assert!(parse_frame(&ok[..end]).unwrap().is_none(), "prefix {end}");
         }
-        assert!(parse_frame(&ok).unwrap().is_some());
+        assert!(parse_frame(&ok[..header_len]).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_trojan_decode_reserves_rest_of_frame() {
+        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let full = frame(&addr, &vec![5u8; u16::MAX as usize]);
+        let mut codec = TrojanUdpCodec::new(addr);
+        let mut buf = BytesMut::with_capacity(8192);
+        buf.extend_from_slice(&full[..8192]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.capacity() >= full.len());
+        buf.extend_from_slice(&full[8192..]);
+        let p = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(p.data.len(), u16::MAX as usize);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_trojan_datagram_u16_max_roundtrip_in_two_reads() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 17);
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let max = vec![6u8; u16::MAX as usize];
+        client
+            .send(UdpPacket::new(
+                max.clone(),
+                remote_addr.clone(),
+                dst.clone(),
+            ))
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        let mut server_io = server_io;
+        let mut wire = Vec::new();
+        server_io.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, frame(&dst, &max));
+
+        let io = SplitStream::new(&wire, &[]);
+        let reads = io.reads.clone();
+        let mut server = new_datagram(Box::new(io), remote_addr);
+        let p = server.next().await.unwrap();
+        assert_eq!((p.dst_addr, p.data), (dst, max));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

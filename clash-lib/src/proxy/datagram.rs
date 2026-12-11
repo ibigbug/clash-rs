@@ -134,11 +134,15 @@ impl StreamSendState {
     /// Queue an encoded frame. Callers must only do this from `start_send`,
     /// i.e. after `poll_ready` (and therefore `poll_send`) returned `Ready`.
     pub(crate) fn start(&mut self, frame: bytes::BytesMut) -> std::io::Result<()> {
+        self.check_idle()?;
+        *self = Self::Writing(frame);
+        Ok(())
+    }
+
+    /// The error `start` would return, if any.
+    pub(crate) fn check_idle(&self) -> std::io::Result<()> {
         match self {
-            Self::Idle => {
-                *self = Self::Writing(frame);
-                Ok(())
-            }
+            Self::Idle => Ok(()),
             Self::Broken(kind, msg) => Err(broken_err(*kind, msg)),
             Self::Writing(_) | Self::Flushing => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,

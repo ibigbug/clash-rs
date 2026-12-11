@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use futures::{Sink, Stream, StreamExt};
 use tokio_util::codec::{Decoder, Encoder, FramedRead, LengthDelimitedCodec};
 use tracing::debug;
@@ -18,6 +18,8 @@ use crate::{
     },
     session::SocksAddr,
 };
+
+const READ_RESERVE: usize = 4096;
 
 /// A `Sink`/`Stream` of `UdpPacket`s over a byte stream, framed by `C`.
 ///
@@ -67,6 +69,8 @@ where
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
+        // Refuse before encoding, so a dropped packet can't hide a broken sink.
+        this.send.check_idle()?;
         let mut frame = BytesMut::new();
         this.framed.decoder_mut().encode(item, &mut frame)?;
         if frame.is_empty() {
@@ -105,6 +109,12 @@ where
         let this = self.get_mut();
         if this.read_done {
             return Poll::Ready(None);
+        }
+        // FramedRead only reserves one byte; reclaim the drained buffer (no
+        // copy when empty) so reads aren't cut short at its tail.
+        let buf = this.framed.read_buffer_mut();
+        if buf.is_empty() {
+            buf.reserve(READ_RESERVE);
         }
         match ready!(this.framed.poll_next_unpin(cx)) {
             Some(Ok(pkt)) => Poll::Ready(Some(pkt)),
@@ -183,13 +193,19 @@ impl Encoder<UdpPacket> for LengthPacketCodec {
             debug!("dropping oversized udp packet: {} bytes", item.data.len());
             return Ok(());
         }
-        self.inner.encode(Bytes::from(item.data), dst)
+        self.inner.encode(item.data.as_slice(), dst)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -201,6 +217,8 @@ pub(crate) mod tests {
     pub(crate) struct SplitStream {
         pieces: std::collections::VecDeque<Vec<u8>>,
         pending: bool,
+        /// Reads that returned data.
+        pub(crate) reads: Arc<AtomicUsize>,
     }
 
     impl SplitStream {
@@ -217,6 +235,7 @@ pub(crate) mod tests {
             Self {
                 pieces,
                 pending: true,
+                reads: Default::default(),
             }
         }
     }
@@ -236,6 +255,7 @@ pub(crate) mod tests {
             let Some(mut piece) = self.pieces.pop_front() else {
                 return Poll::Ready(Ok(()));
             };
+            self.reads.fetch_add(1, Ordering::Relaxed);
             let n = piece.len().min(buf.remaining());
             buf.put_slice(&piece[..n]);
             if n < piece.len() {
@@ -387,5 +407,104 @@ pub(crate) mod tests {
         assert_eq!(d.next().await.unwrap().data, b"ok");
         assert!(d.next().await.is_none());
         assert!(d.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn drained_buffer_is_reclaimed_for_full_reads() {
+        let frames: Vec<Vec<u8>> = (0..20u8).map(|i| wire(&[i; 1200])).collect();
+        let mut splits = Vec::new();
+        let mut off = 0;
+        for f in &frames[..frames.len() - 1] {
+            off += f.len();
+            splits.push(off);
+        }
+        let io = SplitStream::new(&frames.concat(), &splits);
+        let reads = io.reads.clone();
+        assert_eq!(collect(datagram(io, EmptyPacket::Skip)).await.len(), 20);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            20,
+            "no frame split by a short read"
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_u16_max_payload() {
+        let (mut peer_io, io) = tokio::io::duplex(1 << 17);
+        let mut d = datagram(io, EmptyPacket::Skip);
+        let max = vec![3u8; LengthPacketCodec::MAX_PAYLOAD];
+        d.send(packet(max.clone())).await.unwrap();
+        d.close().await.unwrap();
+        let mut out = Vec::new();
+        peer_io.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, wire(&max));
+    }
+
+    struct FailingStream {
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for FailingStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncWrite for FailingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl crate::proxy::ProxyStream for FailingStream {}
+
+    #[tokio::test]
+    async fn read_error_ends_stream_without_repolling() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut d = datagram(
+            FailingStream {
+                reads: reads.clone(),
+            },
+            EmptyPacket::Skip,
+        );
+        assert!(d.next().await.is_none());
+        assert!(d.next().await.is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn broken_sink_refuses_dropped_packets() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut d = datagram(FailingStream { reads }, EmptyPacket::Skip);
+        let err = d.send(packet(b"x".to_vec())).await.unwrap_err();
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        // Packets the encoder would drop still report the broken sink.
+        for data in [Vec::new(), vec![0; LengthPacketCodec::MAX_PAYLOAD + 1]] {
+            let err = Pin::new(&mut d).start_send(packet(data)).unwrap_err();
+            assert!(crate::proxy::datagram::is_sink_closed(&err));
+        }
     }
 }
