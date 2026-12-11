@@ -515,6 +515,14 @@ pub struct Config {
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,
+    /// MCP server for AI agents, authorized with OAuth (CIMD clients).
+    /// Loopback addresses only for now.
+    /// # Example
+    /// ```yaml
+    /// mcp:
+    ///   listen: 127.0.0.1:9091
+    /// ```
+    pub mcp: Option<McpConfig>,
     /// Outbound interface name or local IP address to use when TUN is enabled.
     /// On FreeBSD, leave this unset to use the default route.
     #[serde(alias = "interface-name")]
@@ -583,6 +591,12 @@ impl TryFrom<PathBuf> for Config {
         let config = content.parse::<Config>()?;
         Ok(config)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct McpConfig {
+    pub listen: String,
 }
 
 #[derive(Deserialize)]

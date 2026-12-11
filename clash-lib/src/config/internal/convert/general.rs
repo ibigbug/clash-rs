@@ -41,6 +41,11 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
                 .as_ref()
                 .is_none_or(|cors| cors.allow_private_network),
             external_controller_ipc: c.external_controller_ipc.clone(),
+            mcp_listen: c
+                .mcp
+                .as_ref()
+                .map(|m| m.listen.clone())
+                .filter(|addr| !addr.is_empty()),
         },
         mode: c.mode,
         log_level: c.log_level,

@@ -1,0 +1,663 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Form, Json,
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures::StreamExt;
+use http_body_util::{BodyDataStream, Empty};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tracing::warn;
+
+use super::{
+    McpShared,
+    store::{Claims, Grant, SCOPE_READ, SCOPE_WRITE, TokenKind, now, random_token},
+};
+use crate::common::http::{DEFAULT_USER_AGENT, new_http_client};
+
+const ACCESS_TTL: i64 = 3600;
+const REFRESH_TTL: i64 = 30 * 24 * 3600;
+const CODE_TTL: Duration = Duration::from_secs(60);
+const REQUEST_TTL: Duration = Duration::from_secs(600);
+const CIMD_MAX_BYTES: usize = 64 * 1024;
+
+/// Tools that need `clash:write`; checked again inside each tool.
+pub const WRITE_TOOLS: &[&str] = &[
+    "select_proxy",
+    "set_mode",
+    "close_connections",
+    "flush_dns_cache",
+];
+
+/// Identity of an authorized MCP caller, attached to `/mcp` requests.
+#[derive(Clone, Debug)]
+pub struct McpAuth {
+    pub scope: String,
+}
+
+impl McpAuth {
+    pub fn can_write(&self) -> bool {
+        has_scope(&self.scope, SCOPE_WRITE)
+    }
+}
+
+fn has_scope(scope: &str, want: &str) -> bool {
+    scope.split_whitespace().any(|s| s == want)
+}
+
+#[derive(Clone)]
+struct ClientMeta {
+    client_id: String,
+    name: String,
+    host: String,
+}
+
+struct AuthRequest {
+    client: ClientMeta,
+    redirect_uri: String,
+    code_challenge: String,
+    state: Option<String>,
+    write_requested: bool,
+    resource: String,
+    issuer: String,
+    expires: Instant,
+}
+
+struct AuthCode {
+    client: ClientMeta,
+    redirect_uri: String,
+    code_challenge: String,
+    scope: String,
+    resource: String,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub struct Pending {
+    requests: Mutex<HashMap<String, AuthRequest>>,
+    codes: Mutex<HashMap<String, AuthCode>>,
+}
+
+impl Pending {
+    fn prune(&self) {
+        let now = Instant::now();
+        self.requests.lock().unwrap().retain(|_, r| r.expires > now);
+        self.codes.lock().unwrap().retain(|_, c| c.expires > now);
+    }
+}
+
+/// Base URL as the client sees it. Only loopback hosts are served for now.
+fn base_url(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let name = match host.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    is_loopback_host(name).then(|| format!("http://{host}"))
+}
+
+fn resource_of(base: &str) -> String {
+    format!("{base}/mcp")
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn bad_host() -> Response {
+    (StatusCode::BAD_REQUEST, "unsupported Host").into_response()
+}
+
+pub async fn protected_resource(headers: HeaderMap) -> Response {
+    let Some(base) = base_url(&headers) else {
+        return bad_host();
+    };
+    Json(json!({
+        "resource": resource_of(&base),
+        "authorization_servers": [base],
+        "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
+        "bearer_methods_supported": ["header"],
+        "resource_name": "ClashRS",
+    }))
+    .into_response()
+}
+
+pub async fn authorization_server(headers: HeaderMap) -> Response {
+    let Some(base) = base_url(&headers) else {
+        return bad_host();
+    };
+    Json(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
+    }))
+    .into_response()
+}
+
+fn www_authenticate(base: &str, error: Option<&str>) -> HeaderValue {
+    let mut v = format!(
+        "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/\
+         mcp\", scope=\"{SCOPE_READ} {SCOPE_WRITE}\""
+    );
+    if let Some(e) = error {
+        v.push_str(&format!(", error=\"{e}\""));
+    }
+    HeaderValue::from_str(&v).expect("ascii header")
+}
+
+/// Bearer check for `/mcp`, with step-up for write tools.
+pub async fn require_token(
+    State(shared): State<Arc<McpShared>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(base) = base_url(req.headers()) else {
+        return bad_host();
+    };
+    let unauthorized = |error: Option<&str>| {
+        let mut res = StatusCode::UNAUTHORIZED.into_response();
+        res.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, www_authenticate(&base, error));
+        res
+    };
+    let Some(token) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return unauthorized(None);
+    };
+    let Some(claims) = shared.store.verify(token, TokenKind::Access) else {
+        return unauthorized(Some("invalid_token"));
+    };
+    if claims.aud != resource_of(&base) || shared.store.grant(&claims.gid).is_none()
+    {
+        return unauthorized(Some("invalid_token"));
+    }
+    shared.store.touch(&claims.gid);
+
+    let auth = McpAuth {
+        scope: claims.scope,
+    };
+    let is_write_call = header(req.headers(), "mcp-method") == Some("tools/call")
+        && header(req.headers(), "mcp-name")
+            .is_some_and(|n| WRITE_TOOLS.contains(&n));
+    if is_write_call && !auth.can_write() {
+        let mut res = StatusCode::FORBIDDEN.into_response();
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            www_authenticate(&base, Some("insufficient_scope")),
+        );
+        return res;
+    }
+    req.extensions_mut().insert(auth);
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+pub struct AuthorizeQuery {
+    response_type: Option<String>,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    state: Option<String>,
+    scope: Option<String>,
+    resource: Option<String>,
+}
+
+fn error_page(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page(&format!(
+            "<h1>Authorization failed</h1><p>{}</p>",
+            escape(msg)
+        ))),
+    )
+        .into_response()
+}
+
+pub async fn authorize_get(
+    State(shared): State<Arc<McpShared>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthorizeQuery>,
+) -> Response {
+    let Some(base) = base_url(&headers) else {
+        return bad_host();
+    };
+    if q.response_type.as_deref() != Some("code") {
+        return error_page("response_type must be code");
+    }
+    let (Some(client_id), Some(redirect_uri), Some(challenge)) =
+        (q.client_id, q.redirect_uri, q.code_challenge)
+    else {
+        return error_page(
+            "client_id, redirect_uri and code_challenge are required",
+        );
+    };
+    if q.code_challenge_method.as_deref() != Some("S256") {
+        return error_page("code_challenge_method must be S256");
+    }
+    let resource = resource_of(&base);
+    if q.resource.as_deref().is_some_and(|r| r != resource) {
+        return error_page("unknown resource");
+    }
+    let client = match fetch_client(&shared, &client_id, &redirect_uri).await {
+        Ok(c) => c,
+        Err(e) => return error_page(&e),
+    };
+
+    shared.pending.prune();
+    let write_requested = q
+        .scope
+        .as_deref()
+        .is_some_and(|s| has_scope(s, SCOPE_WRITE));
+    let rid = random_token(16);
+    let html = consent_page(
+        &rid,
+        &client,
+        &redirect_uri,
+        write_requested,
+        shared.secret.is_some(),
+    );
+    shared.pending.requests.lock().unwrap().insert(
+        rid,
+        AuthRequest {
+            client,
+            redirect_uri,
+            code_challenge: challenge,
+            state: q.state,
+            write_requested,
+            resource,
+            issuer: base,
+            expires: Instant::now() + REQUEST_TTL,
+        },
+    );
+    let mut res = Html(html).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    res
+}
+
+#[derive(Deserialize)]
+pub struct ConsentForm {
+    request_id: String,
+    action: String,
+    secret: Option<String>,
+    write: Option<String>,
+}
+
+pub async fn authorize_post(
+    State(shared): State<Arc<McpShared>>,
+    Form(f): Form<ConsentForm>,
+) -> Response {
+    shared.pending.prune();
+    if f.action == "approve"
+        && let Some(secret) = &shared.secret
+    {
+        let given = f.secret.as_deref().unwrap_or_default();
+        if !constant_time_eq(given.as_bytes(), secret.as_bytes()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Html(page("<h1>Wrong secret</h1><p>Go back and try again.</p>")),
+            )
+                .into_response();
+        }
+    }
+    let Some(req) = shared
+        .pending
+        .requests
+        .lock()
+        .unwrap()
+        .remove(&f.request_id)
+    else {
+        return error_page("authorization request expired, start again");
+    };
+
+    let mut redirect = match url::Url::parse(&req.redirect_uri) {
+        Ok(u) => u,
+        Err(_) => return error_page("invalid redirect_uri"),
+    };
+    {
+        let mut qp = redirect.query_pairs_mut();
+        if f.action == "approve" {
+            let code = random_token(32);
+            let scope = if req.write_requested && f.write.is_some() {
+                format!("{SCOPE_READ} {SCOPE_WRITE}")
+            } else {
+                SCOPE_READ.to_owned()
+            };
+            shared.pending.codes.lock().unwrap().insert(
+                code.clone(),
+                AuthCode {
+                    client: req.client,
+                    redirect_uri: req.redirect_uri.clone(),
+                    code_challenge: req.code_challenge,
+                    scope,
+                    resource: req.resource,
+                    expires: Instant::now() + CODE_TTL,
+                },
+            );
+            qp.append_pair("code", &code);
+        } else {
+            qp.append_pair("error", "access_denied");
+        }
+        if let Some(state) = &req.state {
+            qp.append_pair("state", state);
+        }
+        qp.append_pair("iss", &req.issuer);
+    }
+    Redirect::to(redirect.as_str()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct TokenForm {
+    grant_type: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    client_id: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    resource: Option<String>,
+}
+
+fn token_error(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+}
+
+pub async fn token(
+    State(shared): State<Arc<McpShared>>,
+    Form(f): Form<TokenForm>,
+) -> Response {
+    shared.pending.prune();
+    let (gid, grant, aud) = match f.grant_type.as_str() {
+        "authorization_code" => {
+            let Some(code) = f
+                .code
+                .and_then(|c| shared.pending.codes.lock().unwrap().remove(&c))
+            else {
+                return token_error("invalid_grant");
+            };
+            let verifier = f.code_verifier.unwrap_or_default();
+            let challenge =
+                URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            if f.client_id.as_deref() != Some(code.client.client_id.as_str())
+                || f.redirect_uri.as_deref() != Some(code.redirect_uri.as_str())
+                || challenge != code.code_challenge
+                || f.resource.as_deref().is_some_and(|r| r != code.resource)
+            {
+                return token_error("invalid_grant");
+            }
+            let grant = Grant {
+                client_id: code.client.client_id,
+                client_name: code.client.name,
+                scope: code.scope,
+                generation: 0,
+                created_at: now(),
+                last_used: None,
+            };
+            let gid = shared.store.insert_grant(grant.clone());
+            (gid, grant, code.resource)
+        }
+        "refresh_token" => {
+            let Some(rt) = f
+                .refresh_token
+                .and_then(|t| shared.store.verify(&t, TokenKind::Refresh))
+            else {
+                return token_error("invalid_grant");
+            };
+            let Some(grant) = shared.store.rotate(&rt.gid, rt.generation) else {
+                return token_error("invalid_grant");
+            };
+            if f.client_id.as_deref().is_some_and(|c| c != grant.client_id) {
+                return token_error("invalid_grant");
+            }
+            (rt.gid, grant, rt.aud)
+        }
+        _ => return token_error("unsupported_grant_type"),
+    };
+
+    let claims = |kind, ttl| Claims {
+        kind,
+        gid: gid.clone(),
+        generation: grant.generation,
+        scope: grant.scope.clone(),
+        aud: aud.clone(),
+        exp: now() + ttl,
+    };
+    let mut res = Json(json!({
+        "access_token": shared.store.sign(&claims(TokenKind::Access, ACCESS_TTL)),
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TTL,
+        "refresh_token": shared.store.sign(&claims(TokenKind::Refresh, REFRESH_TTL)),
+        "scope": grant.scope,
+    }))
+    .into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Fetches and checks a Client ID Metadata Document.
+async fn fetch_client(
+    shared: &McpShared,
+    client_id: &str,
+    redirect_uri: &str,
+) -> Result<ClientMeta, String> {
+    let url = url::Url::parse(client_id).map_err(|_| "client_id must be a URL")?;
+    if url.scheme() != "https" || url.path() == "/" || url.path().is_empty() {
+        return Err("client_id must be an https URL with a path".into());
+    }
+    let host = url.host_str().unwrap_or_default().to_owned();
+
+    let resolver = shared.components.read().unwrap().dns_resolver.clone();
+    let client = new_http_client(resolver, None).map_err(|e| e.to_string())?;
+    let req = http::Request::get(client_id)
+        .header(header::USER_AGENT, DEFAULT_USER_AGENT)
+        .header(header::ACCEPT, "application/json")
+        .body(Empty::<bytes::Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let res = tokio::time::timeout(Duration::from_secs(10), client.request(req))
+        .await
+        .map_err(|_| "timed out fetching client metadata".to_owned())?
+        .map_err(|e| format!("failed to fetch client metadata: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("client metadata returned {}", res.status()));
+    }
+    let mut body = Vec::new();
+    let mut stream = BodyDataStream::new(res.into_body());
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        if body.len() > CIMD_MAX_BYTES {
+            return Err("client metadata too large".into());
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Doc {
+        client_id: String,
+        client_name: Option<String>,
+        #[serde(default)]
+        redirect_uris: Vec<String>,
+    }
+    let doc: Doc = serde_json::from_slice(&body).map_err(|e| {
+        warn!("bad client metadata from {client_id}: {e}");
+        "client metadata is not valid JSON"
+    })?;
+    if doc.client_id != client_id {
+        return Err("client metadata client_id does not match".into());
+    }
+    if !doc
+        .redirect_uris
+        .iter()
+        .any(|u| redirect_matches(u, redirect_uri))
+    {
+        return Err("redirect_uri is not registered by this client".into());
+    }
+    Ok(ClientMeta {
+        client_id: doc.client_id,
+        name: doc.client_name.unwrap_or_else(|| host.clone()),
+        host,
+    })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Exact match, except loopback http redirects may use any port (RFC 8252).
+fn redirect_matches(registered: &str, given: &str) -> bool {
+    if registered == given {
+        return true;
+    }
+    let (Ok(r), Ok(mut g)) = (url::Url::parse(registered), url::Url::parse(given))
+    else {
+        return false;
+    };
+    if r.scheme() != "http" || !r.host_str().is_some_and(is_loopback_host) {
+        return false;
+    }
+    let _ = g.set_port(r.port());
+    r == g
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn page(body: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClashRS</title><style>
+body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}}
+.box{{border:1px solid #ddd;border-radius:8px;padding:1.25rem}}
+.warn{{background:#fff4e5;border-radius:6px;padding:.5rem .75rem;font-size:.9rem}}
+code{{word-break:break-all}} label{{display:block;margin:.5rem 0}}
+input[type=password]{{width:100%;padding:.4rem;box-sizing:border-box}}
+button{{padding:.5rem 1rem;margin-right:.5rem}}
+</style></head><body><div class="box">{body}</div></body></html>"#
+    )
+}
+
+fn consent_page(
+    rid: &str,
+    client: &ClientMeta,
+    redirect_uri: &str,
+    write_requested: bool,
+    need_secret: bool,
+) -> String {
+    let loopback = url::Url::parse(redirect_uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| is_loopback_host(&h));
+    let mut b = format!(
+        "<h1>Connect to ClashRS</h1><p><b>{}</b> from <b>{}</b> wants to use this \
+         proxy through MCP.</p><p>Redirects to <code>{}</code></p>",
+        escape(&client.name),
+        escape(&client.host),
+        escape(redirect_uri)
+    );
+    if loopback {
+        b.push_str(
+            "<p class=\"warn\">This redirects to an app on this computer. Approve \
+             only if you just started this connection.</p>",
+        );
+    }
+    b.push_str(&format!(
+        "<form method=\"post\"><input type=\"hidden\" name=\"request_id\" \
+         value=\"{}\"><label><input type=\"checkbox\" checked disabled> Read \
+         status, proxies, rules and connections</label>",
+        escape(rid)
+    ));
+    if write_requested {
+        b.push_str(
+            "<label><input type=\"checkbox\" name=\"write\" value=\"1\" checked> \
+             Change proxies, mode and connections</label>",
+        );
+    }
+    if need_secret {
+        b.push_str(
+            "<label>Controller secret<input type=\"password\" name=\"secret\" \
+             autocomplete=\"current-password\" required></label>",
+        );
+    }
+    b.push_str(
+        "<p><button name=\"action\" value=\"approve\">Approve</button><button \
+         name=\"action\" value=\"deny\" formnovalidate>Deny</button></p></form>",
+    );
+    page(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_url_accepts_only_loopback() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9091"));
+        assert_eq!(base_url(&h).as_deref(), Some("http://127.0.0.1:9091"));
+        h.insert(header::HOST, HeaderValue::from_static("[::1]:9091"));
+        assert_eq!(base_url(&h).as_deref(), Some("http://[::1]:9091"));
+        h.insert(header::HOST, HeaderValue::from_static("evil.example:9091"));
+        assert!(base_url(&h).is_none());
+    }
+
+    #[test]
+    fn loopback_redirect_ignores_port() {
+        let reg = "http://localhost/callback";
+        assert!(redirect_matches(reg, "http://localhost:53682/callback"));
+        assert!(!redirect_matches(reg, "http://localhost:53682/other"));
+        assert!(!redirect_matches(reg, "http://evil.example:80/callback"));
+        assert!(!redirect_matches(
+            "https://app.example/cb",
+            "https://app.example:8443/cb"
+        ));
+    }
+
+    #[test]
+    fn consent_page_escapes_client_fields() {
+        let html = consent_page(
+            "rid",
+            &ClientMeta {
+                client_id: "https://x/y".into(),
+                name: "<script>".into(),
+                host: "x".into(),
+            },
+            "http://localhost:1/cb",
+            true,
+            true,
+        );
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("class=\"warn\""));
+    }
+}

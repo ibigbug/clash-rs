@@ -33,6 +33,7 @@ zero_copy = []
 bench = ["dep:criterion"]
 telemetry = ["tokio/tracing", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
 dashboard = ["dep:rust-embed"]
+mcp = ["dep:rmcp", "dep:schemars"]
 
 [dependencies]
 # Async
@@ -112,6 +113,8 @@ cfb-mode = "0.9"
 const-fnv1a-hash = "1"
 
 axum = { version = "0.8", features = ["ws"] }
+rmcp = { version = "3.13", optional = true, default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
+schemars = { version = "1", optional = true }
 # Held at 0.6: tower-http 0.7's `serve_dir` (pulled in by the `fs` feature, used
 # for the dashboard's ServeDir) imports `std::sync::atomic::AtomicU64`, which
 # does not exist on 32-bit targets — it breaks the mips/mipsel builds. Bump once

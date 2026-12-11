@@ -118,8 +118,21 @@ impl Runner for ApiRunner {
             process: self.process.clone(),
         });
         let cancellation_token = self.cancellation_token.clone();
+        #[cfg(feature = "mcp")]
+        let mcp = controller_cfg.mcp_listen.clone().map(|addr| {
+            let shared = super::mcp::McpShared::new(
+                &cwd,
+                controller_cfg.secret.clone(),
+                components.clone(),
+            );
+            (addr, shared)
+        });
+        #[cfg(not(feature = "mcp"))]
+        if controller_cfg.mcp_listen.is_some() {
+            warn!("`mcp` is configured but this build has no MCP support");
+        }
         let handle = tokio::spawn(async move {
-            let mut router = Router::new()
+            let router = Router::new()
                 .route("/", get(handlers::hello::handle))
                 .route("/logs", get(handlers::log::handle))
                 .route("/traffic", get(handlers::traffic::handle))
@@ -151,7 +164,24 @@ impl Runner for ApiRunner {
                 )
                 .nest("/flows", handlers::flows::routes(components.clone()))
                 .nest("/cache", handlers::cache::routes(components.clone()))
-                .nest("/dns", handlers::dns::routes(components))
+                .nest("/dns", handlers::dns::routes(components));
+            #[cfg(feature = "mcp")]
+            let router = match &mcp {
+                Some((addr, shared)) => {
+                    let (addr, serve_shared) = (addr.clone(), shared.clone());
+                    let cancel = cancellation_token.child_token();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            super::mcp::serve(addr, serve_shared, cancel).await
+                        {
+                            error!("MCP server failed: {e}");
+                        }
+                    });
+                    router.nest("/mcp", super::mcp::admin_routes(shared.clone()))
+                }
+                None => router,
+            };
+            let mut router = router
                 .layer(middleware::from_fn(
                     middlewares::fix_json_content_type::fix_content_type,
                 ))

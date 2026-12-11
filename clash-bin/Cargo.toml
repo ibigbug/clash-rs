@@ -8,7 +8,7 @@ authors = { workspace = true }
 
 [features]
 default = ["standard", "dashboard"]
-standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir"]
+standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir", "mcp"]
 
 plus = ["standard", "onion"]
 perf = ["plus", "jemallocator"]
@@ -33,6 +33,7 @@ tun = ["clash-lib/tun"]
 
 bench = ["clash-lib/bench"]
 dashboard = ["clash-lib/dashboard"]
+mcp = ["clash-lib/mcp"]
 dhat-heap = ["dep:dhat"]
 telemetry = ["clash-lib/telemetry"]
 jemallocator = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
