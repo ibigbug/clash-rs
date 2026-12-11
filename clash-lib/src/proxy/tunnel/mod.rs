@@ -5,21 +5,21 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
-use futures::{Sink, Stream};
 use std::{
     io,
     net::SocketAddr,
-    ops::DerefMut,
-    pin::Pin,
     str::FromStr,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use tokio::{io::ReadBuf, net::UdpSocket};
 use tracing::{info, warn};
 
 use super::{
-    datagram::UdpPacket, inbound::InboundHandlerTrait, utils::apply_tcp_options,
+    datagram::UdpPacket,
+    inbound::InboundHandlerTrait,
+    packet_datagram::{PacketDatagram, PacketIo, check_sent},
+    utils::apply_tcp_options,
 };
 
 #[derive(Clone)]
@@ -133,7 +133,8 @@ impl InboundHandlerTrait for TunnelInbound {
             so_mark: self.fw_mark,
             ..Default::default()
         };
-        let inbound = UdpSession::new(socket, self.target.clone());
+        let inbound =
+            PacketDatagram::new(TunnelUdpIo::new(socket, self.target.clone()));
 
         self.dispatcher
             .datagram_session(sess, Box::new(inbound), self.proxy.clone())
@@ -143,113 +144,51 @@ impl InboundHandlerTrait for TunnelInbound {
 }
 
 #[derive(Debug)]
-struct UdpSession {
-    pub socket: UdpSocket,
-    pub dst_addr: SocksAddr,
-    pub read_buf: Vec<u8>,
-    pub send_buf: Option<(Vec<u8>, SocketAddr)>,
+struct TunnelUdpIo {
+    socket: UdpSocket,
+    dst_addr: SocksAddr,
+    read_buf: Vec<u8>,
 }
 
-impl UdpSession {
+impl TunnelUdpIo {
     fn new(socket: UdpSocket, dst_addr: SocksAddr) -> Self {
         Self {
             socket,
             dst_addr,
-            read_buf: Vec::with_capacity(65507),
-            send_buf: None,
+            read_buf: vec![0u8; 65535],
         }
     }
 }
 
-impl Sink<UdpPacket> for UdpSession {
-    type Error = io::Error;
+impl PacketIo for TunnelUdpIo {
+    type Outgoing = (Vec<u8>, SocketAddr);
 
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        self.poll_flush(cx)
-    }
-
-    fn start_send(
-        mut self: Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        let this = self.deref_mut();
-        let socket = &this.socket;
-        let dst_addr = match item.dst_addr {
-            SocksAddr::Ip(socket_addr) => socket_addr,
-            SocksAddr::Domain(..) => {
-                return Err(new_io_error(
-                    "UdpPacket dst_src MUSTBE IpAddr instead of Domain",
-                ));
-            }
-        };
-
-        // Try to send immediately, if blocked, enter the buffer and wait for
-        // poll_flush to process
-        match socket.try_send_to(&item.data, dst_addr) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                this.send_buf = Some((item.data, dst_addr));
-                Ok(())
-            }
-            Err(e) => Err(e),
+    fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
+        match pkt.dst_addr {
+            SocksAddr::Ip(dst) => Ok((pkt.data, dst)),
+            SocksAddr::Domain(..) => Err(new_io_error(
+                "tunnel reply destination must be an IP address",
+            )),
         }
     }
 
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
+    fn poll_send(
+        &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let this = self.deref_mut();
-        if let Some((data, addr)) = &this.send_buf {
-            std::task::ready!(this.socket.poll_send_to(cx, data, *addr))?;
-            this.send_buf = None;
-        }
-        Poll::Ready(Ok(()))
+        (data, dst): &mut Self::Outgoing,
+    ) -> Poll<io::Result<()>> {
+        let n = ready!(self.socket.poll_send_to(cx, data, *dst))?;
+        Poll::Ready(check_sent(n, data.len()))
     }
 
-    fn poll_close(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl Stream for UdpSession {
-    type Item = UdpPacket;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let this = self.deref_mut();
-        let socket = &this.socket;
-        this.read_buf.resize(this.read_buf.capacity(), 0);
-        let mut buf = ReadBuf::new(&mut this.read_buf);
-        match socket.poll_recv_from(cx, &mut buf) {
-            Poll::Ready(Ok(src_addr)) => {
-                let data = buf.filled().to_vec();
-                let dst_addr = this.dst_addr.clone();
-                let src_addr = SocksAddr::from(src_addr);
-                Poll::Ready(Some(UdpPacket {
-                    data,
-                    src_addr,
-                    dst_addr,
-                    inbound_user: None,
-                }))
-            }
-            Poll::Ready(Err(e)) => {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    Poll::Pending
-                } else {
-                    // FIXME
-                    Poll::Ready(None)
-                }
-            }
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
+        let mut buf = ReadBuf::new(&mut self.read_buf);
+        let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
+        Poll::Ready(Ok(UdpPacket {
+            data: buf.filled().to_vec(),
+            src_addr: src.into(),
+            dst_addr: self.dst_addr.clone(),
+            inbound_user: None,
+        }))
     }
 }

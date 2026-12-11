@@ -14,7 +14,8 @@ use crate::{
     common::errors::map_io_error,
     proxy::{
         OutboundHandler,
-        direct::datagram::OutboundDatagramImpl,
+        direct::datagram::DirectUdpIo,
+        packet_datagram::PacketDatagram,
         utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
     },
     session::Session,
@@ -112,8 +113,8 @@ impl OutboundHandler for Handler {
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
         let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
-        let d = InstrumentedDatagramWrapper::new(OutboundDatagramImpl::new(
-            udp, resolver,
+        let d = InstrumentedDatagramWrapper::new(PacketDatagram::new(
+            DirectUdpIo::new(udp, resolver),
         ));
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))

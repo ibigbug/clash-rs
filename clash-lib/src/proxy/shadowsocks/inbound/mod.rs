@@ -7,7 +7,8 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         inbound::InboundHandlerTrait,
-        shadowsocks::{inbound::datagram::InboundShadowsocksDatagram, map_cipher},
+        packet_datagram::PacketDatagram,
+        shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
         utils::{
             ToCanonical, apply_tcp_options, new_udp_socket,
             try_create_dualstack_tcplistener,
@@ -273,8 +274,9 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                 );
 
             let dispatcher = self.dispatcher.clone();
-            let wrapped_socket =
-                Box::new(InboundShadowsocksDatagram::new(proxy_socket));
+            let wrapped_socket = Box::new(PacketDatagram::new(
+                ShadowsocksInboundIo::new(proxy_socket),
+            ));
             let sess = Session {
                 network: Network::Udp,
                 typ: Type::Shadowsocks,

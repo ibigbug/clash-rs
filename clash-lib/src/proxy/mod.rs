@@ -47,6 +47,7 @@ pub(crate) mod datagram;
     all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
 ))]
 mod dns_hijack;
+pub(crate) mod packet_datagram;
 
 pub mod anytls;
 pub mod converters;

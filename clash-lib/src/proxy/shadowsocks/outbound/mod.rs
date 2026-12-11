@@ -2,7 +2,7 @@ mod datagram;
 mod stream;
 
 use self::{
-    datagram::{OutboundDatagramShadowsocks, ShadowsocksUdpIo},
+    datagram::{ShadowsocksPacketIo, ShadowsocksUdpIo},
     stream::ShadowSocksStream,
 };
 
@@ -20,6 +20,7 @@ use crate::{
     proxy::{
         AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType, PlainProxyAPIResponse,
+        packet_datagram::PacketDatagram,
         shadowsocks::map_cipher,
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
@@ -229,10 +230,10 @@ impl OutboundHandler for Handler {
                 "failed to resolve {}",
                 self.opts.server
             )))?;
-        let d = OutboundDatagramShadowsocks::new(
+        let d = PacketDatagram::new(ShadowsocksPacketIo::new(
             socket,
             (server_addr, self.opts.port).into(),
-        );
+        ));
         let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))
