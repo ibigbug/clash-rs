@@ -235,6 +235,12 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
+                self.manager.record_dial_failure(
+                    &sess,
+                    &outbound_name,
+                    rule.map(|r| r.matcher()),
+                    &err,
+                );
                 if let Err(e) = lhs.shutdown().await {
                     warn!("error closing local connection {}: {}", sess, e)
                 }
@@ -556,6 +562,15 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
+            let rule = rule
+                .as_ref()
+                .and_then(|(router, index)| router.rule_at(*index));
+            manager.record_dial_failure(
+                &sess,
+                handler.name(),
+                rule.map(|r| r.matcher()),
+                &err,
+            );
             return;
         }
     };

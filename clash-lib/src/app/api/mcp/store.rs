@@ -12,6 +12,8 @@ use tracing::{error, warn};
 
 pub const SCOPE_READ: &str = "clash:read";
 pub const SCOPE_WRITE: &str = "clash:write";
+pub const SCOPE_ADMIN: &str = "clash:admin";
+pub const ALL_SCOPES: &str = "clash:read clash:write clash:admin";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Grant {

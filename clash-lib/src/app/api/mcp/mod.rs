@@ -1,9 +1,15 @@
-//! MCP server for AI agents, authorized with OAuth 2.1 + Client ID Metadata
-//! Documents. Served on its own loopback-only listener.
+//! MCP server. AI agents use the loopback listener with OAuth 2.1 + Client
+//! ID Metadata Documents; dashboards use `/mcp/rpc` on the controller, which
+//! the controller secret already protects.
 
+mod logs;
 mod oauth;
 mod store;
+mod suggest;
 mod tools;
+
+pub use logs::LogBuffer;
+pub use tools::ClashMcp;
 
 use std::{
     path::Path,
@@ -25,7 +31,7 @@ use rmcp::transport::streamable_http_server::{
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::{RuntimeComponents, app::api::AppState};
+use crate::RuntimeComponents;
 
 const STATE_FILE: &str = "mcp.yaml";
 
@@ -51,15 +57,27 @@ impl McpShared {
     }
 }
 
-fn router(shared: Arc<McpShared>, cancel: CancellationToken) -> Router {
-    let components = shared.components.clone();
-    let mcp = StreamableHttpService::new(
-        move || Ok(tools::ClashMcp::new(components.clone())),
+fn mcp_service(
+    tools: ClashMcp,
+    config: StreamableHttpServerConfig,
+) -> StreamableHttpService<ClashMcp, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(tools.clone()),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default()
+        config
             .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_cancellation_token(cancel),
+            .with_json_response(true),
+    )
+}
+
+fn router(
+    shared: Arc<McpShared>,
+    tools: ClashMcp,
+    cancel: CancellationToken,
+) -> Router {
+    let mcp = mcp_service(
+        tools,
+        StreamableHttpServerConfig::default().with_cancellation_token(cancel),
     );
     let mcp =
         Router::new()
@@ -98,6 +116,7 @@ fn router(shared: Arc<McpShared>, cancel: CancellationToken) -> Router {
 pub async fn serve(
     bind_addr: String,
     shared: Arc<McpShared>,
+    tools: ClashMcp,
     cancel: CancellationToken,
 ) -> Result<(), crate::Error> {
     // A reload may still be releasing the previous listener.
@@ -119,18 +138,43 @@ pub async fn serve(
         )));
     }
     info!("MCP server is listening on http://{addr}/mcp");
-    axum::serve(listener, router(shared, cancel.clone()))
+    axum::serve(listener, router(shared, tools, cancel.clone()))
         .with_graceful_shutdown(cancel.cancelled_owned())
         .await
         .map_err(|e| crate::Error::Operation(format!("MCP server error: {e}")))
 }
 
-/// Controller API for dashboards: list and revoke authorized clients.
-pub fn admin_routes(shared: Arc<McpShared>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/clients", get(list_clients))
-        .route("/clients/{id}", axum::routing::delete(revoke_client))
-        .with_state(shared)
+/// Controller routes under `/mcp`: the MCP endpoint for dashboards, plus
+/// listing and revoking OAuth clients when the agent listener is enabled.
+pub fn controller_routes(
+    tools: ClashMcp,
+    shared: Option<Arc<McpShared>>,
+    cancel: CancellationToken,
+) -> Router {
+    // The controller may listen on LAN; the secret, not Host, guards it.
+    let rpc = mcp_service(
+        tools,
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .with_cancellation_token(cancel),
+    );
+    let router = Router::new().route_service("/rpc", rpc).layer(
+        middleware::from_fn(
+            |mut req: axum::extract::Request, next: middleware::Next| async move {
+                req.extensions_mut().insert(oauth::McpAuth::controller());
+                next.run(req).await
+            },
+        ),
+    );
+    match shared {
+        Some(shared) => router.merge(
+            Router::new()
+                .route("/clients", get(list_clients))
+                .route("/clients/{id}", axum::routing::delete(revoke_client))
+                .with_state(shared),
+        ),
+        None => router,
+    }
 }
 
 async fn list_clients(State(shared): State<Arc<McpShared>>) -> impl IntoResponse {

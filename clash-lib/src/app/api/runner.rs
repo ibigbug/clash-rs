@@ -106,6 +106,18 @@ impl Runner for ApiRunner {
                 Any.into()
             };
 
+        #[cfg(feature = "mcp")]
+        let mcp_cors = CorsLayer::new()
+            .allow_methods([Method::GET, Method::POST, Method::DELETE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("mcp-protocol-version"),
+                header::HeaderName::from_static("mcp-method"),
+                header::HeaderName::from_static("mcp-name"),
+            ])
+            .allow_private_network(controller_cfg.cors_allow_private_network)
+            .allow_origin(origins.clone());
         let cors = CorsLayer::new()
             .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
@@ -131,6 +143,9 @@ impl Runner for ApiRunner {
         if controller_cfg.mcp_listen.is_some() {
             warn!("`mcp` is configured but this build has no MCP support");
         }
+        #[cfg(feature = "mcp")]
+        let (mcp_components, log_source) =
+            (components.clone(), self.log_source.clone());
         let handle = tokio::spawn(async move {
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
@@ -165,22 +180,6 @@ impl Runner for ApiRunner {
                 .nest("/flows", handlers::flows::routes(components.clone()))
                 .nest("/cache", handlers::cache::routes(components.clone()))
                 .nest("/dns", handlers::dns::routes(components));
-            #[cfg(feature = "mcp")]
-            let router = match &mcp {
-                Some((addr, shared)) => {
-                    let (addr, serve_shared) = (addr.clone(), shared.clone());
-                    let cancel = cancellation_token.child_token();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            super::mcp::serve(addr, serve_shared, cancel).await
-                        {
-                            error!("MCP server failed: {e}");
-                        }
-                    });
-                    router.nest("/mcp", super::mcp::admin_routes(shared.clone()))
-                }
-                None => router,
-            };
             let mut router = router
                 .layer(middleware::from_fn(
                     middlewares::fix_json_content_type::fix_content_type,
@@ -188,6 +187,33 @@ impl Runner for ApiRunner {
                 .route_layer(cors)
                 .with_state(app_state)
                 .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
+
+            #[cfg(feature = "mcp")]
+            {
+                let cancel = cancellation_token.child_token();
+                let tools = super::mcp::ClashMcp::new(
+                    mcp_components,
+                    router.clone(),
+                    super::mcp::LogBuffer::spawn(&log_source, cancel.clone()),
+                );
+                if let Some((addr, shared)) = &mcp {
+                    let (addr, shared) = (addr.clone(), shared.clone());
+                    let (tools, cancel) = (tools.clone(), cancel.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            super::mcp::serve(addr, shared, tools, cancel).await
+                        {
+                            error!("MCP server failed: {e}");
+                        }
+                    });
+                }
+                let shared = mcp.map(|(_, shared)| shared);
+                router = router.nest(
+                    "/mcp",
+                    super::mcp::controller_routes(tools, shared, cancel)
+                        .route_layer(mcp_cors),
+                );
+            }
 
             if let Some(external_ui) = controller_cfg
                 .external_ui

@@ -21,7 +21,10 @@ use tracing::warn;
 
 use super::{
     McpShared,
-    store::{Claims, Grant, SCOPE_READ, SCOPE_WRITE, TokenKind, now, random_token},
+    store::{
+        ALL_SCOPES, Claims, Grant, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, TokenKind,
+        now, random_token,
+    },
 };
 use crate::common::http::{DEFAULT_USER_AGENT, new_http_client};
 
@@ -31,13 +34,20 @@ const CODE_TTL: Duration = Duration::from_secs(60);
 const REQUEST_TTL: Duration = Duration::from_secs(600);
 const CIMD_MAX_BYTES: usize = 64 * 1024;
 
-/// Tools that need `clash:write`; checked again inside each tool.
-pub const WRITE_TOOLS: &[&str] = &[
-    "select_proxy",
-    "set_mode",
-    "close_connections",
-    "flush_dns_cache",
-];
+/// Scope a tool needs beyond `clash:read`; each tool checks it again.
+pub fn required_scope(tool: &str) -> Option<&'static str> {
+    match tool {
+        "select_proxy"
+        | "set_mode"
+        | "close_connections"
+        | "flush_dns_cache"
+        | "update_config"
+        | "update_proxy_provider"
+        | "update_rule_provider" => Some(SCOPE_WRITE),
+        "reload_config" | "restart" | "update_geo_databases" => Some(SCOPE_ADMIN),
+        _ => None,
+    }
+}
 
 /// Identity of an authorized MCP caller, attached to `/mcp` requests.
 #[derive(Clone, Debug)]
@@ -46,8 +56,15 @@ pub struct McpAuth {
 }
 
 impl McpAuth {
-    pub fn can_write(&self) -> bool {
-        has_scope(&self.scope, SCOPE_WRITE)
+    pub fn has(&self, scope: &str) -> bool {
+        has_scope(&self.scope, scope)
+    }
+
+    /// The controller's own callers already hold the secret.
+    pub fn controller() -> Self {
+        Self {
+            scope: ALL_SCOPES.to_owned(),
+        }
     }
 }
 
@@ -68,6 +85,7 @@ struct AuthRequest {
     code_challenge: String,
     state: Option<String>,
     write_requested: bool,
+    admin_requested: bool,
     resource: String,
     issuer: String,
     expires: Instant,
@@ -125,7 +143,7 @@ pub async fn protected_resource(headers: HeaderMap) -> Response {
     Json(json!({
         "resource": resource_of(&base),
         "authorization_servers": [base],
-        "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
+        "scopes_supported": [SCOPE_READ, SCOPE_WRITE, SCOPE_ADMIN],
         "bearer_methods_supported": ["header"],
         "resource_name": "ClashRS",
     }))
@@ -144,7 +162,7 @@ pub async fn authorization_server(headers: HeaderMap) -> Response {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
+        "scopes_supported": [SCOPE_READ, SCOPE_WRITE, SCOPE_ADMIN],
         "client_id_metadata_document_supported": true,
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -154,7 +172,7 @@ pub async fn authorization_server(headers: HeaderMap) -> Response {
 fn www_authenticate(base: &str, error: Option<&str>) -> HeaderValue {
     let mut v = format!(
         "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/\
-         mcp\", scope=\"{SCOPE_READ} {SCOPE_WRITE}\""
+         mcp\", scope=\"{ALL_SCOPES}\""
     );
     if let Some(e) = error {
         v.push_str(&format!(", error=\"{e}\""));
@@ -197,10 +215,10 @@ pub async fn require_token(
     let auth = McpAuth {
         scope: claims.scope,
     };
-    let is_write_call = header(req.headers(), "mcp-method") == Some("tools/call")
-        && header(req.headers(), "mcp-name")
-            .is_some_and(|n| WRITE_TOOLS.contains(&n));
-    if is_write_call && !auth.can_write() {
+    let needed = (header(req.headers(), "mcp-method") == Some("tools/call"))
+        .then(|| header(req.headers(), "mcp-name").and_then(required_scope))
+        .flatten();
+    if needed.is_some_and(|scope| !auth.has(scope)) {
         let mut res = StatusCode::FORBIDDEN.into_response();
         res.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -266,16 +284,16 @@ pub async fn authorize_get(
     };
 
     shared.pending.prune();
-    let write_requested = q
-        .scope
-        .as_deref()
-        .is_some_and(|s| has_scope(s, SCOPE_WRITE));
+    let scope = q.scope.unwrap_or_default();
+    let write_requested = has_scope(&scope, SCOPE_WRITE);
+    let admin_requested = has_scope(&scope, SCOPE_ADMIN);
     let rid = random_token(16);
     let html = consent_page(
         &rid,
         &client,
         &redirect_uri,
         write_requested,
+        admin_requested,
         shared.secret.is_some(),
     );
     shared.pending.requests.lock().unwrap().insert(
@@ -286,6 +304,7 @@ pub async fn authorize_get(
             code_challenge: challenge,
             state: q.state,
             write_requested,
+            admin_requested,
             resource,
             issuer: base,
             expires: Instant::now() + REQUEST_TTL,
@@ -307,6 +326,7 @@ pub struct ConsentForm {
     action: String,
     secret: Option<String>,
     write: Option<String>,
+    admin: Option<String>,
 }
 
 pub async fn authorize_post(
@@ -344,11 +364,13 @@ pub async fn authorize_post(
         let mut qp = redirect.query_pairs_mut();
         if f.action == "approve" {
             let code = random_token(32);
-            let scope = if req.write_requested && f.write.is_some() {
-                format!("{SCOPE_READ} {SCOPE_WRITE}")
-            } else {
-                SCOPE_READ.to_owned()
-            };
+            let mut scope = SCOPE_READ.to_owned();
+            if req.write_requested && f.write.is_some() {
+                scope = format!("{scope} {SCOPE_WRITE}");
+            }
+            if req.admin_requested && f.admin.is_some() {
+                scope = format!("{scope} {SCOPE_ADMIN}");
+            }
             shared.pending.codes.lock().unwrap().insert(
                 code.clone(),
                 AuthCode {
@@ -573,6 +595,7 @@ fn consent_page(
     client: &ClientMeta,
     redirect_uri: &str,
     write_requested: bool,
+    admin_requested: bool,
     need_secret: bool,
 ) -> String {
     let loopback = url::Url::parse(redirect_uri)
@@ -601,7 +624,13 @@ fn consent_page(
     if write_requested {
         b.push_str(
             "<label><input type=\"checkbox\" name=\"write\" value=\"1\" checked> \
-             Change proxies, mode and connections</label>",
+             Change proxies, mode, settings and connections</label>",
+        );
+    }
+    if admin_requested {
+        b.push_str(
+            "<label><input type=\"checkbox\" name=\"admin\" value=\"1\"> Reload \
+             config, update geo databases and restart</label>",
         );
     }
     if need_secret {
@@ -633,6 +662,18 @@ mod tests {
     }
 
     #[test]
+    fn write_and_admin_tools_need_scopes() {
+        assert_eq!(required_scope("get_status"), None);
+        assert_eq!(required_scope("set_mode"), Some(SCOPE_WRITE));
+        assert_eq!(required_scope("restart"), Some(SCOPE_ADMIN));
+        let read = McpAuth {
+            scope: SCOPE_READ.into(),
+        };
+        assert!(!read.has(SCOPE_WRITE));
+        assert!(McpAuth::controller().has(SCOPE_ADMIN));
+    }
+
+    #[test]
     fn loopback_redirect_ignores_port() {
         let reg = "http://localhost/callback";
         assert!(redirect_matches(reg, "http://localhost:53682/callback"));
@@ -655,6 +696,7 @@ mod tests {
             },
             "http://localhost:1/cb",
             true,
+            false,
             true,
         );
         assert!(!html.contains("<script>"));

@@ -15,10 +15,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::oauth::McpAuth;
+use super::{
+    logs::LogBuffer,
+    oauth::McpAuth,
+    store::{SCOPE_ADMIN, SCOPE_WRITE},
+    suggest,
+};
 use crate::{
     RuntimeComponents,
-    app::api::handlers::utils::group_url_test,
+    app::{api::handlers::utils::group_url_test, dispatcher::DialFailure},
     config::def::RunMode,
     session::{Network, Session, SocksAddr, Type},
 };
@@ -26,9 +31,13 @@ use crate::{
 const VERSION: &str = env!("CLASH_VERSION_OVERRIDE");
 const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
+/// Shared by every MCP request; `api` is the controller's REST router, called
+/// in-process so tools behave exactly like the REST API.
 #[derive(Clone)]
 pub struct ClashMcp {
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
+    api: axum::Router,
+    logs: Arc<LogBuffer>,
 }
 
 fn ok(v: Value) -> Result<CallToolResult, ErrorData> {
@@ -44,21 +53,63 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, ErrorData> {
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))
 }
 
-fn require_write(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
+fn require(ctx: &RequestContext<RoleServer>, scope: &str) -> Result<(), ErrorData> {
     let allowed = ctx
         .extensions
         .get::<http::request::Parts>()
         .and_then(|p| p.extensions.get::<McpAuth>())
-        .is_some_and(McpAuth::can_write);
+        .is_some_and(|a| a.has(scope));
     if allowed {
         Ok(())
     } else {
         Err(ErrorData::invalid_request(
-            "this tool needs the clash:write scope; reconnect and grant write \
-             access",
+            format!("this tool needs the {scope} scope; reconnect and grant it"),
             None,
         ))
     }
+}
+
+/// Opens and drops one connection through `handler`. Unlike a health check
+/// it leaves the proxy's liveness and delay history alone.
+async fn probe_connect(
+    handler: &crate::proxy::AnyOutboundHandler,
+    host: &str,
+    port: u16,
+    resolver: crate::app::dns::ThreadSafeDNSResolver,
+) -> Value {
+    let destination = match host.parse::<IpAddr>() {
+        Ok(ip) => SocksAddr::from((ip, port)),
+        Err(_) => match SocksAddr::try_from((host.to_owned(), port)) {
+            Ok(a) => a,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+        },
+    };
+    let sess = Session {
+        typ: Type::Http,
+        destination,
+        iface: crate::app::net::DEFAULT_OUTBOUND_INTERFACE
+            .read()
+            .await
+            .clone(),
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        handler.connect_stream(&sess, resolver),
+    )
+    .await
+    {
+        Ok(Ok(_)) => json!({ "ok": true, "connectMs": start.elapsed().as_millis() }),
+        Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+        Err(_) => json!({ "ok": false, "error": "timed out" }),
+    }
+}
+
+/// Percent-encodes one path segment.
+fn seg(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC)
+        .to_string()
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -138,10 +189,151 @@ pub struct FlushDnsArgs {
     fakeip: Option<bool>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct UpdateConfigArgs {
+    /// "rule", "global" or "direct".
+    mode: Option<String>,
+    /// "trace", "debug", "info", "warning", "error" or "silent".
+    log_level: Option<String>,
+    allow_lan: Option<bool>,
+    ipv6: Option<bool>,
+    unified_delay: Option<bool>,
+    port: Option<u16>,
+    socks_port: Option<u16>,
+    mixed_port: Option<u16>,
+    redir_port: Option<u16>,
+    tproxy_port: Option<u16>,
+    bind_address: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReloadConfigArgs {
+    /// Config file to load, relative to the working directory. Omit to reload
+    /// the current file.
+    path: Option<String>,
+    /// Full YAML config to load instead of a file.
+    payload: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NameArgs {
+    /// Provider name.
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RuleProviderMatchArgs {
+    /// Rule provider name.
+    name: String,
+    /// Domain or IP, optionally with :port.
+    target: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GroupMembersArgs {
+    /// Group name.
+    group: String,
+    /// URL to probe. Defaults to a 204 endpoint.
+    url: Option<String>,
+    /// Timeout in milliseconds, default 5000.
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FlowsArgs {
+    /// Number of destinations, default 20.
+    top: Option<usize>,
+    /// Include recently closed connections, default true.
+    include_closed: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LogsArgs {
+    /// Minimum level: "debug", "info", "warning" or "error". Default all.
+    level: Option<String>,
+    /// Only lines containing this text.
+    contains: Option<String>,
+    /// Most recent lines to return, default 100.
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FailuresArgs {
+    /// Only failures whose host contains this text.
+    filter: Option<String>,
+    /// Most recent failures to return, default 50.
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SuggestRulesArgs {
+    /// Proxy or group that failing DIRECT traffic should go through. Defaults
+    /// to the first selector group that is not GLOBAL.
+    target: Option<String>,
+    /// Minimum failures for a destination to be reported, default 2.
+    min_failures: Option<usize>,
+    /// Probe each destination through DIRECT and the target to confirm the
+    /// suggestion. Slower, default false.
+    verify: Option<bool>,
+    /// Maximum suggestions, default 20.
+    limit: Option<usize>,
+}
+
 #[tool_router]
 impl ClashMcp {
-    pub fn new(components: Arc<RwLock<Arc<RuntimeComponents>>>) -> Self {
-        Self { components }
+    pub fn new(
+        components: Arc<RwLock<Arc<RuntimeComponents>>>,
+        api: axum::Router,
+        logs: Arc<LogBuffer>,
+    ) -> Self {
+        Self {
+            components,
+            api,
+            logs,
+        }
+    }
+
+    /// Calls the controller REST API in-process. Non-2xx becomes a tool error.
+    async fn call_api(
+        &self,
+        method: http::Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> Result<CallToolResult, ErrorData> {
+        use tower::ServiceExt;
+        let mut req = http::Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(v) => {
+                req = req.header(http::header::CONTENT_TYPE, "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let req = req
+            .body(body)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let res = match self.api.clone().oneshot(req).await {
+            Ok(res) => res,
+            Err(never) => match never {},
+        };
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 8 << 20)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        });
+        if status.is_success() {
+            ok(if bytes.is_empty() {
+                json!({ "status": status.as_u16() })
+            } else {
+                body
+            })
+        } else {
+            Ok(CallToolResult::structured_error(
+                json!({ "status": status.as_u16(), "error": body }),
+            ))
+        }
     }
 
     fn comps(&self) -> Arc<RuntimeComponents> {
@@ -152,8 +344,12 @@ impl ClashMcp {
     async fn get_status(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
         let snap = to_json(&c.statistics_manager.snapshot().await)?;
+        let (up, down) = c.statistics_manager.now();
         ok(json!({
             "version": VERSION,
+            "uploadRate": up,
+            "downloadRate": down,
+            "memoryInuse": c.statistics_manager.memory_usage(),
             "mode": c.dispatcher.get_mode().await.to_string(),
             "connections": snap["connections"].as_array().map_or(0, Vec::len),
             "uploadTotal": snap["uploadTotal"],
@@ -394,7 +590,7 @@ impl ClashMcp {
         Parameters(args): Parameters<SelectProxyArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        require_write(&ctx)?;
+        require(&ctx, SCOPE_WRITE)?;
         let c = self.comps();
         let ctrl = c
             .outbound_manager
@@ -417,7 +613,7 @@ impl ClashMcp {
         Parameters(args): Parameters<SetModeArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        require_write(&ctx)?;
+        require(&ctx, SCOPE_WRITE)?;
         let mode: RunMode = serde_json::from_value(Value::String(args.mode.clone()))
             .map_err(|_| invalid(format!("unknown mode {}", args.mode)))?;
         self.comps().dispatcher.set_mode(mode).await;
@@ -431,7 +627,7 @@ impl ClashMcp {
         Parameters(args): Parameters<CloseConnectionsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        require_write(&ctx)?;
+        require(&ctx, SCOPE_WRITE)?;
         let mgr = self.comps().statistics_manager.clone();
         match args.id {
             Some(id) => {
@@ -453,7 +649,7 @@ impl ClashMcp {
         Parameters(args): Parameters<FlushDnsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        require_write(&ctx)?;
+        require(&ctx, SCOPE_WRITE)?;
         let resolver = self.comps().dns_resolver.clone();
         resolver.clear_cache().await;
         let fakeip = args.fakeip.unwrap_or(false) && resolver.fake_ip_enabled();
@@ -461,6 +657,367 @@ impl ClashMcp {
             resolver.flush_fakeip().await;
         }
         ok(json!({ "dnsCache": "cleared", "fakeIp": fakeip }))
+    }
+
+    #[tool(description = "Current general settings: ports, mode, log level, \
+                          allow-lan, ipv6 and more.")]
+    async fn get_config(&self) -> Result<CallToolResult, ErrorData> {
+        self.call_api(http::Method::GET, "/configs", None).await
+    }
+
+    #[tool(
+        description = "Change general settings at runtime (not written to the \
+                       config file). Needs clash:write."
+    )]
+    async fn update_config(
+        &self,
+        Parameters(a): Parameters<UpdateConfigArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_WRITE)?;
+        let mut body = serde_json::Map::new();
+        let mut put = |k: &str, v: Option<Value>| {
+            if let Some(v) = v {
+                body.insert(k.to_owned(), v);
+            }
+        };
+        put("mode", a.mode.map(Value::from));
+        put("log-level", a.log_level.map(Value::from));
+        put("allow-lan", a.allow_lan.map(Value::from));
+        put("ipv6", a.ipv6.map(Value::from));
+        put("unified-delay", a.unified_delay.map(Value::from));
+        put("port", a.port.map(Value::from));
+        put("socks-port", a.socks_port.map(Value::from));
+        put("mixed-port", a.mixed_port.map(Value::from));
+        put("redir-port", a.redir_port.map(Value::from));
+        put("tproxy-port", a.tproxy_port.map(Value::from));
+        put("bind-address", a.bind_address.map(Value::from));
+        if body.is_empty() {
+            return Err(invalid("nothing to change"));
+        }
+        self.call_api(http::Method::PATCH, "/configs", Some(Value::Object(body)))
+            .await
+    }
+
+    #[tool(description = "Reload the config from a file or YAML text. Drops \
+                          runtime changes. Needs clash:admin.")]
+    async fn reload_config(
+        &self,
+        Parameters(a): Parameters<ReloadConfigArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_ADMIN)?;
+        self.call_api(
+            http::Method::PUT,
+            "/configs?force=true",
+            Some(
+                json!({ "path": a.path.unwrap_or_default(), "payload": a.payload }),
+            ),
+        )
+        .await
+    }
+
+    #[tool(description = "Restart the ClashRS process. Needs clash:admin.")]
+    async fn restart(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_ADMIN)?;
+        self.call_api(http::Method::POST, "/restart", None).await
+    }
+
+    #[tool(description = "Download fresh GeoIP/GeoSite/ASN databases. Needs \
+                          clash:admin.")]
+    async fn update_geo_databases(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_ADMIN)?;
+        self.call_api(http::Method::POST, "/configs/geo", None)
+            .await
+    }
+
+    #[tool(
+        description = "List proxy providers (subscriptions) with their update time \
+                       and proxy count."
+    )]
+    async fn list_proxy_providers(&self) -> Result<CallToolResult, ErrorData> {
+        let res = self
+            .call_api(http::Method::GET, "/providers/proxies", None)
+            .await?;
+        let Some(all) = res.structured_content.as_ref() else {
+            return Ok(res);
+        };
+        let providers: Vec<Value> = all["providers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, p)| {
+                json!({
+                    "name": name,
+                    "type": p["type"],
+                    "vehicleType": p["vehicleType"],
+                    "updatedAt": p["updatedAt"],
+                    "proxies": p["proxies"].as_array().map_or(0, Vec::len),
+                    "subscriptionInfo": p["subscriptionInfo"],
+                })
+            })
+            .collect();
+        ok(json!({ "providers": providers }))
+    }
+
+    #[tool(description = "Fetch a proxy provider (subscription) again. Needs \
+                          clash:write.")]
+    async fn update_proxy_provider(
+        &self,
+        Parameters(a): Parameters<NameArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_WRITE)?;
+        let uri = format!("/providers/proxies/{}", seg(&a.name));
+        self.call_api(http::Method::PUT, &uri, None).await
+    }
+
+    #[tool(description = "Health-check every proxy of a proxy provider.")]
+    async fn healthcheck_proxy_provider(
+        &self,
+        Parameters(a): Parameters<NameArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let uri = format!("/providers/proxies/{}/healthcheck", seg(&a.name));
+        self.call_api(http::Method::GET, &uri, None).await
+    }
+
+    #[tool(
+        description = "List rule providers with their behavior, rule count and \
+                       update time."
+    )]
+    async fn list_rule_providers(&self) -> Result<CallToolResult, ErrorData> {
+        self.call_api(http::Method::GET, "/providers/rules", None)
+            .await
+    }
+
+    #[tool(description = "Fetch a rule provider again. Needs clash:write.")]
+    async fn update_rule_provider(
+        &self,
+        Parameters(a): Parameters<NameArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        require(&ctx, SCOPE_WRITE)?;
+        let uri = format!("/providers/rules/{}", seg(&a.name));
+        self.call_api(http::Method::PUT, &uri, None).await
+    }
+
+    #[tool(description = "Check whether a domain or IP is in a rule provider.")]
+    async fn match_rule_provider(
+        &self,
+        Parameters(a): Parameters<RuleProviderMatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let target = if a.target.contains(':') && !a.target.starts_with('[') {
+            a.target
+        } else {
+            format!("{}:443", a.target)
+        };
+        let uri = format!(
+            "/providers/rules/{}/match?target={}",
+            seg(&a.name),
+            seg(&target)
+        );
+        self.call_api(http::Method::GET, &uri, None).await
+    }
+
+    #[tool(description = "Measure latency of every member of a group, to pick a \
+                          good node.")]
+    async fn test_group_members(
+        &self,
+        Parameters(a): Parameters<GroupMembersArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let om = self.comps().outbound_manager.clone();
+        let group = om
+            .get_outbound(&a.group)
+            .await
+            .ok_or_else(|| invalid(format!("no proxy named {}", a.group)))?;
+        let members = group
+            .try_as_group_handler()
+            .ok_or_else(|| invalid(format!("{} is not a group", a.group)))?
+            .get_proxies()
+            .await;
+        let url = a.url.as_deref().unwrap_or(DEFAULT_TEST_URL);
+        let timeout = Duration::from_millis(a.timeout_ms.unwrap_or(5000));
+        let results = om.url_test(&members, url, timeout, true).await;
+        let mut rows: Vec<Value> = members
+            .iter()
+            .zip(results)
+            .map(|(p, r)| match r {
+                Ok((delay, _)) => {
+                    json!({ "name": p.name(), "delayMs": delay.as_millis() })
+                }
+                Err(e) => json!({ "name": p.name(), "error": e.to_string() }),
+            })
+            .collect();
+        rows.sort_by_key(|r| r["delayMs"].as_u64().unwrap_or(u64::MAX));
+        ok(json!({ "group": a.group, "members": rows }))
+    }
+
+    #[tool(
+        description = "Top destinations by traffic, aggregated from active and \
+                       recently closed connections."
+    )]
+    async fn get_flows(
+        &self,
+        Parameters(a): Parameters<FlowsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let uri = format!(
+            "/flows?top={}&include_closed={}",
+            a.top.unwrap_or(20),
+            a.include_closed.unwrap_or(true)
+        );
+        self.call_api(http::Method::GET, &uri, None).await
+    }
+
+    #[tool(description = "Recent log lines kept in memory (up to 1000).")]
+    async fn get_recent_logs(
+        &self,
+        Parameters(a): Parameters<LogsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        const ORDER: &[&str] = &["trace", "debug", "info", "warning", "error"];
+        let rank = |l: &str| ORDER.iter().position(|o| *o == l).unwrap_or(0);
+        let min = a.level.as_deref().map(rank).unwrap_or(0);
+        let contains = a.contains.unwrap_or_default();
+        let mut lines: Vec<_> = self
+            .logs
+            .snapshot()
+            .into_iter()
+            .filter(|l| rank(&l.level) >= min && l.message.contains(&contains))
+            .collect();
+        let limit = a.limit.unwrap_or(100);
+        let skip = lines.len().saturating_sub(limit);
+        let lines: Vec<_> = lines.drain(skip..).collect();
+        ok(json!({ "lines": to_json(&lines)? }))
+    }
+
+    #[tool(description = "Recent failed outbound connects: destination, the \
+                          outbound and rule used, and the error.")]
+    async fn list_connection_failures(
+        &self,
+        Parameters(a): Parameters<FailuresArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let filter = a.filter.unwrap_or_default();
+        let mut failures: Vec<DialFailure> = self
+            .comps()
+            .statistics_manager
+            .dial_failures()
+            .into_iter()
+            .filter(|f| f.host.contains(&filter))
+            .collect();
+        let total = failures.len();
+        let skip = total.saturating_sub(a.limit.unwrap_or(50));
+        let recent: Vec<_> = failures.drain(skip..).rev().collect();
+        ok(json!({ "total": total, "failures": to_json(&recent)? }))
+    }
+
+    #[tool(description = "Suggest routing rules from recent failures: \
+                          destinations that fail or get no response through their \
+                          current outbound. Returns rule lines to add above the \
+                          rule that matched them. With verify, opens one test \
+                          connection through DIRECT and the target. Changes \
+                          nothing.")]
+    async fn suggest_rules(
+        &self,
+        Parameters(a): Parameters<SuggestRulesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let c = self.comps();
+        let failures = c.statistics_manager.dial_failures();
+        let closed = c.statistics_manager.closed_flows_snapshot().await;
+        let clusters =
+            suggest::cluster(&failures, &closed, a.min_failures.unwrap_or(2));
+
+        let om = c.outbound_manager.clone();
+        let target = match a.target {
+            Some(t) => {
+                om.get_outbound(&t)
+                    .await
+                    .ok_or_else(|| invalid(format!("no proxy named {t}")))?;
+                Some(t)
+            }
+            None => {
+                let all = to_json(&om.get_proxies().await)?;
+                all.as_object().and_then(|m| {
+                    let mut names: Vec<_> = m
+                        .iter()
+                        .filter(|(n, p)| *n != "GLOBAL" && p["type"] == "Selector")
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    names.sort();
+                    names.into_iter().next()
+                })
+            }
+        };
+
+        let rules = c.router.get_all_rules();
+        let rule_index = |typ: &str, payload: &str| {
+            rules.iter().position(|r| {
+                let m = r.matcher();
+                m.type_name() == typ && m.payload() == payload
+            })
+        };
+        let verify = a.verify.unwrap_or(false);
+        let direct = om.get_outbound("DIRECT").await;
+        let target_handler = match &target {
+            Some(t) => om.get_outbound(t).await,
+            None => None,
+        };
+
+        let mut out = vec![];
+        for cl in clusters.into_iter().take(a.limit.unwrap_or(20)) {
+            let via_direct = cl.outbound == "DIRECT";
+            let suggested = if via_direct {
+                target.clone()
+            } else {
+                Some("DIRECT".to_owned())
+            };
+            let mut probe = Value::Null;
+            if verify && let (Some(d), Some(t)) = (&direct, &target_handler) {
+                let host =
+                    cl.hosts.first().cloned().unwrap_or_else(|| cl.key.clone());
+                let resolver = c.dns_resolver.clone();
+                probe = json!({
+                    "target": format!("{host}:{}", cl.port),
+                    "direct": probe_connect(d, &host, cl.port, resolver.clone()).await,
+                    "viaTarget": probe_connect(t, &host, cl.port, resolver).await,
+                });
+            }
+            let reason = match (
+                via_direct,
+                cl.signals.contains(&suggest::Signal::DialFailed),
+            ) {
+                (true, true) => "connects fail through DIRECT",
+                (true, false) => "no response through DIRECT",
+                (false, true) => {
+                    "connects fail through the proxy; DIRECT may work, or the node \
+                     is down"
+                }
+                (false, false) => "no response through the proxy",
+            };
+            out.push(json!({
+                "destination": cl.key,
+                "hosts": cl.hosts,
+                "failures": cl.count,
+                "signals": to_json(&cl.signals)?,
+                "currentOutbound": cl.outbound,
+                "matchedRule": format!("{},{}", cl.rule, cl.rule_payload),
+                "insertBeforeIndex": rule_index(&cl.rule, &cl.rule_payload),
+                "suggestedRule": suggested.as_deref().map(|t| suggest::rule_line(&cl, t)),
+                "reason": reason,
+                "sampleErrors": cl.sample_errors,
+                "probe": probe,
+            }));
+        }
+        ok(json!({
+            "target": target,
+            "suggestions": out,
+            "note": "Rules are not applied. Add them to the config above the \
+                     matched rule, then reload.",
+        }))
     }
 }
 
