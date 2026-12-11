@@ -34,7 +34,7 @@ const YIELD_EVERY_BYTES: u64 = 256 * 1024;
 /// Application-layer idle safety net; liveness is handled by TCP keepalive.
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
-/// Upper bound on flushing and shutting down one write half.
+/// Upper bound on a forced close after the idle timer expired.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `a` is the left (local) side, `b` the right (remote) side.
@@ -133,13 +133,14 @@ where
     }
 }
 
-/// Per-direction state; the `Instant` is the deadline for closing.
+/// Per-direction state; `Some` marks a forced close with its deadline, `None`
+/// a close after EOF, bounded by the idle timeout.
 #[derive(Clone, Copy)]
 enum Dir {
     Reading,
     Writing,
-    Flushing(Instant),
-    ShuttingDown(Instant),
+    Flushing(Option<Instant>),
+    ShuttingDown(Option<Instant>),
     Done,
 }
 
@@ -186,9 +187,7 @@ impl<T> Half<T> {
         loop {
             match self.dir {
                 Dir::Reading => match self.xfer.poll_fill(cx, r.as_mut()) {
-                    Poll::Ready(Ok(0)) => {
-                        self.dir = Dir::Flushing(Instant::now() + CLOSE_TIMEOUT)
-                    }
+                    Poll::Ready(Ok(0)) => self.dir = Dir::Flushing(None),
                     Poll::Ready(Ok(_)) => {
                         idle.progress = true;
                         self.dir = Dir::Writing;
@@ -253,27 +252,43 @@ impl<T> Half<T> {
         }
     }
 
-    fn deadline(&self, last: Instant, limit: Duration) -> Option<Instant> {
+    /// `limit` is the idle limit while reading; `close` while closing.
+    fn deadline(
+        &self,
+        last: Instant,
+        limit: Duration,
+        close: Duration,
+    ) -> Option<Instant> {
         match self.dir {
             Dir::Reading | Dir::Writing => Some(last + limit),
-            Dir::Flushing(d) | Dir::ShuttingDown(d) => Some(d),
+            Dir::Flushing(None) | Dir::ShuttingDown(None) => Some(last + close),
+            Dir::Flushing(Some(d)) | Dir::ShuttingDown(Some(d)) => Some(d),
             Dir::Done => None,
         }
     }
 
     /// Applies an expired deadline; returns whether the state changed.
-    fn expire(&mut self, now: Instant, last: Instant, limit: Duration) -> bool {
+    fn expire(
+        &mut self,
+        now: Instant,
+        last: Instant,
+        limit: Duration,
+        close: Duration,
+    ) -> Result<bool, CopyBidirectionalError> {
         match self.dir {
-            Dir::Reading | Dir::Writing if last + limit <= now => {
-                self.dir = Dir::ShuttingDown(now + CLOSE_TIMEOUT);
-                true
+            Dir::Reading | Dir::Writing if last + limit <= now => {}
+            Dir::Flushing(None) | Dir::ShuttingDown(None) if last + close <= now => {
             }
-            Dir::Flushing(d) | Dir::ShuttingDown(d) if d <= now => {
-                self.dir = Dir::Done;
-                true
+            Dir::Flushing(Some(d)) | Dir::ShuttingDown(Some(d)) if d <= now => {
+                return Err(self.writer.err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out closing the write half",
+                )));
             }
-            _ => false,
+            _ => return Ok(false),
         }
+        self.dir = Dir::ShuttingDown(Some(now + CLOSE_TIMEOUT));
+        Ok(true)
     }
 }
 
@@ -346,25 +361,21 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
     fn next_deadline(&self) -> Option<Instant> {
         let (ab, ba) = self.limits();
         let last = self.idle.last;
+        let t = self.idle.timeout;
         match (
-            self.a_to_b.deadline(last, ab),
-            self.b_to_a.deadline(last, ba),
+            self.a_to_b.deadline(last, ab, t),
+            self.b_to_a.deadline(last, ba, t),
         ) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (x, y) => x.or(y),
         }
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
+    fn expire(&mut self, now: Instant) -> Result<bool, CopyBidirectionalError> {
         let (ab, ba) = self.limits();
-        let last = self.idle.last;
-        let changed =
-            self.a_to_b.expire(now, last, ab) | self.b_to_a.expire(now, last, ba);
-        if changed {
-            // a finished half starts the other's grace period
-            self.idle.last = now;
-        }
-        changed
+        let (last, t) = (self.idle.last, self.idle.timeout);
+        Ok(self.a_to_b.expire(now, last, ab, t)?
+            | self.b_to_a.expire(now, last, ba, t)?)
     }
 
     fn rearm(&mut self, deadline: Instant) {
@@ -418,7 +429,7 @@ where
 
             loop {
                 ready!(this.idle.sleep.as_mut().poll(cx));
-                let changed = this.expire(Instant::now());
+                let changed = this.expire(Instant::now())?;
                 match this.next_deadline() {
                     Some(next) => this.rearm(next),
                     None => return Poll::Ready(Ok(this.amounts())),
@@ -467,6 +478,9 @@ mod tests {
         eof_is_reset: bool,
         write_err: bool,
         stuck_shutdown: bool,
+        /// shutdown completes only after this sleep
+        slow_shutdown: Option<Pin<Box<Sleep>>>,
+        shutdown_err: bool,
     }
 
     impl Faulty {
@@ -476,6 +490,8 @@ mod tests {
                 eof_is_reset: false,
                 write_err: false,
                 stuck_shutdown: false,
+                slow_shutdown: None,
+                shutdown_err: false,
             }
         }
     }
@@ -521,14 +537,20 @@ mod tests {
             if self.stuck_shutdown {
                 return Poll::Pending;
             }
+            if let Some(sleep) = self.slow_shutdown.as_mut() {
+                ready!(sleep.as_mut().poll(cx));
+            }
+            if self.shutdown_err {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
 
-    fn driver<'a>(
-        a: &'a mut DuplexStream,
-        b: &'a mut Faulty,
-    ) -> CopyBidirectional<'a, DuplexStream, Faulty, CopyBuffer, CopyBuffer> {
+    fn driver<'a, A, B>(
+        a: &'a mut A,
+        b: &'a mut B,
+    ) -> CopyBidirectional<'a, A, B, CopyBuffer, CopyBuffer> {
         CopyBidirectional::new(
             a,
             b,
@@ -579,21 +601,28 @@ mod tests {
             if e.kind() == io::ErrorKind::BrokenPipe));
     }
 
+    fn is_timed_out(e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::TimedOut
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn stuck_shutdown_after_idle_is_bounded() {
+    async fn stuck_shutdown_after_idle_errors() {
         let (_client, mut a) = duplex(16 * 1024);
         let (b, _server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
         b.stuck_shutdown = true;
         let start = Instant::now();
 
-        let res = driver(&mut a, &mut b).await.unwrap();
-        assert_eq!(res, (0, 0));
+        let mut copy = driver(&mut a, &mut b);
+        let err = (&mut copy).await.unwrap_err();
+        assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
+            if is_timed_out(e)));
+        assert_eq!(copy.amounts(), (0, 0));
         assert_eq!(start.elapsed(), DEFAULT_IDLE_TIMEOUT + CLOSE_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stuck_shutdown_after_eof_is_bounded() {
+    async fn stuck_shutdown_after_eof_errors() {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, _server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
@@ -602,10 +631,71 @@ mod tests {
 
         client.write_all(b"hi").await.unwrap();
         client.shutdown().await.unwrap();
+        let mut copy = driver(&mut a, &mut b);
+        let err = (&mut copy).await.unwrap_err();
+        assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
+            if is_timed_out(e)));
+        assert_eq!(copy.amounts(), (2, 0));
+        // a close after EOF is bounded by idle, then the forced close
+        assert_eq!(start.elapsed(), DEFAULT_IDLE_TIMEOUT + CLOSE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_shutdown_on_left_is_left_closed() {
+        let (a, mut client) = duplex(16 * 1024);
+        let mut a = Faulty::new(a);
+        a.stuck_shutdown = true;
+        let (mut b, mut server) = duplex(16 * 1024);
+
+        server.write_all(b"hi").await.unwrap();
+        server.shutdown().await.unwrap();
+        let peer = tokio::spawn(async move {
+            let mut buf = [0u8; 2];
+            client.read_exact(&mut buf).await.unwrap();
+            (client, server)
+        });
+        let mut copy = driver(&mut a, &mut b);
+        let err = (&mut copy).await.unwrap_err();
+        assert!(matches!(err, CopyBidirectionalError::LeftClosed(ref e)
+            if is_timed_out(e)));
+        assert_eq!(copy.amounts(), (0, 2));
+        drop(peer.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_close_after_eof_completes() {
+        let (mut client, mut a) = duplex(16 * 1024);
+        let (b, mut server) = duplex(16 * 1024);
+        let mut b = Faulty::new(b);
+        let slow = Duration::from_secs(300);
+        b.slow_shutdown = Some(Box::pin(tokio::time::sleep(slow)));
+        let start = Instant::now();
+
+        client.write_all(b"hi").await.unwrap();
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
         let res = driver(&mut a, &mut b).await.unwrap();
         assert_eq!(res, (2, 0));
-        // close bound on a -> b, then the grace for b -> a
-        assert_eq!(start.elapsed(), CLOSE_TIMEOUT + Duration::from_secs(10));
+        assert_eq!(start.elapsed(), slow);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_close_error_is_reported() {
+        let (mut client, mut a) = duplex(16 * 1024);
+        let (b, mut server) = duplex(16 * 1024);
+        let mut b = Faulty::new(b);
+        b.slow_shutdown =
+            Some(Box::pin(tokio::time::sleep(Duration::from_secs(300))));
+        b.shutdown_err = true;
+
+        client.write_all(b"hi").await.unwrap();
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut copy = driver(&mut a, &mut b);
+        let err = (&mut copy).await.unwrap_err();
+        assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
+            if e.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(copy.amounts(), (2, 0));
     }
 
     #[tokio::test(start_paused = true)]
