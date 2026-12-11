@@ -13,6 +13,10 @@ use crate::{proxy::AnyStream, session::SocksAddr};
 const VLESS_VERSION: u8 = 0;
 const VLESS_COMMAND_TCP: u8 = 1;
 const VLESS_COMMAND_UDP: u8 = 2;
+/// Most payload bytes sent along with the request header.
+const MAX_COALESCED_PAYLOAD: usize = 16 * 1024;
+/// Longest flow that fits the single-byte varint in `build_addon_bytes`.
+const MAX_FLOW_LEN: usize = 0x7f;
 
 /// Write side of the VLESS handshake.
 ///
@@ -71,6 +75,13 @@ impl VlessStream {
         let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID format")
         })?;
+
+        if flow.as_ref().is_some_and(|f| f.len() > MAX_FLOW_LEN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VLESS flow is too long",
+            ));
+        }
 
         debug!("VLESS stream created for destination: {}", destination);
 
@@ -262,17 +273,21 @@ impl AsyncWrite for VlessStream {
                     };
                 }
                 WriteState::Sending { header, pos } => {
-                    // Coalesce the unsent header with *this call's* payload
-                    // so the request and first data usually leave together.
-                    let remaining = header.len() - *pos;
-                    let mut chunk = BytesMut::with_capacity(remaining + buf.len());
-                    chunk.put_slice(&header[*pos..]);
-                    chunk.put_slice(buf);
+                    // Coalesce the unsent header with a bounded prefix of
+                    // *this call's* payload, appended in place and cut off
+                    // again so it is never retained.
+                    let header_len = header.len();
+                    let remaining = header_len - *pos;
+                    header.extend_from_slice(
+                        &buf[..buf.len().min(MAX_COALESCED_PAYLOAD)],
+                    );
+                    let res =
+                        Pin::new(&mut this.inner).poll_write(cx, &header[*pos..]);
+                    header.truncate(header_len);
 
-                    let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &chunk))
-                        .inspect_err(|e| {
-                            error!("Failed to send VLESS handshake: {}", e)
-                        })?;
+                    let n = ready!(res).inspect_err(|e| {
+                        error!("Failed to send VLESS handshake: {}", e)
+                    })?;
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                     }
@@ -439,6 +454,40 @@ mod tests {
         });
         s.write_all(b"hello").await.unwrap();
         reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_large_first_write_coalesces_bounded_prefix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut s =
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
+                .unwrap();
+        let header = s.build_handshake_header();
+        let payload = vec![7u8; 256 * 1024];
+
+        let n = s.write(&payload).await.unwrap();
+        assert_eq!(n, MAX_COALESCED_PAYLOAD);
+        assert!(matches!(s.write_state, WriteState::Open));
+
+        let mut got = vec![0u8; header.len() + n];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..header.len()], &header[..]);
+        assert!(got[header.len()..].iter().all(|&b| b == 7));
+    }
+
+    #[test]
+    fn test_overlong_flow_is_rejected() {
+        let err = VlessStream::new(
+            dummy_stream(),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            Some("x".repeat(MAX_FLOW_LEN + 1)),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
