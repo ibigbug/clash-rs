@@ -1398,24 +1398,26 @@ async fn test_update_proxy_selector() {
 
     // "test 🌏" URL-encoded is "test%20%F0%9F%8C%8F"
     let url = format!("http://127.0.0.1:{}/proxies/test%20%F0%9F%8C%8F", api_port);
-    let body = r#"{"name": "url-test"}"#.to_string();
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        // metacubexd sends this body as text/plain.
-        .header(hyper::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-        .method(http::method::Method::PUT)
-        .body(body)
-        .expect("Failed to build request");
+    // metacubexd sends this body as text/plain.
+    for content_type in ["application/json", "text/plain;charset=UTF-8"] {
+        let body = r#"{"name": "url-test"}"#.to_string();
+        let req = hyper::Request::builder()
+            .uri(&url)
+            .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+            .header(hyper::header::CONTENT_TYPE, content_type)
+            .method(http::method::Method::PUT)
+            .body(body)
+            .expect("Failed to build request");
 
-    let response = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to send request");
-    assert_eq!(
-        response.status(),
-        http::StatusCode::ACCEPTED,
-        "PUT /proxies/test 🌏 should return 202"
-    );
+        let response = send_http_request::<String>(url.parse().unwrap(), req)
+            .await
+            .expect("Failed to send request");
+        assert_eq!(
+            response.status(),
+            http::StatusCode::ACCEPTED,
+            "PUT /proxies/test 🌏 with {content_type} should return 202"
+        );
+    }
 }
 
 /// Helper to start the standard client clash instance.

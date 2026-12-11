@@ -19,7 +19,7 @@ pub async fn serve_tcp(
 ) -> Result<(), crate::Error> {
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let is_loopback = local_addr.ip().to_canonical().is_loopback();
+    let is_loopback = local_addr.ip().is_loopback();
     info!("API server is listening on TCP address {}", local_addr);
     // TCP related security checks
     if !is_loopback && auth_secret.is_empty() {
