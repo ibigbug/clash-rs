@@ -12,8 +12,9 @@ pub use logs::LogBuffer;
 pub use tools::ClashMcp;
 
 use std::{
-    path::Path,
-    sync::{Arc, RwLock},
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, RwLock, Weak},
 };
 
 use axum::{
@@ -36,7 +37,7 @@ use crate::RuntimeComponents;
 const STATE_FILE: &str = "mcp.yaml";
 
 pub struct McpShared {
-    store: store::Store,
+    store: Arc<store::Store>,
     pending: oauth::Pending,
     secret: Option<String>,
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
@@ -47,14 +48,29 @@ impl McpShared {
         cwd: &str,
         secret: Option<String>,
         components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            store: store::Store::load(&Path::new(cwd).join(STATE_FILE)),
+    ) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
             pending: Default::default(),
             secret: secret.filter(|s| !s.is_empty()),
             components,
-        })
+        }))
     }
+}
+
+/// One store per state file, so a controller reload never has two copies of
+/// the grants racing each other.
+fn shared_store(path: &Path) -> std::io::Result<Arc<store::Store>> {
+    static STORES: LazyLock<Mutex<HashMap<PathBuf, Weak<store::Store>>>> =
+        LazyLock::new(Default::default);
+    let mut stores = STORES.lock().unwrap();
+    stores.retain(|_, w| w.strong_count() > 0);
+    if let Some(store) = stores.get(path).and_then(Weak::upgrade) {
+        return Ok(store);
+    }
+    let store = Arc::new(store::Store::load(path)?);
+    stores.insert(path.to_owned(), Arc::downgrade(&store));
+    Ok(store)
 }
 
 fn mcp_service(
@@ -111,6 +127,7 @@ fn router(
         .route("/oauth/token", axum::routing::post(oauth::token))
         .with_state(shared)
         .nest("/mcp", mcp)
+        .layer(middleware::from_fn(oauth::require_loopback_host))
 }
 
 pub async fn serve(
@@ -200,9 +217,12 @@ async fn revoke_client(
     State(shared): State<Arc<McpShared>>,
     UrlPath(id): UrlPath<String>,
 ) -> impl IntoResponse {
-    if shared.store.revoke(&id) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    match shared.store.revoke(&id) {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::error!("revoked MCP client {id} in memory only: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }

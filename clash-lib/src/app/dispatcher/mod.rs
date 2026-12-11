@@ -1,4 +1,6 @@
 mod dispatcher_impl;
+#[cfg(feature = "mcp")]
+pub(crate) use dispatcher_impl::reverse_lookup;
 mod statistics_manager;
 mod tracked;
 

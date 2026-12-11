@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     RuntimeComponents,
-    app::{api::handlers::utils::group_url_test, dispatcher::DialFailure},
+    app::dispatcher::DialFailure,
     config::def::RunMode,
     session::{Network, Session, SocksAddr, Type},
 };
@@ -424,15 +424,14 @@ impl ClashMcp {
             .ok_or_else(|| invalid(format!("no proxy named {}", args.name)))?;
         let url = args.url.as_deref().unwrap_or(DEFAULT_TEST_URL);
         let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(5000));
-        let res = if proxy.try_as_group_handler().is_some() {
-            group_url_test(&om, proxy, url, timeout).await
-        } else {
-            om.url_test(&vec![proxy], url, timeout, true)
-                .await
-                .into_iter()
-                .next()
-                .expect("one result per proxy")
-        };
+        // A plain test: unlike the REST group delay it never forces a
+        // url-test group to switch.
+        let res = om
+            .url_test(&vec![proxy], url, timeout, true)
+            .await
+            .into_iter()
+            .next()
+            .expect("one result per proxy");
         match res {
             Ok((delay, overall)) => ok(json!({
                 "name": args.name,
@@ -475,11 +474,17 @@ impl ClashMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
         let port = args.port.unwrap_or(443);
-        let destination = match args.host.parse::<IpAddr>() {
+        let mut destination = match args.host.parse::<IpAddr>() {
             Ok(ip) => SocksAddr::from((ip, port)),
             Err(_) => SocksAddr::try_from((args.host.clone(), port))
                 .map_err(|e| invalid(e.to_string()))?,
         };
+        if let Some(real) =
+            crate::app::dispatcher::reverse_lookup(&c.dns_resolver, &destination)
+                .await
+        {
+            destination = real;
+        }
         let network = match args.network.as_deref() {
             None | Some("tcp") => Network::Tcp,
             Some("udp") => Network::Udp,

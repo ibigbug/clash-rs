@@ -22,8 +22,8 @@ use tracing::warn;
 use super::{
     McpShared,
     store::{
-        ALL_SCOPES, Claims, Grant, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, TokenKind,
-        now, random_token,
+        ALL_SCOPES, Claims, Grant, Rotation, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE,
+        TokenKind, now, random_token,
     },
 };
 use crate::common::http::{DEFAULT_USER_AGENT, new_http_client};
@@ -169,15 +169,23 @@ pub async fn authorization_server(headers: HeaderMap) -> Response {
     .into_response()
 }
 
-fn www_authenticate(base: &str, error: Option<&str>) -> HeaderValue {
+fn www_authenticate(base: &str, scope: &str, error: Option<&str>) -> HeaderValue {
     let mut v = format!(
         "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/\
-         mcp\", scope=\"{ALL_SCOPES}\""
+         mcp\", scope=\"{scope}\""
     );
     if let Some(e) = error {
         v.push_str(&format!(", error=\"{e}\""));
     }
     HeaderValue::from_str(&v).expect("ascii header")
+}
+
+/// Every route on the agent listener answers only to loopback Host names.
+pub async fn require_loopback_host(req: Request, next: Next) -> Response {
+    if base_url(req.headers()).is_none() {
+        return bad_host();
+    }
+    next.run(req).await
 }
 
 /// Bearer check for `/mcp`, with step-up for write tools.
@@ -191,8 +199,10 @@ pub async fn require_token(
     };
     let unauthorized = |error: Option<&str>| {
         let mut res = StatusCode::UNAUTHORIZED.into_response();
-        res.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, www_authenticate(&base, error));
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            www_authenticate(&base, SCOPE_READ, error),
+        );
         res
     };
     let Some(token) = req
@@ -218,11 +228,12 @@ pub async fn require_token(
     let needed = (header(req.headers(), "mcp-method") == Some("tools/call"))
         .then(|| header(req.headers(), "mcp-name").and_then(required_scope))
         .flatten();
-    if needed.is_some_and(|scope| !auth.has(scope)) {
+    if let Some(scope) = needed.filter(|scope| !auth.has(scope)) {
+        let wanted = format!("{} {scope}", auth.scope);
         let mut res = StatusCode::FORBIDDEN.into_response();
         res.headers_mut().insert(
             header::WWW_AUTHENTICATE,
-            www_authenticate(&base, Some("insufficient_scope")),
+            www_authenticate(&base, &wanted, Some("insufficient_scope")),
         );
         return res;
     }
@@ -273,6 +284,12 @@ pub async fn authorize_get(
     };
     if q.code_challenge_method.as_deref() != Some("S256") {
         return error_page("code_challenge_method must be S256");
+    }
+    if !(challenge.len() == 43 && is_pkce_chars(&challenge)) {
+        return error_page("invalid code_challenge");
+    }
+    if !redirect_transport_ok(&redirect_uri) {
+        return error_page("redirect_uri must be https or a loopback http URL");
     }
     let resource = resource_of(&base);
     if q.resource.as_deref().is_some_and(|r| r != resource) {
@@ -405,6 +422,15 @@ pub struct TokenForm {
     resource: Option<String>,
 }
 
+fn server_error(e: std::io::Error) -> Response {
+    tracing::error!("failed to save MCP grant: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "server_error" })),
+    )
+        .into_response()
+}
+
 fn token_error(error: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
 }
@@ -422,11 +448,18 @@ pub async fn token(
             else {
                 return token_error("invalid_grant");
             };
-            let verifier = f.code_verifier.unwrap_or_default();
+            let Some(verifier) = f
+                .code_verifier
+                .filter(|v| (43..=128).contains(&v.len()) && is_pkce_chars(v))
+            else {
+                return token_error("invalid_grant");
+            };
             let challenge =
                 URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
             if f.client_id.as_deref() != Some(code.client.client_id.as_str())
-                || f.redirect_uri.as_deref() != Some(code.redirect_uri.as_str())
+                || f.redirect_uri
+                    .as_deref()
+                    .is_some_and(|r| r != code.redirect_uri)
                 || challenge != code.code_challenge
                 || f.resource.as_deref().is_some_and(|r| r != code.resource)
             {
@@ -440,7 +473,10 @@ pub async fn token(
                 created_at: now(),
                 last_used: None,
             };
-            let gid = shared.store.insert_grant(grant.clone());
+            let gid = match shared.store.insert_grant(grant.clone()) {
+                Ok(gid) => gid,
+                Err(e) => return server_error(e),
+            };
             (gid, grant, code.resource)
         }
         "refresh_token" => {
@@ -450,12 +486,18 @@ pub async fn token(
             else {
                 return token_error("invalid_grant");
             };
-            let Some(grant) = shared.store.rotate(&rt.gid, rt.generation) else {
-                return token_error("invalid_grant");
-            };
-            if f.client_id.as_deref().is_some_and(|c| c != grant.client_id) {
-                return token_error("invalid_grant");
+            if f.resource.as_deref().is_some_and(|r| r != rt.aud) {
+                return token_error("invalid_target");
             }
+            let grant = match shared.store.rotate(
+                &rt.gid,
+                rt.generation,
+                f.client_id.as_deref(),
+            ) {
+                Ok(Rotation::Rotated(grant)) => grant,
+                Ok(Rotation::Rejected) => return token_error("invalid_grant"),
+                Err(e) => return server_error(e),
+            };
             (rt.gid, grant, rt.aud)
         }
         _ => return token_error("unsupported_grant_type"),
@@ -501,21 +543,27 @@ async fn fetch_client(
         .header(header::ACCEPT, "application/json")
         .body(Empty::<bytes::Bytes>::new())
         .map_err(|e| e.to_string())?;
-    let res = tokio::time::timeout(Duration::from_secs(10), client.request(req))
-        .await
-        .map_err(|_| "timed out fetching client metadata".to_owned())?
-        .map_err(|e| format!("failed to fetch client metadata: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("client metadata returned {}", res.status()));
-    }
-    let mut body = Vec::new();
-    let mut stream = BodyDataStream::new(res.into_body());
-    while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-        if body.len() > CIMD_MAX_BYTES {
-            return Err("client metadata too large".into());
+    let fetch = async {
+        let res = client
+            .request(req)
+            .await
+            .map_err(|e| format!("failed to fetch client metadata: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("client metadata returned {}", res.status()));
         }
-    }
+        let mut body = Vec::new();
+        let mut stream = BodyDataStream::new(res.into_body());
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+            if body.len() > CIMD_MAX_BYTES {
+                return Err("client metadata too large".to_owned());
+            }
+        }
+        Ok(body)
+    };
+    let body = tokio::time::timeout(Duration::from_secs(10), fetch)
+        .await
+        .map_err(|_| "timed out fetching client metadata".to_owned())??;
 
     #[derive(Deserialize)]
     struct Doc {
@@ -542,6 +590,21 @@ async fn fetch_client(
         client_id: doc.client_id,
         name: doc.client_name.unwrap_or_else(|| host.clone()),
         host,
+    })
+}
+
+/// RFC 7636 unreserved characters.
+fn is_pkce_chars(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// Codes may only travel over https, or plain http to this machine.
+fn redirect_transport_ok(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|u| match u.scheme() {
+        "https" => true,
+        "http" => u.host_str().is_some_and(is_loopback_host),
+        _ => false,
     })
 }
 
@@ -671,6 +734,16 @@ mod tests {
         };
         assert!(!read.has(SCOPE_WRITE));
         assert!(McpAuth::controller().has(SCOPE_ADMIN));
+    }
+
+    #[test]
+    fn pkce_and_redirect_transport() {
+        assert!(is_pkce_chars("abc-._~XYZ019"));
+        assert!(!is_pkce_chars("a+b/c="));
+        assert!(redirect_transport_ok("https://app.example/cb"));
+        assert!(redirect_transport_ok("http://127.0.0.1:5000/cb"));
+        assert!(!redirect_transport_ok("http://app.example/cb"));
+        assert!(!redirect_transport_ok("myapp://cb"));
     }
 
     #[test]

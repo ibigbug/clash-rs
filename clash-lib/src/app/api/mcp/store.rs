@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tracing::{error, warn};
+use tracing::warn;
 
 pub const SCOPE_READ: &str = "clash:read";
 pub const SCOPE_WRITE: &str = "clash:write";
@@ -27,7 +27,7 @@ pub struct Grant {
     pub last_used: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct State {
     key: String,
     #[serde(default)]
@@ -67,53 +67,70 @@ pub fn random_token(len: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+/// Result of a refresh-token rotation.
+pub enum Rotation {
+    Rotated(Grant),
+    /// Unknown grant, wrong client, or a replayed token (grant revoked).
+    Rejected,
+}
+
 impl Store {
-    pub fn load(path: &Path) -> Self {
-        let mut state: State = std::fs::read_to_string(path)
+    /// Creates the state file only when it is missing; never replaces an
+    /// unreadable one.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let invalid =
+            |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+        let (state, fresh) = match std::fs::read_to_string(path) {
+            Ok(s) => {
+                let state: State = serde_yaml::from_str(&s)
+                    .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+                (state, false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                State {
+                    key: random_token(32),
+                    grants: HashMap::new(),
+                },
+                true,
+            ),
+            Err(e) => return Err(e),
+        };
+        let key = URL_SAFE_NO_PAD
+            .decode(&state.key)
             .ok()
-            .and_then(|s| {
-                serde_yaml::from_str(&s)
-                    .inspect_err(|e| warn!("invalid MCP state file: {e}"))
-                    .ok()
-            })
-            .unwrap_or_default();
-        let mut key = URL_SAFE_NO_PAD.decode(&state.key).unwrap_or_default();
-        let fresh = key.len() < 32;
-        if fresh {
-            state.key = random_token(32);
-            key = URL_SAFE_NO_PAD.decode(&state.key).expect("valid base64");
-        }
+            .filter(|k| k.len() >= 32)
+            .ok_or_else(|| invalid(format!("{}: invalid key", path.display())))?;
         let store = Self {
             path: path.to_owned(),
             key,
             state: Mutex::new(state),
         };
         if fresh {
-            store.save(&store.state.lock().unwrap());
+            store.save(&store.state.lock().unwrap())?;
         }
-        store
+        Ok(store)
     }
 
-    fn save(&self, state: &State) {
-        let s = match serde_yaml::to_string(state) {
-            Ok(s) => s,
-            Err(e) => return error!("failed to serialize MCP state: {e}"),
-        };
-        let tmp = self.path.with_extension("tmp");
-        let res = std::fs::write(&tmp, s).and_then(|_| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(
-                    &tmp,
-                    std::fs::Permissions::from_mode(0o600),
-                )?;
-            }
-            std::fs::rename(&tmp, &self.path)
-        });
-        if let Err(e) = res {
-            error!("failed to write MCP state {}: {e}", self.path.display());
-        }
+    /// Writes through a fresh 0600 temp file, then renames it into place.
+    fn save(&self, state: &State) -> std::io::Result<()> {
+        use std::io::Write;
+        let s = serde_yaml::to_string(state).map_err(std::io::Error::other)?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(s.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Applies `f` to a copy and publishes it only once it is on disk.
+    fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> std::io::Result<R> {
+        let mut st = self.state.lock().unwrap();
+        let mut next = st.clone();
+        let r = f(&mut next);
+        self.save(&next)?;
+        *st = next;
+        Ok(r)
     }
 
     pub fn grants(&self) -> HashMap<String, Grant> {
@@ -124,37 +141,53 @@ impl Store {
         self.state.lock().unwrap().grants.get(gid).cloned()
     }
 
-    pub fn insert_grant(&self, grant: Grant) -> String {
+    pub fn insert_grant(&self, grant: Grant) -> std::io::Result<String> {
         let gid = random_token(12);
-        let mut st = self.state.lock().unwrap();
-        st.grants.insert(gid.clone(), grant);
-        self.save(&st);
-        gid
+        self.update(|st| {
+            st.grants.insert(gid.clone(), grant);
+        })?;
+        Ok(gid)
     }
 
-    pub fn revoke(&self, gid: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
-        let removed = st.grants.remove(gid).is_some();
-        if removed {
-            self.save(&st);
+    /// Revokes in memory even if the disk write fails, then reports it.
+    pub fn revoke(&self, gid: &str) -> std::io::Result<bool> {
+        let res = self.update(|st| st.grants.remove(gid).is_some());
+        if res.is_err() {
+            self.state.lock().unwrap().grants.remove(gid);
         }
-        removed
+        res
     }
 
     /// Rotates a refresh token. A stale generation revokes the whole grant.
-    pub fn rotate(&self, gid: &str, generation: u64) -> Option<Grant> {
-        let mut st = self.state.lock().unwrap();
-        let grant = st.grants.get_mut(gid)?;
-        if grant.generation != generation {
-            warn!("MCP refresh token reused, revoking grant {gid}");
-            st.grants.remove(gid);
-            self.save(&st);
-            return None;
+    pub fn rotate(
+        &self,
+        gid: &str,
+        generation: u64,
+        client_id: Option<&str>,
+    ) -> std::io::Result<Rotation> {
+        {
+            let st = self.state.lock().unwrap();
+            match st.grants.get(gid) {
+                None => return Ok(Rotation::Rejected),
+                Some(g) if client_id.is_some_and(|c| c != g.client_id) => {
+                    return Ok(Rotation::Rejected);
+                }
+                Some(g) if g.generation != generation => {
+                    drop(st);
+                    warn!("MCP refresh token reused, revoking grant {gid}");
+                    self.revoke(gid)?;
+                    return Ok(Rotation::Rejected);
+                }
+                Some(_) => {}
+            }
         }
-        grant.generation += 1;
-        let grant = grant.clone();
-        self.save(&st);
-        Some(grant)
+        self.update(|st| match st.grants.get_mut(gid) {
+            Some(g) if g.generation == generation => {
+                g.generation += 1;
+                Rotation::Rotated(g.clone())
+            }
+            _ => Rotation::Rejected,
+        })
     }
 
     pub fn touch(&self, gid: &str) {
@@ -206,7 +239,7 @@ mod tests {
     #[test]
     fn token_roundtrip_and_tamper() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::load(&dir.path().join("mcp.yaml"));
+        let store = Store::load(&dir.path().join("mcp.yaml")).unwrap();
         let tok = store.sign(&claims(TokenKind::Access, now() + 60));
         assert!(store.verify(&tok, TokenKind::Access).is_some());
         assert!(store.verify(&tok, TokenKind::Refresh).is_none());
@@ -221,22 +254,45 @@ mod tests {
     fn key_and_grants_persist_and_reuse_revokes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.yaml");
-        let store = Store::load(&path);
-        let gid = store.insert_grant(Grant {
-            client_id: "https://example.com/client.json".into(),
-            client_name: "Example".into(),
-            scope: SCOPE_READ.into(),
-            generation: 0,
-            created_at: now(),
-            last_used: None,
-        });
+        let store = Store::load(&path).unwrap();
+        let gid = store
+            .insert_grant(Grant {
+                client_id: "https://example.com/client.json".into(),
+                client_name: "Example".into(),
+                scope: SCOPE_READ.into(),
+                generation: 0,
+                created_at: now(),
+                last_used: None,
+            })
+            .unwrap();
         let tok = store.sign(&claims(TokenKind::Access, now() + 60));
 
-        let reloaded = Store::load(&path);
+        let reloaded = Store::load(&path).unwrap();
         assert!(reloaded.verify(&tok, TokenKind::Access).is_some());
-        assert!(reloaded.rotate(&gid, 0).is_some());
+        let rotated = |r| matches!(r, Ok(Rotation::Rotated(_)));
+        // A wrong client changes nothing.
+        assert!(!rotated(reloaded.rotate(&gid, 0, Some("https://other/x"))));
+        assert!(rotated(reloaded.rotate(&gid, 0, None)));
         // Replaying generation 0 revokes the grant.
-        assert!(reloaded.rotate(&gid, 0).is_none());
+        assert!(!rotated(reloaded.rotate(&gid, 0, None)));
         assert!(reloaded.grant(&gid).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn invalid_state_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.yaml");
+        std::fs::write(&path, "port: 7890\nrules: []\n").unwrap();
+        assert!(Store::load(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "port: 7890\nrules: []\n"
+        );
     }
 }

@@ -697,7 +697,7 @@ async fn relay_udp_session<W, R>(
     });
 }
 
-async fn reverse_lookup(
+pub(crate) async fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
 ) -> Option<SocksAddr> {

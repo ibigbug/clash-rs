@@ -131,13 +131,20 @@ impl Runner for ApiRunner {
         });
         let cancellation_token = self.cancellation_token.clone();
         #[cfg(feature = "mcp")]
-        let mcp = controller_cfg.mcp_listen.clone().map(|addr| {
-            let shared = super::mcp::McpShared::new(
+        let mcp = controller_cfg.mcp_listen.clone().and_then(|addr| {
+            match super::mcp::McpShared::new(
                 &cwd,
                 controller_cfg.secret.clone(),
                 components.clone(),
-            );
-            (addr, shared)
+            ) {
+                Ok(shared) => Some((addr, shared)),
+                Err(e) => {
+                    error!(
+                        "MCP agent listener disabled, cannot open its state: {e}"
+                    );
+                    None
+                }
+            }
         });
         #[cfg(not(feature = "mcp"))]
         if controller_cfg.mcp_listen.is_some() {
