@@ -37,17 +37,27 @@ use crate::{
     session::Session,
 };
 
-/// Compiles the plugins a configuration declares. Runs on a blocking thread:
-/// compiling a large component takes seconds.
+/// Compiles the plugins a configuration declares. Compiling a large component
+/// takes seconds, so other tasks move off this worker meanwhile.
 pub async fn load(
     defs: &HashMap<String, PluginDef>,
     cwd: &Path,
 ) -> Result<Plugins, Error> {
-    let defs = defs.clone();
-    let cwd = cwd.to_owned();
-    tokio::task::spawn_blocking(move || load_blocking(&defs, &cwd))
-        .await
-        .map_err(|e| Error::InvalidConfig(format!("loading plugins: {e}")))?
+    // block_in_place, not spawn_blocking: compiling on a pool thread left
+    // ~40 MiB more resident for a Python plugin, even after malloc_trim.
+    let plugins = match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| load_blocking(defs, cwd))
+        }
+        _ => load_blocking(defs, cwd),
+    }?;
+    // Compiling a large component (e.g. a Python one) leaves hundreds of MB
+    // of freed heap that glibc keeps otherwise.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !plugins.by_type.is_empty() {
+        unsafe { libc::malloc_trim(0) };
+    }
+    Ok(plugins)
 }
 
 fn load_blocking(
@@ -67,12 +77,6 @@ fn load_blocking(
         })?;
         info!("loaded plugin `{name}` from {}", path.display());
         by_type.insert(name.clone(), Arc::new(plugin));
-    }
-    // Compiling a large component (e.g. a Python one) leaves hundreds of MB
-    // of freed heap that glibc keeps otherwise.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if !by_type.is_empty() {
-        unsafe { libc::malloc_trim(0) };
     }
     Ok(Plugins {
         by_type: Arc::new(by_type),
