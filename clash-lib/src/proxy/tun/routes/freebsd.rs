@@ -140,14 +140,17 @@ fn format_hop((ip, scope): NextHop) -> String {
 fn parse_hop(s: &str) -> Option<NextHop> {
     let s = s.trim();
     let (ip, zone) = s.split_once('%').map_or((s, None), |(ip, z)| (ip, Some(z)));
-    let scope = match zone {
-        None => 0,
-        Some(z) => match interface_index(z) {
-            0 => z.parse().ok().filter(|&i| i != 0)?,
+    let ip: IpAddr = ip.parse().ok()?;
+    let link_local = matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local());
+    let scope = match (link_local, zone) {
+        (false, None) => 0,
+        (true, Some(z)) => match interface_index(z) {
+            0 => u32::from(z.parse::<u16>().ok().filter(|&i| i != 0)?),
             index => index,
         },
+        _ => return None,
     };
-    Some((ip.parse().ok()?, scope))
+    Some((ip, scope))
 }
 
 fn interface_name(index: u32) -> Option<String> {
@@ -664,11 +667,12 @@ struct Bypass {
     v6: Option<(NextHop, u32)>,
 }
 
-/// FreeBSD has at most 65535 FIBs; checked before changing any route.
+/// The bypass FIB: not FIB 0, the host's own, and net.fibs is at most 65535.
+/// Checked before changing any route.
 pub fn check_route_table(cfg: &TunConfig) -> io::Result<()> {
-    if cfg.route_table >= 65535 {
+    if !(1..65535).contains(&cfg.route_table) {
         return Err(new_io_error(format!(
-            "route-table {} is not a FreeBSD FIB (0-65534)",
+            "route-table {} is not a FreeBSD bypass FIB (1-65534)",
             cfg.route_table
         )));
     }
@@ -906,6 +910,23 @@ mod tests {
         // Again: it exists.
         ensure_tun_device("tun91").unwrap();
         sh("ifconfig tun91 destroy");
+        // No cloner by that name, with if_tuntap loaded.
+        assert!(ensure_tun_device("clashnope0").is_err());
+    }
+
+    #[test]
+    fn parses_saved_next_hops() {
+        let lo = interface_index("lo0");
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(parse_hop("192.0.2.1"), Some((ip("192.0.2.1"), 0)));
+        assert_eq!(parse_hop("fe80::1%lo0"), Some((ip("fe80::1"), lo)));
+        assert_eq!(parse_hop("fe80::1%7"), Some((ip("fe80::1"), 7)));
+        assert_eq!(format_hop((ip("fe80::1"), lo)), "fe80::1%lo0");
+        // A link-local address needs its interface, and only it has one.
+        assert_eq!(parse_hop("fe80::1"), None);
+        assert_eq!(parse_hop("fe80::1%nosuch0"), None);
+        assert_eq!(parse_hop("fe80::1%65536"), None);
+        assert_eq!(parse_hop("192.0.2.1%lo0"), None);
     }
 
     #[test]
