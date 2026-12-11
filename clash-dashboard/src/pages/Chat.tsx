@@ -10,7 +10,7 @@ import {
   type ChatConfig, type ChatHooks, type Provider, type TurnEnd,
 } from '../lib/chat/common';
 import { runAnthropicTurn, withUserText, type AnthropicMessage } from '../lib/chat/anthropic';
-import { runOpenAITurn, type OpenAIMessage } from '../lib/chat/openai';
+import { runOpenAITurn, withOpenAIUserText, type OpenAIMessage } from '../lib/chat/openai';
 import { ChatSettings } from '../components/ChatSettings';
 import { getApiUrl, getSecret } from '../lib/settings';
 import { useI18n, type MessageKey } from '../i18n';
@@ -203,7 +203,7 @@ export function Chat() {
     const before = [...session[provider]];
     const history = provider === 'anthropic'
       ? (session.anthropic = withUserText(session.anthropic, text))
-      : (session.openai = [...session.openai, { role: 'user', content: text }]);
+      : (session.openai = withOpenAIUserText(session.openai, text));
     const started = history.length;
     const rollback = () => {
       if (current() && history.length === started) {

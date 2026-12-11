@@ -121,6 +121,12 @@ async function complete(
   return { text, calls: calls.filter(Boolean), finish };
 }
 
+/** Appends a user message, closing a turn that stopped after tool results. */
+export function withOpenAIUserText(history: OpenAIMessage[], text: string): OpenAIMessage[] {
+  const close: OpenAIMessage[] = history.at(-1)?.role === 'tool' ? [{ role: 'assistant', content: '(stopped)' }] : [];
+  return [...history, ...close, { role: 'user', content: text }];
+}
+
 /**
  * Runs one user turn against an OpenAI-compatible Chat Completions endpoint,
  * executing MCP tool calls until the model stops. `history` is updated in
@@ -157,8 +163,9 @@ export async function runOpenAITurn(opts: {
       while (!c.id || used.has(c.id)) c.id = `call_local_${Date.now().toString(36)}_${seq++}`;
       used.add(c.id);
     }
+    // A filtered reply is never acted on; any partial tool calls are dropped.
+    if (reply.finish === 'content_filter') return 'refusal';
     if (reply.calls.length === 0) {
-      if (reply.finish === 'content_filter') return 'refusal';
       history.push({ role: 'assistant', content: reply.text });
       return 'done';
     }
