@@ -1,8 +1,7 @@
 mod cipher;
 mod client;
-mod header;
-// pub mod http;
 mod datagram;
+mod header;
 mod kdf;
 mod stream;
 mod user;
