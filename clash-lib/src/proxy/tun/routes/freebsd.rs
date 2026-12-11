@@ -270,16 +270,17 @@ fn route_request(
     let mut buf = vec![0u8; 4096];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let mut pfd = libc::pollfd {
             fd: fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: `pfd` is one live pollfd.
-        let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as c_int) };
-        if ready == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        let ready =
+            unsafe { libc::poll(&mut pfd, 1, left.as_millis().max(1) as c_int) };
         if ready < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -287,10 +288,32 @@ fn route_request(
             }
             return Err(e);
         }
+        if ready == 0 {
+            continue;
+        }
         // SAFETY: `buf` is a live buffer of the length passed.
-        let n = retry_interrupted(|| unsafe {
-            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-        })?;
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(e);
+        }
+        let n = n as usize;
+        if Instant::now() > deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
