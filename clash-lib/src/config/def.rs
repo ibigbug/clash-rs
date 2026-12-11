@@ -9,6 +9,7 @@ use crate::{
     common::http::HttpHeaders,
 };
 use educe::Educe;
+use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_yaml::Value;
 use std::{collections::HashMap, fmt::Display, path::PathBuf, str::FromStr};
@@ -23,6 +24,7 @@ use super::{
             OutboundGroupProtocol, OutboundProxyProtocol, OutboundProxyProviderDef,
         },
     },
+    utils::OneOrMany,
 };
 
 fn default_tun_device_id() -> String {
@@ -476,13 +478,14 @@ pub struct Config {
     #[serde(rename = "rules")]
     /// Rule settings
     pub rule: Option<Vec<String>>,
-    /// Hosts
-    pub hosts: HashMap<String, String>,
+    /// Hosts. Each name maps to an IP address or a list of them.
+    pub hosts: HashMap<String, OneOrMany>,
     /// Country database path relative to the $CWD
     pub mmdb: Option<String>,
     /// Country database download url
     pub mmdb_download_url: Option<String>,
-    /// Optional ASN database path relative to the working dir
+    /// Optional ASN database path relative to the working dir. `IP-ASN` rules
+    /// never match without it.
     pub asn_mmdb: Option<String>,
     /// Optional ASN database download url
     pub asn_mmdb_download_url: Option<String>,
@@ -822,7 +825,8 @@ pub struct DNS {
     /// TUN takes its IPv6 address from this range unless `gateway-v6` is set,
     /// except on macOS, where `gateway-v6` has to be set.
     pub fake_ip_range6: String,
-    /// Fake IP addresses filter
+    /// Domains that get their real address. `rule-set:name` refers to a rule
+    /// provider.
     pub fake_ip_filter: Vec<String>,
     /// Default nameservers, used to resolve DoH hostnames
     #[educe(Default = vec![
@@ -832,8 +836,10 @@ pub struct DNS {
     pub default_nameserver: Vec<String>,
     /// Proxy server nameservers, used to resolve proxy server hostnames
     pub proxy_server_nameserver: Vec<String>,
-    /// Lookup domains via specific nameservers
-    pub nameserver_policy: HashMap<String, String>,
+    /// Lookup domains via specific nameservers. A key may list several domains
+    /// separated by commas, or rule providers as `rule-set:a,b`. The first
+    /// matching entry applies.
+    pub nameserver_policy: IndexMap<String, OneOrMany>,
     /// Configure EDNS Client Subnet information to send with upstream queries
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     /// When true, upstream DNS queries from `nameserver`, `fallback` and

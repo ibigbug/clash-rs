@@ -172,7 +172,8 @@ pub struct DefaultTlsVerifier {
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
         Self {
-            fingerprint,
+            fingerprint: fingerprint
+                .map(|x| x.trim().replace(':', "").to_ascii_lowercase()),
             skip,
             pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
                 .build()
@@ -198,6 +199,8 @@ impl ServerCertVerifier for DefaultTlsVerifier {
                     "cert hash mismatch: found: {cert_hex}\nexcept: {fingerprint}"
                 )));
             }
+            // The pin identifies the server, which may be self-signed.
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
 
         if self.skip {
@@ -302,5 +305,34 @@ impl ServerCertVerifier for NoHostnameTlsVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_certificate_needs_no_trusted_issuer() {
+        crate::setup_default_crypto_provider();
+        let cert = rustls::pki_types::CertificateDer::from(b"self-signed".to_vec());
+        let digest = crate::common::utils::sha256(&cert);
+        let colons = digest
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let verify = |fingerprint: String| {
+            DefaultTlsVerifier::new(Some(fingerprint), false).verify_server_cert(
+                &cert,
+                &[],
+                &"example.com".try_into().unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(verify(colons).is_ok());
+        assert!(verify(crate::common::utils::encode_hex(&digest)).is_ok());
+        assert!(verify("00".repeat(32)).is_err());
     }
 }

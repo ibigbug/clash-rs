@@ -469,6 +469,9 @@ pub struct Session {
     pub country: Option<String>,
     /// ASN org name from ASN mmdb. Only for display.
     pub asn: Option<String>,
+    /// AS number from ASN mmdb, matched by `IP-ASN` rules.
+    #[serde(skip)]
+    pub asn_number: Option<u32>,
     /// Traffic statistics for intelligent proxy selection
     pub traffic_stats: Option<crate::app::remote_content_manager::TrafficStats>,
     /// Authenticated user name from SS2022 EIH (FAC user_id as string).
@@ -528,6 +531,7 @@ impl Default for Session {
             iface: None,
             country: None,
             asn: None,
+            asn_number: None,
             traffic_stats: None,
             inbound_user: None,
             process: None,
@@ -578,6 +582,7 @@ impl Clone for Session {
             iface: self.iface.as_ref().cloned(),
             country: self.country.clone(),
             asn: self.asn.clone(),
+            asn_number: self.asn_number,
             traffic_stats: self.traffic_stats.clone(),
             inbound_user: self.inbound_user.clone(),
             process: self.process.clone(),

@@ -23,7 +23,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use hyper::Uri;
 use rules::domain_regex::DomainRegex;
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 pub(crate) mod rules;
 
@@ -58,6 +58,18 @@ impl Router {
         geodata: Option<GeoDataLookup>,
         cwd: String,
     ) -> Self {
+        if asn_mmdb.is_none()
+            && rules.iter().any(|rule| match rule.kind() {
+                RuleKind::IpAsn { .. } => true,
+                RuleKind::Composite { expression, .. } => {
+                    expression.contains("IP-ASN")
+                }
+                _ => false,
+            })
+        {
+            warn!("IP-ASN rules never match because `asn-mmdb` is not set");
+        }
+
         let mut rule_provider_registry = HashMap::new();
 
         Self::load_rule_providers(
@@ -191,6 +203,8 @@ impl Router {
         if sess.asn.is_none()
             && let Some(asn_mmdb) = asn_mmdb
         {
+            let asn = asn_mmdb.lookup_asn(ip);
+            sess.asn_number = asn.as_ref().ok().and_then(|asn| asn.number);
             // try simplified mmdb first (e.g. Country.mmdb doubles as a fast
             // country-code lookup on the asn_mmdb slot)
             if let Ok(country) = asn_mmdb.lookup_country(ip) {
@@ -198,7 +212,7 @@ impl Router {
                 return;
             }
             // fall back to full ASN lookup
-            match asn_mmdb.lookup_asn(ip) {
+            match asn {
                 Ok(asn) => {
                     trace!("asn for {} is {:?}", ip, asn);
                     sess.asn = Some(asn.asn_name);
@@ -392,6 +406,11 @@ pub fn map_rule_type(
             target,
             no_resolve: options.no_resolve,
             match_src: false,
+        }),
+        RuleKind::IpAsn { asn, target } => Box::new(rules::ip_asn::IpAsn {
+            asn,
+            target,
+            no_resolve: options.no_resolve,
         }),
         RuleKind::SrcCidr { ipnet, target, .. } => Box::new(IpCidr {
             ipnet,

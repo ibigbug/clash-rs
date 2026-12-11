@@ -8,7 +8,9 @@ use crate::{
     common::{singleflight::SingleFlight, trie},
     config::def::DNSMode,
     dns::{
-        ClashResolver, Config, ResolverKind, RuleDispatch, ThreadSafeDNSClient,
+        ClashResolver, Config, ResolverKind, RuleDispatch, RuleSets,
+        ThreadSafeDNSClient,
+        config::PolicyMatcher,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::{
             DomainFilter, FallbackDomainFilter, FallbackIPFilter, GeoIPFilter,
@@ -56,9 +58,33 @@ impl ResponseCacheState {
 type LookupResult =
     Result<Vec<net::IpAddr>, Arc<dyn std::error::Error + Send + Sync>>;
 
+enum Policy {
+    /// Adjacent domain entries share a trie, so the most specific one applies.
+    Domains(trie::StringTrie<Vec<ThreadSafeDNSClient>>),
+    RuleSets(Vec<String>, Vec<ThreadSafeDNSClient>),
+}
+
+fn pick_v4(ips: &[net::IpAddr]) -> Option<net::Ipv4Addr> {
+    ips.iter()
+        .filter_map(|ip| match ip {
+            net::IpAddr::V4(ip) => Some(*ip),
+            net::IpAddr::V6(_) => None,
+        })
+        .choose(&mut rand::rng())
+}
+
+fn pick_v6(ips: &[net::IpAddr]) -> Option<net::Ipv6Addr> {
+    ips.iter()
+        .filter_map(|ip| match ip {
+            net::IpAddr::V6(ip) => Some(*ip),
+            net::IpAddr::V4(_) => None,
+        })
+        .choose(&mut rand::rng())
+}
+
 pub struct EnhancedResolver {
     ipv6: AtomicBool,
-    hosts: Option<trie::StringTrie<net::IpAddr>>,
+    hosts: Option<trie::StringTrie<Vec<net::IpAddr>>>,
     main: Vec<ThreadSafeDNSClient>,
     pending_lookups: SingleFlight<op::Query, LookupResult>,
 
@@ -67,7 +93,9 @@ pub struct EnhancedResolver {
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
     lru_cache: Option<std::sync::RwLock<ResponseCacheState>>,
-    policy: Option<trie::StringTrie<Vec<ThreadSafeDNSClient>>>,
+    /// In config order; the first match applies.
+    policy: Vec<Policy>,
+    rule_sets: RuleSets,
 
     proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
     /// Upstream proxy names must bypass fake-IP resolution.
@@ -118,7 +146,8 @@ impl EnhancedResolver {
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
-            policy: None,
+            policy: vec![],
+            rule_sets: Default::default(),
 
             proxy_resolver: None,
             proxy_server_domains: None,
@@ -181,7 +210,8 @@ impl EnhancedResolver {
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             lru_cache: None,
-            policy: None,
+            policy: vec![],
+            rule_sets: Default::default(),
 
             proxy_resolver: None,
             proxy_server_domains: None,
@@ -238,6 +268,37 @@ impl EnhancedResolver {
         } else {
             None
         };
+
+        let mut policy = Vec::new();
+        for entry in &cfg.nameserver_policy {
+            let clients = make_clients(
+                entry.nameservers.clone(),
+                Some(default_resolver.clone()),
+                outbounds.clone(),
+                edns_client_subnet.clone(),
+                cfg.fw_mark,
+                rule_dispatch.clone(),
+                interface.clone(),
+            )
+            .await;
+            match &entry.matcher {
+                PolicyMatcher::RuleSets(names) => {
+                    policy.push(Policy::RuleSets(names.clone(), clients));
+                }
+                PolicyMatcher::Domains(domains) => {
+                    if !matches!(policy.last(), Some(Policy::Domains(_))) {
+                        policy.push(Policy::Domains(trie::StringTrie::new()));
+                    }
+                    let Some(Policy::Domains(trie)) = policy.last_mut() else {
+                        unreachable!()
+                    };
+                    let clients = Arc::new(clients);
+                    for domain in domains {
+                        trie.insert(domain, clients.clone());
+                    }
+                }
+            }
+        }
 
         Self {
             pending_lookups: Default::default(),
@@ -305,29 +366,8 @@ impl EnhancedResolver {
                 None
             },
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
-            policy: if !cfg.nameserver_policy.is_empty() {
-                let mut p = trie::StringTrie::new();
-                for (domain, ns) in &cfg.nameserver_policy {
-                    p.insert(
-                        &normalize_domain(domain),
-                        Arc::new(
-                            make_clients(
-                                vec![ns.to_owned()],
-                                Some(default_resolver.clone()),
-                                outbounds.clone(),
-                                edns_client_subnet.clone(),
-                                cfg.fw_mark,
-                                rule_dispatch.clone(),
-                                interface.clone(),
-                            )
-                            .await,
-                        ),
-                    );
-                }
-                Some(p)
-            } else {
-                None
-            },
+            policy,
+            rule_sets: cfg.rule_sets.clone(),
             fake_dns: match cfg.enhance_mode {
                 DNSMode::FakeIp => {
                     let build_pool = |net: ipnet::IpNet| {
@@ -360,6 +400,8 @@ impl EnhancedResolver {
                             .filter(|_| cfg.ipv6)
                             .and_then(|net| build_pool(net.into())),
                         skipped_hostnames: skipped,
+                        skipped_rule_sets: cfg.fake_ip_filter_rule_sets,
+                        rule_sets: cfg.rule_sets,
                     })
                 }
                 DNSMode::RedirHost => {
@@ -594,8 +636,9 @@ impl EnhancedResolver {
         })
     }
 
-    fn hosts_entry(&self, host: &str) -> Option<&trie::Node<net::IpAddr>> {
-        self.hosts.as_ref()?.search(&normalize_domain(host))
+    fn hosts_entry(&self, host: &str) -> Option<&[net::IpAddr]> {
+        let node = self.hosts.as_ref()?.search(&normalize_domain(host))?;
+        node.get_data().map(Vec::as_slice)
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
@@ -605,12 +648,16 @@ impl EnhancedResolver {
     }
 
     fn match_policy(&self, m: &op::Message) -> Option<&Vec<ThreadSafeDNSClient>> {
-        if let Some(policy) = &self.policy
-            && let Some(domain) = EnhancedResolver::domain_name_of_message(m)
-        {
-            return policy.search(&domain).map(|n| n.get_data().unwrap());
+        if self.policy.is_empty() {
+            return None;
         }
-        None
+        let domain = EnhancedResolver::domain_name_of_message(m)?;
+        self.policy.iter().find_map(|policy| match policy {
+            Policy::Domains(trie) => trie.search(&domain)?.get_data(),
+            Policy::RuleSets(names, clients) => {
+                self.rule_sets.matches(names, &domain).then_some(clients)
+            }
+        })
     }
 
     #[instrument(skip_all, level = "trace")]
@@ -745,11 +792,16 @@ impl EnhancedResolver {
         let mut clients = self.main.clone();
         clients.extend(self.fallback.iter().flatten().cloned());
         clients.extend(self.proxy_resolver.iter().flatten().cloned());
-        if let Some(policy) = &self.policy {
-            policy.traverse(|_, group| {
-                clients.extend(group.iter().cloned());
-                true
-            });
+        for policy in &self.policy {
+            match policy {
+                Policy::Domains(trie) => trie.traverse(|_, group| {
+                    clients.extend(group.iter().cloned());
+                    true
+                }),
+                Policy::RuleSets(_, group) => {
+                    clients.extend(group.iter().cloned());
+                }
+            }
         }
         if let Some(bootstrap) = &self.bootstrap {
             clients.extend(bootstrap.clients());
@@ -801,10 +853,7 @@ impl ClashResolver for EnhancedResolver {
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv4Addr>> {
         if enhanced && let Some(v) = self.hosts_entry(host) {
-            return Ok(v.get_data().and_then(|v| match v {
-                net::IpAddr::V4(v4) => Some(*v4),
-                net::IpAddr::V6(_) => None,
-            }));
+            return Ok(pick_v4(v));
         }
 
         if let Ok(ip) = host.parse::<net::Ipv4Addr>() {
@@ -842,10 +891,7 @@ impl ClashResolver for EnhancedResolver {
         }
 
         if enhanced && let Some(v) = self.hosts_entry(host) {
-            return Ok(v.get_data().and_then(|v| match v {
-                net::IpAddr::V6(v6) => Some(*v6),
-                net::IpAddr::V4(_) => None,
-            }));
+            return Ok(pick_v6(v));
         }
 
         if enhanced && let Some(fake) = self.fake_dns_for(host) {
@@ -961,10 +1007,7 @@ impl ClashResolver for EnhancedResolver {
         let mut response = build_dns_response_message(request, true, false);
         if self.ipv6() {
             let ip = match hosts {
-                Some(record) => record.get_data().and_then(|ip| match ip {
-                    net::IpAddr::V6(ip) => Some(*ip),
-                    net::IpAddr::V4(_) => None,
-                }),
+                Some(ips) => pick_v6(ips),
                 None => pool.lookup_v6(host).await,
             };
             if let Some(ip) = ip {
@@ -1138,9 +1181,11 @@ mod tests {
             ))),
             ipv6: None,
             skipped_hostnames: skipped,
+            skipped_rule_sets: vec![],
+            rule_sets: Default::default(),
         });
         let mut hosts = StringTrie::new();
-        hosts.insert("local.test", Arc::new("2001:db8::7".parse().unwrap()));
+        hosts.insert("local.test", Arc::new(vec!["2001:db8::7".parse().unwrap()]));
         resolver.hosts = Some(hosts);
         let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
 
@@ -2028,8 +2073,8 @@ dns:
     #[tokio::test]
     async fn test_hosts_entry_of_the_other_family_has_no_address() {
         let mut hosts = crate::common::trie::StringTrie::new();
-        hosts.insert("v4.test", Arc::new("192.0.2.1".parse().unwrap()));
-        hosts.insert("v6.test", Arc::new("2001:db8::1".parse().unwrap()));
+        hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse().unwrap()]));
+        hosts.insert("v6.test", Arc::new(vec!["2001:db8::1".parse().unwrap()]));
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.hosts = Some(hosts);
         resolver.set_ipv6(true);
@@ -2046,7 +2091,9 @@ dns:
 
     #[tokio::test]
     async fn test_nameserver_policy_without_fallback_matches_policy() {
-        use crate::app::dns::config::{Config, DNSNetMode, NameServer};
+        use crate::app::dns::config::{
+            Config, DNSNetMode, NameServer, NameServerPolicy, PolicyMatcher,
+        };
         use std::collections::HashMap;
         use tempfile::tempdir;
         let temp_dir = tempdir().unwrap();
@@ -2070,8 +2117,10 @@ dns:
             proxy: None,
         };
 
-        let mut nameserver_policy = HashMap::new();
-        nameserver_policy.insert("policy.example.com".to_string(), ns_policy);
+        let nameserver_policy = vec![NameServerPolicy {
+            matcher: PolicyMatcher::Domains(vec!["policy.example.com".to_string()]),
+            nameservers: vec![ns_policy],
+        }];
 
         let config = Config {
             enable: true,
@@ -2092,7 +2141,7 @@ dns:
         .await;
 
         assert!(resolver.fallback.is_none());
-        assert!(resolver.policy.is_some());
+        assert!(!resolver.policy.is_empty());
 
         let mut req = hickory_proto::op::Message::query();
         let mut query = hickory_proto::op::Query::new();
@@ -2319,7 +2368,7 @@ dns:
             crate::app::dns::config::Config::parse_hosts(
                 &std::collections::HashMap::from([(
                     "MyHost.LAN".to_owned(),
-                    "192.168.1.2".to_owned(),
+                    crate::config::utils::OneOrMany::One("192.168.1.2".to_owned()),
                 )]),
             )
             .unwrap(),
@@ -2336,7 +2385,7 @@ dns:
                 FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0) as ThreadSafeDNSClient
             ]),
         );
-        resolver.policy = Some(policy);
+        resolver.policy = vec![super::Policy::Domains(policy)];
         assert!(
             resolver
                 .match_policy(&a_query("Policy.EXAMPLE.com."))
@@ -2348,5 +2397,71 @@ dns:
             crate::app::dns::filters::DomainFilter::new(vec!["+.google.com"]),
         )]);
         assert!(resolver.should_only_query_fallback(&a_query("WWW.Google.COM.")));
+    }
+
+    #[tokio::test]
+    async fn rule_sets_select_nameservers_and_skip_fake_ip() {
+        use crate::app::remote_content_manager::providers::{
+            Provider,
+            rule_provider::{
+                RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
+                ThreadSafeRuleProvider,
+            },
+        };
+        use std::collections::HashMap;
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        let upstream = |last| {
+            vec![FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, last), 0)
+                as ThreadSafeDNSClient]
+        };
+        let mut domains = crate::common::trie::StringTrie::new();
+        domains.insert("+.example.com", Arc::new(upstream(2)));
+        resolver.policy = vec![
+            super::Policy::RuleSets(vec!["set".to_owned()], upstream(1)),
+            super::Policy::Domains(domains),
+        ];
+        let fake_dns = crate::app::dns::fakeip::FakeDns {
+            ipv4: None,
+            ipv6: None,
+            skipped_hostnames: Default::default(),
+            skipped_rule_sets: vec!["set".to_owned()],
+            rule_sets: resolver.rule_sets.clone(),
+        };
+        let answer = async |resolver: &EnhancedResolver, host: &str| {
+            let query = a_query(host);
+            let clients = resolver.match_policy(&query)?;
+            let reply = clients[0].exchange(&query).await.unwrap();
+            EnhancedResolver::ip_list_of_message(&reply)
+                .first()
+                .copied()
+        };
+        let ip = |last| Some(net::IpAddr::from([192, 0, 2, last]));
+
+        assert_eq!(answer(&resolver, "a.example.com.").await, ip(2));
+        assert!(!fake_dns.should_skip("a.example.com"));
+
+        let provider = RuleProviderImpl::new(
+            "set".to_owned(),
+            RuleSetBehavior::Domain,
+            RuleSetFormat::Yaml,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["a.example.com".to_owned()]),
+        );
+        provider.initialize().await.unwrap();
+        let providers = HashMap::from([(
+            "set".to_owned(),
+            Arc::new(provider) as ThreadSafeRuleProvider,
+        )]);
+        resolver.rule_sets.bind(&providers);
+
+        assert_eq!(answer(&resolver, "A.example.com.").await, ip(1));
+        assert_eq!(answer(&resolver, "b.example.com.").await, ip(2));
+        assert_eq!(answer(&resolver, "other.test.").await, None);
+        assert!(fake_dns.should_skip("a.example.com"));
+        assert!(!fake_dns.should_skip("b.example.com"));
     }
 }

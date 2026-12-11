@@ -80,6 +80,10 @@ pub enum RuleKind {
         ipnet: ipnet::IpNet,
         target: String,
     },
+    IpAsn {
+        asn: u32,
+        target: String,
+    },
     SrcCidr {
         ipnet: ipnet::IpNet,
         target: String,
@@ -214,6 +218,7 @@ impl RuleType {
             | RuleKind::GeoIP { target, .. }
             | RuleKind::GeoSite { target, .. }
             | RuleKind::IpCidr { target, .. }
+            | RuleKind::IpAsn { target, .. }
             | RuleKind::SrcCidr { target, .. }
             | RuleKind::SRCPort { target, .. }
             | RuleKind::DSTPort { target, .. }
@@ -259,6 +264,7 @@ impl Display for RuleType {
             RuleKind::GeoIP { .. } => write!(f, "GEOIP"),
             RuleKind::GeoSite { .. } => write!(f, "GEOSITE"),
             RuleKind::IpCidr { .. } => write!(f, "IP-CIDR"),
+            RuleKind::IpAsn { .. } => write!(f, "IP-ASN"),
             RuleKind::SrcCidr { .. } => write!(f, "SRC-IP-CIDR"),
             RuleKind::SRCPort { .. } => write!(f, "SRC-PORT"),
             RuleKind::DSTPort { .. } => write!(f, "DST-PORT"),
@@ -319,6 +325,12 @@ impl RuleType {
             }),
             "IP-CIDR" | "IP-CIDR6" => Ok(RuleKind::IpCidr {
                 ipnet: payload.parse()?,
+                target: target.to_string(),
+            }),
+            "IP-ASN" => Ok(RuleKind::IpAsn {
+                asn: payload.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("invalid AS number: {payload}"))
+                })?,
                 target: target.to_string(),
             }),
             "SRC-IP-CIDR" => Ok(RuleKind::SrcCidr {
@@ -410,6 +422,7 @@ impl RuleType {
                 &kind,
                 RuleKind::GeoIP { .. }
                     | RuleKind::IpCidr { .. }
+                    | RuleKind::IpAsn { .. }
                     | RuleKind::SrcCidr { .. }
                     | RuleKind::RuleSet { .. }
             )
@@ -528,6 +541,16 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_ip_asn_rule() {
+        let rule =
+            RuleType::try_from("IP-ASN,62041,PROXY,no-resolve".to_string()).unwrap();
+        assert_eq!(rule.target(), "PROXY");
+        assert!(rule.options.no_resolve);
+        assert!(matches!(rule.kind, RuleKind::IpAsn { asn: 62041, .. }));
+        assert!(RuleType::try_from("IP-ASN,AS62041,PROXY".to_string()).is_err());
     }
 
     #[test]

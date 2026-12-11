@@ -26,14 +26,16 @@ pub struct FakeDns {
     pub ipv4: Option<RwLock<Pool>>,
     pub ipv6: Option<RwLock<Pool>>,
     pub skipped_hostnames: trie::StringTrie<bool>,
+    pub skipped_rule_sets: Vec<String>,
+    pub rule_sets: crate::app::dns::RuleSets,
 }
 
 impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
         // Entries are stored normalized; clients may randomize the case.
-        self.skipped_hostnames
-            .search(&crate::app::dns::normalize_domain(domain))
-            .is_some()
+        let domain = crate::app::dns::normalize_domain(domain);
+        self.skipped_hostnames.search(&domain).is_some()
+            || self.rule_sets.matches(&self.skipped_rule_sets, &domain)
     }
 
     pub async fn lookup_v4(&self, host: &str) -> Option<net::Ipv4Addr> {
@@ -368,6 +370,8 @@ mod tests {
             ipv4: None,
             ipv6: None,
             skipped_hostnames: tree,
+            skipped_rule_sets: vec![],
+            rule_sets: Default::default(),
         };
 
         assert!(pool.should_skip("example.com"));

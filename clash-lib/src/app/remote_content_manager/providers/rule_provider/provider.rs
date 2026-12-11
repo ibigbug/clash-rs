@@ -83,6 +83,7 @@ pub struct FastClassicalRules {
     domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<()>,
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
+    asns: std::collections::HashSet<u32>,
     other_rules: Vec<Box<dyn RuleMatcher>>,
     find_process: bool,
 }
@@ -101,6 +102,7 @@ impl FastClassicalRules {
             domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie::new(),
             domain_keywords_ac: None,
             ip_cidr: CidrTrie::new(),
+            asns: std::collections::HashSet::new(),
             other_rules: Vec::new(),
             find_process: false,
         }
@@ -125,6 +127,10 @@ impl FastClassicalRules {
         if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
             && self.ip_cidr.contains(ip)
         {
+            return true;
+        }
+
+        if sess.asn_number.is_some_and(|asn| self.asns.contains(&asn)) {
             return true;
         }
 
@@ -531,6 +537,7 @@ fn make_classical_rules(
     let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
     let mut keywords = Vec::new();
     let mut ip_cidr = CidrTrie::new();
+    let mut asns = std::collections::HashSet::new();
     let mut other_rules = Vec::new();
 
     for rule in rules {
@@ -560,6 +567,9 @@ fn make_classical_rules(
             }
             RuleKind::IpCidr { ipnet, .. } if !options.no_resolve => {
                 ip_cidr.insert(&ipnet.to_string());
+            }
+            RuleKind::IpAsn { asn, .. } => {
+                asns.insert(*asn);
             }
             _ => {
                 let rule_matcher =
@@ -599,6 +609,7 @@ fn make_classical_rules(
         domain_suffix_trie,
         domain_keywords_ac,
         ip_cidr,
+        asns,
         other_rules,
     })
 }
@@ -898,6 +909,7 @@ mod tests {
             "DOMAIN-SUFFIX,apple.com".to_string(),
             "DOMAIN-KEYWORD,twitter".to_string(),
             "IP-CIDR,192.168.1.0/24".to_string(),
+            "IP-ASN,24429".to_string(),
         ];
 
         let provider = RuleProviderImpl::new(
@@ -948,6 +960,20 @@ mod tests {
             ..Default::default()
         }));
 
+        // IP-ASN match
+        for (asn_number, matched) in
+            [(Some(24429), true), (Some(1), false), (None, false)]
+        {
+            assert_eq!(
+                provider.search(&Session {
+                    destination: SocksAddr::Ip("192.0.2.1:80".parse().unwrap()),
+                    asn_number,
+                    ..Default::default()
+                }),
+                matched
+            );
+        }
+
         // IP-CIDR match
         assert!(provider.search(&Session {
             destination: SocksAddr::Ip("192.168.1.50:80".parse().unwrap()),
@@ -960,6 +986,6 @@ mod tests {
 
         // list_rules
         let listed = provider.list_rules(10).await;
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
     }
 }

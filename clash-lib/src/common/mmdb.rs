@@ -29,6 +29,7 @@ pub struct MmdbLookupCountry {
 
 #[derive(Debug)]
 pub struct MmdbLookupAsn {
+    pub number: Option<u32>,
     pub asn_name: String,
 }
 
@@ -70,6 +71,7 @@ impl MmdbLookupTrait for Mmdb {
         {
             Err(err) => Err(new_io_error(err)),
             Ok(Some(asn)) => Ok(MmdbLookupAsn {
+                number: asn.autonomous_system_number,
                 asn_name: asn
                     .autonomous_system_organization
                     .unwrap_or_default()
