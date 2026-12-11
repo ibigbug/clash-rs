@@ -6,6 +6,7 @@ use std::{
     net::IpAddr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::atomic::{AtomicI32, Ordering},
+    time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
@@ -97,8 +98,12 @@ impl FibState {
             Some(FibState {
                 tun_name: field("tun")?,
                 fib: field("fib")?.parse().ok()?,
-                gw4: parse_hop(&field("gw4")?)?,
-                gw6: field("gw6").and_then(|g| parse_hop(&g)),
+                gw4: parse_hop(&field("gw4")?).filter(|(ip, _)| ip.is_ipv4())?,
+                // One that is there but unreadable could not be restored.
+                gw6: match field("gw6") {
+                    Some(g) => Some(parse_hop(&g).filter(|(ip, _)| ip.is_ipv6())?),
+                    None => None,
+                },
                 route_all: field("route_all").as_deref() == Some("true"),
                 route_all_v6: field("route_all_v6").as_deref() == Some("true"),
             })
@@ -119,15 +124,27 @@ impl FibState {
 
 /// `route`'s form: `fe80::1%em0` for a link-local next hop.
 fn format_hop((ip, scope): NextHop) -> String {
+    if scope == 0 {
+        return ip.to_string();
+    }
     match interface_name(scope) {
-        Some(name) if scope != 0 => format!("{ip}%{name}"),
-        _ => ip.to_string(),
+        Some(name) => format!("{ip}%{name}"),
+        None => format!("{ip}%{scope}"),
     }
 }
 
+/// The next hop in [`format_hop`]'s form. `None` if its interface is gone:
+/// a link-local address means nothing without it.
 fn parse_hop(s: &str) -> Option<NextHop> {
+    let s = s.trim();
     let (ip, zone) = s.split_once('%').map_or((s, None), |(ip, z)| (ip, Some(z)));
-    let scope = zone.map_or(0, |z| z.parse().unwrap_or_else(|_| interface_index(z)));
+    let scope = match zone {
+        None => 0,
+        Some(z) => match interface_index(z) {
+            0 => z.parse().ok().filter(|&i| i != 0)?,
+            index => index,
+        },
+    };
     Some((ip.parse().ok()?, scope))
 }
 
@@ -199,11 +216,27 @@ fn route_socket(fib: u32) -> io::Result<OwnedFd> {
         &fd,
         libc::SO_RCVTIMEO,
         libc::timeval {
-            tv_sec: 2,
+            tv_sec: ANSWER_TIMEOUT.as_secs() as libc::time_t,
             tv_usec: 0,
         },
     )?;
     Ok(fd)
+}
+
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs a read(2) or write(2), again if a signal interrupted it.
+fn retry_interrupted(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+    loop {
+        let n = call();
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// Sends a routing request to `fib`, and returns the route an `RTM_GET`
@@ -227,24 +260,29 @@ fn route_request(
         seq,
     }
     .encode();
-    // SAFETY: `msg` is a live buffer of the length passed.
-    if unsafe { libc::write(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    retry_interrupted(|| {
+        // SAFETY: `msg` is a live buffer of the length passed.
+        unsafe { libc::write(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) }
+    })?;
     if kind != RTM_GET {
         return Ok(None);
     }
-    // Every routing message reaches the socket: find our answer.
+    // Every routing message reaches the socket: find our answer, while other
+    // messages keep coming.
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
     let mut buf = vec![0u8; 4096];
     loop {
-        // SAFETY: `buf` is a live buffer of the length passed.
-        let n = unsafe {
-            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        if let Some(answer) = reply(&buf[..n as usize], pid, seq) {
+        // SAFETY: `buf` is a live buffer of the length passed.
+        let n = retry_interrupted(|| unsafe {
+            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        })?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(answer) = reply(&buf[..n], pid, seq) {
             return answer.map(Some).map_err(io::Error::from_raw_os_error);
         }
     }
@@ -270,10 +308,18 @@ fn describe(fib: u32, dst: IpNet, gateway: Option<Gateway>) -> String {
 /// Adds a route, accepting one already there: a run that was killed may have
 /// left it.
 fn add(fib: u32, dst: (IpNet, u32), gateway: Gateway) -> io::Result<()> {
+    match add_new(fib, dst, gateway) {
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        added => added,
+    }
+}
+
+/// Adds a route that must not be there yet.
+fn add_new(fib: u32, dst: (IpNet, u32), gateway: Gateway) -> io::Result<()> {
     let route = describe(fib, dst.0, Some(gateway));
     info!("adding route {route}");
     match route_request(fib, RTM_ADD, dst, Some(gateway)) {
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Err(e),
         Err(e) => Err(io::Error::new(
             e.kind(),
             format!("adding route {route} failed: {e}"),
@@ -379,7 +425,8 @@ fn restore_default(
     let Some((ip, scope)) = gateway else {
         return Ok(());
     };
-    add(0, (default_net(ipv6), 0), Gateway::Ip(ip, scope))?;
+    // Strict: if the TUN's default is still there, it was not restored.
+    add_new(0, (default_net(ipv6), 0), Gateway::Ip(ip, scope))?;
     info!(
         "freebsd tun: restored FIB 0 {family} default -> {}",
         format_hop((ip, scope))
@@ -391,6 +438,7 @@ fn restore_default(
 // symbol directly (it lives in libc, which clash links against).
 unsafe extern "C" {
     fn setfib(fib: c_int) -> c_int;
+    fn kldload(file: *const std::ffi::c_char) -> c_int;
 }
 
 fn set_process_fib(fib: u32) -> io::Result<()> {
@@ -492,8 +540,8 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
 
     // SAFETY: an all-zero ifreq is valid.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    if name.len() >= ifr.ifr_name.len() {
-        return Err(new_io_error(format!("tun name too long: {name}")));
+    if name.is_empty() || name.contains('\0') || name.len() >= ifr.ifr_name.len() {
+        return Err(new_io_error(format!("invalid tun name: {name:?}")));
     }
     for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
         *dst = src as std::ffi::c_char;
@@ -508,7 +556,17 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
     // SAFETY: `fd` was just opened and is owned by nothing else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: SIOCIFCREATE2 reads and writes one ifreq, which `ifr` is.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFCREATE2, &mut ifr) } == 0 {
+    let mut create =
+        || unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFCREATE2, &mut ifr) };
+    let mut created = create() == 0;
+    if !created && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // No such cloner: load the driver, as `ifconfig create` does.
+        // SAFETY: kldload(2) with a NUL-terminated name.
+        if unsafe { kldload(c"if_tuntap".as_ptr()) } >= 0 {
+            created = create() == 0;
+        }
+    }
+    if created {
         info!("freebsd: created tun interface {name} (dev node materialised)");
         return Ok(());
     }
@@ -527,7 +585,11 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
 /// Per-destination route used when `route_all` is disabled (the same role as
 /// the Linux `add_route`). Adds an interface route into the default FIB 0.
 pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
-    add(0, (*dest, 0), Gateway::Link(via.index))
+    let scope = match dest.addr() {
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => via.index,
+        _ => 0,
+    };
+    add(0, (*dest, scope), Gateway::Link(via.index))
 }
 
 /// Install `default -> <real gateway>` into the bypass FIB so that clash (which
@@ -588,6 +650,13 @@ struct Bypass {
 /// default that cannot be looked up is an error: route_all would replace it
 /// without being able to restore it.
 fn prepare_bypass(cfg: &TunConfig, strict_v6: bool) -> io::Result<Bypass> {
+    // FreeBSD has at most 65536 FIBs; check before changing anything.
+    if cfg.route_table >= 65536 {
+        return Err(new_io_error(format!(
+            "route-table {} is not a FreeBSD FIB (0-65535)",
+            cfg.route_table
+        )));
+    }
     // A previous run that was killed did not clean up: FIB 0's default may
     // still point at its TUN.
     if let Some(prev) = FibState::load() {

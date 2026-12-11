@@ -58,9 +58,13 @@ pub(super) struct Request {
 impl Request {
     pub(super) fn encode(&self) -> Vec<u8> {
         let host = self.dst.prefix_len() == self.dst.max_prefix_len();
-        let mut flags = RTF_UP | RTF_STATIC;
+        let mut flags = if self.kind == RTM_ADD {
+            RTF_UP | RTF_STATIC
+        } else {
+            0
+        };
         let mut addrs = RTA_DST;
-        let mut body = sockaddr_ip(self.dst.addr(), self.dst_scope);
+        let mut body = sockaddr_ip(self.dst.network(), self.dst_scope);
         match self.gateway {
             Some(Gateway::Ip(ip, scope)) => {
                 flags |= RTF_GATEWAY;
@@ -84,7 +88,7 @@ impl Request {
         let ifp = match self.gateway {
             _ if self.kind == RTM_GET => Some(0),
             Some(Gateway::Ip(IpAddr::V6(ip), scope))
-                if ip.is_unicast_link_local() =>
+                if ip.is_unicast_link_local() && scope != 0 =>
             {
                 Some(scope)
             }
@@ -223,7 +227,10 @@ fn sockaddr_ip(ip: IpAddr, scope: u32) -> Vec<u8> {
                 octets[2..4].copy_from_slice(&(scope as u16).to_be_bytes());
             }
             sa.extend(octets);
-            sa.extend([0; 4]);
+            // Also in `sin6_scope_id`, which the kernel would otherwise fill
+            // with the default zone (`net.inet6.ip6.use_defaultzone`).
+            let scope = if ip.is_unicast_link_local() { scope } else { 0 };
+            sa.extend(scope.to_ne_bytes());
             pad(sa)
         }
     }
@@ -279,7 +286,8 @@ mod tests {
             sas[0].1,
             [16, AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
-        assert_eq!(&sas[1].1[..4], [54, AF_LINK, 7, 0]);
+        assert_eq!(sas[1].1[..2], [54, AF_LINK]);
+        assert_eq!(u16::from_ne_bytes([sas[1].1[2], sas[1].1[3]]), 7);
         assert_eq!(sas[2].1, sas[0].1);
         assert_eq!(msg.len(), HEADER_LEN + 16 + padded(54) + 16);
     }
@@ -299,11 +307,12 @@ mod tests {
         assert_eq!(flags, RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST);
         assert_eq!(addrs, RTA_DST | RTA_GATEWAY | RTA_IFP);
         let ifp = sockaddrs(&msg, addrs).nth(2).unwrap().1;
-        assert_eq!(&ifp[..4], [54, AF_LINK, 5, 0]);
+        assert_eq!(ifp[..2], [54, AF_LINK]);
+        assert_eq!(u16::from_ne_bytes([ifp[2], ifp[3]]), 5);
         for sa in sockaddrs(&msg, addrs).take(2).map(|(_, sa)| sa) {
             assert_eq!(sa.len(), 28);
             assert_eq!(&sa[10..12], [0, 5]);
-            assert_eq!(&sa[24..28], [0; 4]);
+            assert_eq!(sa[24..28], 5u32.to_ne_bytes());
         }
     }
 
@@ -311,15 +320,22 @@ mod tests {
     fn encodes_netmasks() {
         let msg = Request {
             kind: RTM_DELETE,
-            dst: "2001:db8::/32".parse().unwrap(),
+            dst: "2001:db8:1::7/32".parse().unwrap(),
             dst_scope: 0,
             gateway: None,
             pid: 1,
             seq: 1,
         }
         .encode();
-        let (_, _, _, _, addrs) = header(&msg);
+        let (_, _, _, flags, addrs) = header(&msg);
+        assert_eq!(flags, 0);
         assert_eq!(addrs, RTA_DST | RTA_NETMASK);
+        // Without the host bits.
+        let dst = sockaddrs(&msg, addrs).next().unwrap().1;
+        assert_eq!(
+            dst[8..24],
+            "2001:db8::".parse::<Ipv6Addr>().unwrap().octets()
+        );
         let mask = sockaddrs(&msg, addrs).nth(1).unwrap().1;
         assert_eq!(&mask[8..14], [0xff, 0xff, 0xff, 0xff, 0, 0]);
     }
