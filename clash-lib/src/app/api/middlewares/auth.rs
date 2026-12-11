@@ -93,11 +93,6 @@ where
             return Box::pin(self.inner.call(req));
         }
 
-        let unauthorised = Response::builder()
-            .status(http::StatusCode::UNAUTHORIZED)
-            .body("unauthorized".to_string().into())
-            .unwrap();
-
         if self.is_websocket(&req) {
             let q = Query::<AuthQuery>::try_from_uri(req.uri()).ok();
             if let Some(q) = q
@@ -117,6 +112,125 @@ where
             return Box::pin(self.inner.call(req));
         }
 
+        let unauthorised = Response::builder()
+            .status(http::StatusCode::UNAUTHORIZED)
+            .body("unauthorized".to_string().into())
+            .unwrap();
         Box::pin(async move { Ok(unauthorised) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use tower::{ServiceExt, service_fn};
+
+    use super::*;
+
+    async fn status(token: &str, req: Request<Body>) -> http::StatusCode {
+        let svc = AuthMiddlewareLayer::new(token.to_owned()).layer(service_fn(
+            |_req: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            },
+        ));
+        svc.oneshot(req).await.unwrap().status()
+    }
+
+    fn get(uri: &str) -> http::request::Builder {
+        Request::builder().uri(uri)
+    }
+
+    #[tokio::test]
+    async fn bearer_token() {
+        let ok = get("/proxies")
+            .header("authorization", "Bearer s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status("s3cret", ok).await, http::StatusCode::OK);
+
+        for bad in [
+            "Bearer s3cre",
+            "Bearer s3cretX",
+            "Bearer s3creX",
+            "s3cret",
+            "",
+        ] {
+            let req = get("/proxies")
+                .header("authorization", bad)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                status("s3cret", req).await,
+                http::StatusCode::UNAUTHORIZED,
+                "{bad:?}"
+            );
+        }
+        let none = get("/proxies").body(Body::empty()).unwrap();
+        assert_eq!(status("s3cret", none).await, http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn websocket_query_token_with_any_upgrade_case() {
+        for upgrade in ["websocket", "WebSocket", "WEBSOCKET"] {
+            let req = get("/traffic?token=s3cret")
+                .header("connection", "Upgrade")
+                .header("upgrade", upgrade)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(status("s3cret", req).await, http::StatusCode::OK);
+        }
+        let ws_bearer = get("/traffic?token=s3creX")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("authorization", "Bearer s3cret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status("s3cret", ws_bearer).await, http::StatusCode::OK);
+        let wrong = get("/traffic?token=s3creX")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            status("s3cret", wrong).await,
+            http::StatusCode::UNAUTHORIZED
+        );
+        let not_ws = get("/traffic?token=s3cret").body(Body::empty()).unwrap();
+        assert_eq!(
+            status("s3cret", not_ws).await,
+            http::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_token_and_public_paths_pass() {
+        let req = get("/proxies").body(Body::empty()).unwrap();
+        assert_eq!(status("", req).await, http::StatusCode::OK);
+        for path in ["/ui", "/ui/index.html"] {
+            let ui = get(path).body(Body::empty()).unwrap();
+            assert_eq!(status("s3cret", ui).await, http::StatusCode::OK, "{path}");
+        }
+        let not_ui = get("/uix").body(Body::empty()).unwrap();
+        assert_eq!(
+            status("s3cret", not_ui).await,
+            http::StatusCode::UNAUTHORIZED
+        );
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/proxies")
+            .header("origin", "http://localhost")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status("s3cret", preflight).await, http::StatusCode::OK);
+        let no_origin = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/proxies")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            status("s3cret", no_origin).await,
+            http::StatusCode::UNAUTHORIZED
+        );
     }
 }

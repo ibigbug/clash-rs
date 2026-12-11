@@ -1,4 +1,10 @@
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, task::Poll};
+use std::{
+    fmt::Debug,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Poll, ready},
+};
 
 use async_trait::async_trait;
 use futures::{Sink, Stream};
@@ -143,6 +149,30 @@ impl Instrumentation {
         debug!("connection closed: {}", t.tracker.uuid);
         Some(closed_by_manager())
     }
+
+    /// Runs `poll` unless the connection was closed through the manager.
+    fn gated<R>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: impl FnOnce(&mut std::task::Context<'_>) -> Poll<std::io::Result<R>>,
+    ) -> Poll<std::io::Result<R>> {
+        match self.poll_closed(cx) {
+            Some(e) => Poll::Ready(Err(e)),
+            None => poll(cx),
+        }
+    }
+
+    fn upload(&self, n: usize) {
+        if let Some(t) = &self.tracking {
+            t.tracker.account_upload(&t.manager, n);
+        }
+    }
+
+    fn download(&self, n: usize) {
+        if let Some(t) = &self.tracking {
+            t.tracker.account_download(&t.manager, n);
+        }
+    }
 }
 
 impl Drop for Instrumentation {
@@ -279,23 +309,18 @@ where
     T: AsyncRead + Unpin,
 {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-
+        let this = self.get_mut();
         let before = buf.filled().len();
-        let v = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &v
-            && let Some(t) = &self.inst.tracking
-        {
-            let download = buf.filled().len() - before;
-            t.tracker.account_download(&t.manager, download);
-        }
-        v
+        ready!(
+            this.inst
+                .gated(cx, |cx| Pin::new(&mut this.inner).poll_read(cx, buf))
+        )?;
+        this.inst.download(buf.filled().len() - before);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -304,43 +329,52 @@ where
     T: AsyncWrite + Unpin,
 {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
+        let this = self.get_mut();
+        let n = ready!(
+            this.inst
+                .gated(cx, |cx| Pin::new(&mut this.inner).poll_write(cx, buf))
+        )?;
+        this.inst.upload(n);
+        Poll::Ready(Ok(n))
+    }
 
-        let v = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &v
-            && let Some(t) = &self.inst.tracking
-        {
-            t.tracker.account_upload(&t.manager, *n);
-        }
-        v
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        let this = self.get_mut();
+        let n = ready!(this.inst.gated(cx, |cx| {
+            Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+        }))?;
+        this.inst.upload(n);
+        Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = self.get_mut();
+        this.inst
+            .gated(cx, |cx| Pin::new(&mut this.inner).poll_flush(cx))
     }
 
     fn poll_shutdown(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.inst
+            .gated(cx, |cx| Pin::new(&mut this.inner).poll_shutdown(cx))
     }
 }
 
@@ -491,10 +525,8 @@ where
         }
 
         let r = Pin::new(&mut self.inner).poll_next(cx);
-        if let Poll::Ready(Some(ref pkt)) = r
-            && let Some(t) = &self.inst.tracking
-        {
-            t.tracker.account_download(&t.manager, pkt.data.len());
+        if let Poll::Ready(Some(ref pkt)) = r {
+            self.inst.download(pkt.data.len());
         }
         r
     }
@@ -507,49 +539,46 @@ where
     type Error = std::io::Error;
 
     fn poll_ready(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-        Pin::new(&mut self.inner).poll_ready(cx)
+        let this = self.get_mut();
+        this.inst
+            .gated(cx, |cx| Pin::new(&mut this.inner).poll_ready(cx))
     }
 
     fn start_send(
         mut self: Pin<&mut Self>,
         item: UdpPacket,
     ) -> Result<(), Self::Error> {
-        if let Some(t) = &mut self.inst.tracking {
-            // No task context here; a plain try_recv is the best we can do.
-            // Readiness/close wakeups are handled by poll_ready/poll_flush.
-            if t.try_close_notify() {
-                return Err(closed_by_manager());
-            }
-            let upload = item.data.len();
-            t.tracker.account_upload(&t.manager, upload);
+        // No task context here; poll_ready/poll_flush register the close waker.
+        if let Some(t) = &mut self.inst.tracking
+            && t.try_close_notify()
+        {
+            return Err(closed_by_manager());
         }
-        Pin::new(&mut self.inner).start_send(item)
+        let upload = item.data.len();
+        Pin::new(&mut self.inner).start_send(item)?;
+        self.inst.upload(upload);
+        Ok(())
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = self.get_mut();
+        this.inst
+            .gated(cx, |cx| Pin::new(&mut this.inner).poll_flush(cx))
     }
 
     fn poll_close(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if let Some(e) = self.inst.poll_closed(cx) {
-            return Poll::Ready(Err(e));
-        }
-        Pin::new(&mut self.inner).poll_close(cx)
+        let this = self.get_mut();
+        this.inst
+            .gated(cx, |cx| Pin::new(&mut this.inner).poll_close(cx))
     }
 }
 
@@ -624,5 +653,229 @@ mod tests {
         assert!(is_sink_closed(&err), "a closed connection is final");
         let err = w.send(UdpPacket::default()).await.unwrap_err();
         assert!(is_sink_closed(&err));
+    }
+
+    #[derive(Default)]
+    enum VectoredMode {
+        #[default]
+        Full,
+        Partial(usize),
+        Fail,
+        Pending,
+    }
+
+    /// Writer that only takes vectored writes, recording the slice count.
+    #[derive(Default)]
+    struct VectoredSink {
+        data: Vec<u8>,
+        vectored_calls: usize,
+        mode: VectoredMode,
+        not_vectored: bool,
+    }
+
+    impl AsyncWrite for VectoredSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            panic!("vectored write expected");
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            self.vectored_calls += 1;
+            let limit = match self.mode {
+                VectoredMode::Full => usize::MAX,
+                VectoredMode::Partial(n) => n,
+                VectoredMode::Fail => {
+                    return Poll::Ready(Err(std::io::ErrorKind::Other.into()));
+                }
+                VectoredMode::Pending => return Poll::Pending,
+            };
+            let all: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+            let n = all.len().min(limit);
+            self.data.extend_from_slice(&all[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            !self.not_vectored
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn tracked_sink(
+        manager: &Arc<Manager>,
+        sink: VectoredSink,
+    ) -> InstrumentedStreamWrapper<VectoredSink> {
+        let mut w = InstrumentedStreamWrapper::new(sink);
+        w.inst
+            .install(manager.clone(), Session::default(), None)
+            .await;
+        w
+    }
+
+    #[tokio::test]
+    async fn vectored_write_is_forwarded_and_counted() {
+        use std::{io::IoSlice, sync::atomic::Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let manager = Manager::new();
+        let mut w = tracked_sink(&manager, VectoredSink::default()).await;
+        assert!(w.is_write_vectored());
+        let n = w
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(w.inner.vectored_calls, 1);
+        assert_eq!(w.inner.data, b"hello world");
+        let info = w.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 11);
+
+        let plain = VectoredSink {
+            not_vectored: true,
+            ..Default::default()
+        };
+        assert!(!tracked_sink(&manager, plain).await.is_write_vectored());
+
+        let partial = VectoredSink {
+            mode: VectoredMode::Partial(3),
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, partial).await;
+        let n = w
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .unwrap();
+        assert_eq!(n, 3);
+        let info = w.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 3);
+
+        let failing = VectoredSink {
+            mode: VectoredMode::Fail,
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, failing).await;
+        assert!(w.write_vectored(&[IoSlice::new(b"x")]).await.is_err());
+        let info = w.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
+    }
+
+    /// A vectored write parked on the inner writer wakes and fails on close.
+    #[tokio::test]
+    async fn pending_vectored_write_fails_on_manager_close() {
+        use std::{io::IoSlice, sync::atomic::Ordering, time::Duration};
+        use tokio::io::AsyncWriteExt;
+
+        let manager = Manager::new();
+        let pending = VectoredSink {
+            mode: VectoredMode::Pending,
+            ..Default::default()
+        };
+        let mut w = tracked_sink(&manager, pending).await;
+        let info = w.inst.tracker_info().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            let r = std::future::poll_fn(|cx| {
+                let r =
+                    Pin::new(&mut w).poll_write_vectored(cx, &[IoSlice::new(b"x")]);
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                r
+            })
+            .await;
+            (r, w)
+        });
+        started_rx.await.unwrap();
+        manager.close(info.uuid).await;
+
+        let (r, mut w) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("close must wake the parked write")
+            .unwrap();
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(w.inner.vectored_calls, 1, "closed stream must not write");
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
+        let err = w.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// Sink whose `start_send` always fails.
+    struct Rejecting;
+
+    impl Sink<UdpPacket> for Rejecting {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: UdpPacket) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Other.into())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn datagram_upload_counted_only_after_inner_accepts() {
+        use std::sync::atomic::Ordering;
+
+        let manager = Manager::new();
+        let pkt = || UdpPacket {
+            data: vec![0u8; 100],
+            ..Default::default()
+        };
+
+        let mut bad = InstrumentedDatagramWrapper::new(Rejecting);
+        bad.inst
+            .install(manager.clone(), Session::default(), None)
+            .await;
+        assert!(Pin::new(&mut bad).start_send(pkt()).is_err());
+        let info = bad.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
+
+        let mut good = InstrumentedDatagramWrapper::new(Idle);
+        good.inst
+            .install(manager.clone(), Session::default(), None)
+            .await;
+        Pin::new(&mut good).start_send(pkt()).unwrap();
+        let info = good.inst.tracker_info().unwrap();
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 100);
     }
 }
