@@ -95,7 +95,7 @@ impl Decoder for Hy2TcpReqCodec {
         let Ok(addr_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
         };
-        let addr_len = addr_len.into_inner() as usize;
+        let addr_len = usize::try_from(addr_len.into_inner()).unwrap_or(usize::MAX);
         // Bound the peer-controlled length so a bogus varint can't make us
         // buffer unboundedly (memory DoS). A `host:port` string fits easily.
         if addr_len > MAX_ADDR_LEN {
@@ -112,7 +112,8 @@ impl Decoder for Hy2TcpReqCodec {
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
         };
-        let padding_len = padding_len.into_inner() as usize;
+        let padding_len =
+            usize::try_from(padding_len.into_inner()).unwrap_or(usize::MAX);
         if padding_len > MAX_PADDING_LEN {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
@@ -188,7 +189,7 @@ impl Decoder for Hy2TcpCodec {
         let Ok(msg_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
         };
-        let msg_len = msg_len.into_inner() as usize;
+        let msg_len = usize::try_from(msg_len.into_inner()).unwrap_or(usize::MAX);
         if msg_len > MAX_MSG_LEN {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
@@ -203,7 +204,8 @@ impl Decoder for Hy2TcpCodec {
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
         };
-        let padding_len = padding_len.into_inner() as usize;
+        let padding_len =
+            usize::try_from(padding_len.into_inner()).unwrap_or(usize::MAX);
         if padding_len > MAX_PADDING_LEN {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
@@ -327,8 +329,8 @@ impl HysUdpPacket {
         let pkt_id = buf.get_u16();
         let frag_id = buf.get_u8();
         let frag_count = buf.get_u8();
-        let addr_len =
-            VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner() as usize;
+        let addr_len = VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner();
+        let addr_len = usize::try_from(addr_len).unwrap_or(usize::MAX);
         // `addr_len` is attacker-controlled; guard against an oversized value
         // so `split_to` cannot panic on a malformed datagram.
         if buf.remaining() < addr_len {
@@ -667,6 +669,19 @@ fn tcp_resp_codec_rejects_oversized_lengths() {
     buf.put_u8(0x00);
     VarInt::from_u32(0).encode(&mut buf);
     VarInt::from_u32(10_000_000).encode(&mut buf);
+    assert!(Hy2TcpCodec.decode(&mut buf).is_err());
+
+    // 8-byte varints must not wrap to a small length on 32-bit targets.
+    let mut buf = BytesMut::new();
+    buf.put_u8(0x00);
+    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
+    VarInt::from_u32(0).encode(&mut buf);
+    assert!(Hy2TcpCodec.decode(&mut buf).is_err());
+
+    let mut buf = BytesMut::new();
+    buf.put_u8(0x00);
+    VarInt::from_u32(0).encode(&mut buf);
+    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
     assert!(Hy2TcpCodec.decode(&mut buf).is_err());
 }
 
