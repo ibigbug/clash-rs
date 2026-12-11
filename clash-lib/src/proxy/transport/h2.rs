@@ -196,10 +196,10 @@ impl Sink<Bytes> for H2Sink {
     ) -> Poll<io::Result<()>> {
         // An empty END_STREAM frame needs no window.
         if !self.closed {
-            self.closed = true;
             self.send
                 .send_data(Bytes::new(), true)
                 .map_err(broken_pipe)?;
+            self.closed = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -365,5 +365,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_reset_keeps_failing() {
+        let (mut stream, _server_body, mut server_send) = pair().await;
+        server_send.send_reset(h2::Reason::CANCEL);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stream.write_all(b"x").await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reset reaches the client");
+        assert!(stream.shutdown().await.is_err());
+        assert!(stream.shutdown().await.is_err(), "a retry is no success");
     }
 }

@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -69,10 +70,28 @@ struct TcpPipe {
     /// shrunk while nobody waits on the connection.
     last_queue: usize,
     stalled_since: Option<Instant>,
+    /// Kicks the device when `from_local` has news.
+    waker: Waker,
+}
+
+struct Kick(Arc<Notify>);
+
+impl Wake for Kick {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
 }
 
 impl TcpPipe {
-    fn new(to_local: Sender<Bytes>, from_local: Receiver<Bytes>) -> Self {
+    fn new(
+        to_local: Sender<Bytes>,
+        from_local: Receiver<Bytes>,
+        kick: Arc<Notify>,
+    ) -> Self {
         Self {
             to_local: Some(to_local),
             from_local,
@@ -81,6 +100,7 @@ impl TcpPipe {
             fin_sent: false,
             last_queue: 0,
             stalled_since: None,
+            waker: Arc::new(Kick(kick)).into(),
         }
     }
 
@@ -99,7 +119,12 @@ impl TcpPipe {
     }
 
     /// Move data between `socket` and the channels as far as both allow.
-    fn pump(&mut self, socket: &mut tcp::Socket<'static>, now: Instant) {
+    /// Returns when the socket must be pumped again at the latest.
+    fn pump(
+        &mut self,
+        socket: &mut tcp::Socket<'static>,
+        now: Instant,
+    ) -> Option<Instant> {
         use tcp::State;
 
         let acked = socket.send_queue() < self.last_queue;
@@ -144,12 +169,19 @@ impl TcpPipe {
             }
         }
 
+        // A reset socket sends nothing more: fail later writes.
+        if socket.state() == State::Closed {
+            self.from_local.close();
+        }
+
         loop {
             if self.pending.is_none() {
-                match self.from_local.try_recv() {
-                    Ok(data) => self.pending = Some(data),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                // `try_recv` would park the thread on a send in progress.
+                let mut cx = Context::from_waker(&self.waker);
+                match self.from_local.poll_recv(&mut cx) {
+                    Poll::Ready(Some(data)) => self.pending = Some(data),
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
                         // Closing before the handshake ends would drop the
                         // connection instead of half-closing it.
                         let connecting = matches!(
@@ -202,24 +234,26 @@ impl TcpPipe {
             }
             _ => {}
         }
-        // Nobody waits on this connection: stop retransmitting to a dead peer.
+        // Nobody waits on this connection: give up on a peer that stops
+        // taking data. Not a smoltcp timeout, which counts idle time from
+        // before the FIN and also misses a peer answering zero-window probes.
         let orphaned =
             self.from_local.is_closed() && (reader_gone || self.to_local.is_none());
+        let mut deadline = None;
         if orphaned && socket.is_active() {
-            socket.set_timeout(Some(CLOSE_TIMEOUT));
-            // A live peer that keeps its window closed answers every probe,
-            // so the smoltcp timeout alone never fires.
-            match self.stalled_since {
-                Some(since) if !acked => {
-                    if now >= since + CLOSE_TIMEOUT {
-                        trace!("orphaned tcp socket made no progress, aborting");
-                        socket.abort();
-                    }
-                }
-                _ => self.stalled_since = Some(now),
+            let since = match self.stalled_since {
+                Some(since) if !acked => since,
+                _ => *self.stalled_since.insert(now),
+            };
+            if now >= since + CLOSE_TIMEOUT {
+                trace!("orphaned tcp socket made no progress, aborting");
+                socket.abort();
+            } else {
+                deadline = Some(since + CLOSE_TIMEOUT);
             }
         }
         self.last_queue = socket.send_queue();
+        deadline
     }
 
     /// Whether the socket can be removed.
@@ -518,7 +552,7 @@ impl DeviceManager {
                             let handle = sockets.add(socket);
                             bound_ports.insert(handle, local_port);
 
-                            socket_pairs.insert(handle, SenderType::Tcp(TcpPipe::new(sender, receiver)));
+                            socket_pairs.insert(handle, SenderType::Tcp(TcpPipe::new(sender, receiver, self.kick.clone())));
 
                         }
                         Socket::Udp(socket, sender, mut receiver) => {
@@ -598,10 +632,14 @@ impl DeviceManager {
                     let timestamp = Instant::now();
                     iface.poll(timestamp, &mut device, &mut sockets);
 
+                    let mut pipe_deadline: Option<Instant> = None;
                     for (handle, sender) in socket_pairs.iter_mut() {
                         match sender {
                             SenderType::Tcp(pipe) => {
-                                pipe.pump(sockets.get_mut::<tcp::Socket>(*handle), timestamp);
+                                let deadline = pipe.pump(sockets.get_mut::<tcp::Socket>(*handle), timestamp);
+                                if let Some(d) = deadline {
+                                    pipe_deadline = Some(pipe_deadline.map_or(d, |p| p.min(d)));
+                                }
                             }
                             SenderType::Udp(sender) => {
                                 let socket = sockets.get_mut::<udp::Socket>(*handle);
@@ -762,7 +800,13 @@ impl DeviceManager {
                         self.release_ephemeral_udp_port(port).await;
                     }
 
-                    next_poll = match iface.poll_delay(timestamp, &sockets) {
+                    let delay = iface.poll_delay(timestamp, &sockets).map(|delay| {
+                        match pipe_deadline {
+                            Some(d) => delay.min(d - timestamp),
+                            None => delay,
+                        }
+                    });
+                    next_poll = match delay {
                         Some(smoltcp::time::Duration::ZERO) => None,
                         Some(delay) => {
                             trace!("device poll delay: {:?}", delay);
@@ -1000,6 +1044,7 @@ mod tests {
         pipe: TcpPipe,
         reader: Option<Receiver<Bytes>>,
         writer: Option<Sender<Bytes>>,
+        kick: Arc<Notify>,
     }
 
     impl Net {
@@ -1030,15 +1075,17 @@ mod tests {
             let client = sockets.add(client);
             let (to_local, reader) = tokio::sync::mpsc::channel(1);
             let (writer, from_local) = tokio::sync::mpsc::channel(1);
+            let kick = Arc::new(Notify::new());
             Self {
                 iface,
                 device,
                 sockets,
                 client,
                 server,
-                pipe: TcpPipe::new(to_local, from_local),
+                pipe: TcpPipe::new(to_local, from_local, kick.clone()),
                 reader: Some(reader),
                 writer: Some(writer),
+                kick,
             }
         }
 
@@ -1053,9 +1100,9 @@ mod tests {
             }
         }
 
-        fn pump(&mut self, now: Instant) {
+        fn pump(&mut self, now: Instant) -> Option<Instant> {
             self.pipe
-                .pump(self.sockets.get_mut::<tcp::Socket>(self.client), now);
+                .pump(self.sockets.get_mut::<tcp::Socket>(self.client), now)
         }
 
         fn client(&self) -> &tcp::Socket<'static> {
@@ -1119,9 +1166,9 @@ mod tests {
         let mut net = Net::established();
         drop(net.reader.take());
         drop(net.writer.take());
-        net.pump(Instant::now());
+        let now = Instant::now();
+        assert_eq!(net.pump(now), Some(now + CLOSE_TIMEOUT));
         assert_eq!(net.client().state(), State::FinWait1);
-        assert_eq!(net.client().timeout(), Some(CLOSE_TIMEOUT));
     }
 
     #[test]
@@ -1154,7 +1201,7 @@ mod tests {
         drop(net.reader.take());
         net.step_at(start);
         assert_eq!(net.client().state(), State::Established, "FIN is queued");
-        assert_eq!(net.client().timeout(), Some(CLOSE_TIMEOUT));
+        assert_eq!(net.pump(start), Some(start + CLOSE_TIMEOUT));
 
         // The peer never reads but answers every zero-window probe.
         let mut secs = 0;
@@ -1163,7 +1210,7 @@ mod tests {
             assert!(secs < 120, "orphaned socket never ended");
             net.step_at(start + smoltcp::time::Duration::from_secs(secs));
         }
-        assert!(secs > 60, "aborted only after {secs}s without progress");
+        assert!(secs >= 60, "aborted only after {secs}s without progress");
         assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
     }
 
@@ -1182,5 +1229,52 @@ mod tests {
             net.step_at(start + smoltcp::time::Duration::from_secs(secs));
             assert!(net.client().is_active(), "aborted after {secs}s");
         }
+    }
+
+    #[test]
+    fn closing_after_a_long_idle_sends_a_fin() {
+        let mut net = Net::established();
+        let later = Instant::now() + smoltcp::time::Duration::from_secs(120);
+        net.step_at(later);
+        drop(net.reader.take());
+        drop(net.writer.take());
+        net.pump(later);
+        assert_eq!(net.client().state(), State::FinWait1);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        assert_eq!(net.server().state(), State::CloseWait, "FIN, not RST");
+    }
+
+    #[test]
+    fn writes_fail_after_a_reset_with_unread_data() {
+        let mut net = Net::established();
+        net.server().set_nagle_enabled(false);
+        net.server().send_slice(b"hello").unwrap();
+        net.step();
+        net.server().send_slice(b"world").unwrap();
+        net.step();
+        net.server().abort();
+        net.step();
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "unread data is kept for the reader");
+        let writer = net.writer.take().unwrap();
+        assert!(writer.try_send(Bytes::from_static(b"x")).is_err());
+
+        let mut reader = net.reader.take().unwrap();
+        assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+        net.pump(Instant::now());
+        assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+    }
+
+    #[test]
+    fn a_write_kicks_the_device_through_the_pipe() {
+        use futures::FutureExt;
+
+        let mut net = Net::established();
+        while net.kick.notified().now_or_never().is_some() {}
+        net.pump(Instant::now());
+        let writer = net.writer.as_ref().unwrap();
+        writer.try_send(Bytes::from_static(b"x")).unwrap();
+        assert!(net.kick.notified().now_or_never().is_some());
     }
 }
