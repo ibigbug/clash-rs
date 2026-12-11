@@ -15,5 +15,4 @@ pub(super) const SESSION_ID_LEN_IDX: usize =
     TLS_HEADER_SIZE + 1 + 3 + 2 + TLS_RANDOM_SIZE;
 pub(super) const TLS_HMAC_HEADER_SIZE: usize = TLS_HEADER_SIZE + HMAC_SIZE;
 
-pub(super) const COPY_BUF_SIZE: usize = 4096;
 pub(super) const HMAC_SIZE: usize = 4;

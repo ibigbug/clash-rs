@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
 use std::{io, ptr::copy_nonoverlapping, sync::Arc};
-use stream::{ProxyTlsStream, VerifiedStream};
+use stream::{ProxyTlsStream, verified_stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use utils::Hmac;
@@ -71,7 +71,7 @@ impl Client {
                  supported, perform fake request"
             );
 
-            tls.get_mut().0.fake_request = true;
+            tls.get_mut().0.set_fake_request();
             fake_request(tls).await?;
 
             return Err(io::Error::other(
@@ -96,12 +96,9 @@ impl Client {
             Hmac::new(&self.password, (&server_random, "S".as_bytes()));
 
         // now the shadow tls stream is connected, we can use it to send data
-        let verified_stream = VerifiedStream::new(
-            tls.into_inner().0.raw,
-            hmac_client,
-            hmac_server,
-            Some(hmac_nop),
-        );
+        let (raw, leftover) = tls.into_inner().0.into_parts();
+        let verified_stream =
+            verified_stream(raw, leftover, hmac_client, hmac_server, Some(hmac_nop));
 
         Ok(Box::new(verified_stream))
     }
