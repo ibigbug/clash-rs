@@ -1,7 +1,6 @@
 //! AnyTLS inbound listener — thin orchestrator.
 
 use crate::app::net::SocketMark;
-mod datagram;
 mod framing;
 mod handler;
 mod tls;

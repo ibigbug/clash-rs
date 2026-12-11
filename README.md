@@ -30,6 +30,18 @@ Full user documentation — including features, supported platforms, installatio
 - [REST API & Controller](https://docs.watfaq.com/clash/en/guides/api/) — HTTP/WebSocket controller API
 - [Developer Guide](https://docs.watfaq.com/clash/en/development/) — Workspace layout, concurrency, graceful shutdown, and error handling
 
+## 🤖 MCP & AI Assistant
+
+ClashRS serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at `/mcp` on the external controller, so AI agents can explain routes, inspect failed connections, suggest rules and switch nodes. It is on whenever `external-controller` is set; turn it off with:
+
+```yaml
+mcp:
+  enable: false
+```
+
+- **AI agents**: `claude mcp add --transport http clash-rs http://127.0.0.1:9090/mcp`. Agents sign in with OAuth from this machine; you approve each one and choose read, write or admin access in the browser.
+- **Dashboard**: the **AI Assistant** page chats with Claude or any OpenAI-compatible model (OpenAI, DeepSeek, OpenRouter, Ollama, ...) and asks before any change. Authorized agents are listed under Settings → MCP.
+
 ## 📦 Downloads & Clients
 
 - **Prebuilt Binaries**: [GitHub Releases](https://github.com/Watfaq/clash-rs/releases)

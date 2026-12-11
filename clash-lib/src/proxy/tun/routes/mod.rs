@@ -6,12 +6,12 @@
 //! Linux and FreeBSD also provide `setup_policy_routing`, which sends all
 //! traffic to the TUN while our own still reaches the network.
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 #[cfg(any(target_os = "freebsd", test))]
-mod freebsd_route_get;
+mod freebsd_route_msg;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -147,6 +147,8 @@ fn add_routes(
     if cfg.route_all {
         return platform::setup_policy_routing(cfg, tun_iface);
     }
+    #[cfg(target_os = "freebsd")]
+    freebsd::check_route_table(cfg)?;
     for r in &distinct(cfg.routes.clone()) {
         add_route(tun_iface, r)?;
     }
