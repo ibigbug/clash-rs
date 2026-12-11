@@ -20,8 +20,7 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         AnyOutboundDatagram,
-        datagram::{UdpPacket, sink_closed},
-        packet_datagram::{PacketIo, check_sent},
+        datagram::{PacketIo, UdpPacket, check_sent, sink_closed},
     },
     session::SocksAddr,
 };
@@ -270,7 +269,7 @@ impl DatagramReceive for ShadowsocksUdpIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::packet_datagram::PacketDatagram;
+    use crate::proxy::datagram::PacketDatagram;
     use futures::{Sink, Stream};
     use std::{pin::Pin, sync::Arc};
 

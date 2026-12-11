@@ -6,8 +6,8 @@ use crate::{
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
     config::internal::listener::InboundUser,
     proxy::{
+        datagram::PacketDatagram,
         inbound::InboundHandlerTrait,
-        packet_datagram::PacketDatagram,
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
         utils::{
             ToCanonical, apply_tcp_options, new_udp_socket,

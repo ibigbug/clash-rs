@@ -1,62 +1,4 @@
-use crate::session::SocksAddr;
-use std::fmt::{Debug, Display, Formatter};
-
-#[derive(Clone)]
-pub struct UdpPacket {
-    pub data: Vec<u8>,
-    pub src_addr: SocksAddr,
-    /// Logical destination for this packet. For fake-IP setups the dispatcher
-    /// rewrites this to the resolved domain before forwarding, so proxy
-    /// outbounds always see the intended domain rather than a fake-IP.
-    pub dst_addr: SocksAddr,
-    /// Authenticated user name from SS2022 EIH, propagated to the dispatcher
-    /// session for per-user traffic attribution. `None` for all other
-    /// protocols.
-    pub inbound_user: Option<String>,
-}
-
-impl Default for UdpPacket {
-    fn default() -> Self {
-        Self {
-            data: Vec::new(),
-            src_addr: SocksAddr::any_ipv4(),
-            dst_addr: SocksAddr::any_ipv4(),
-            inbound_user: None,
-        }
-    }
-}
-
-impl Debug for UdpPacket {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UdpPacket")
-            .field("src_addr", &self.src_addr)
-            .field("dst_addr", &self.dst_addr)
-            .finish()
-    }
-}
-
-impl Display for UdpPacket {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "UDP Packet from {} to {} with {} bytes",
-            self.src_addr,
-            self.dst_addr,
-            self.data.len()
-        )
-    }
-}
-
-impl UdpPacket {
-    pub fn new(data: Vec<u8>, src_addr: SocksAddr, dst_addr: SocksAddr) -> Self {
-        Self {
-            data,
-            src_addr,
-            dst_addr,
-            inbound_user: None,
-        }
-    }
-}
+use super::sink_closed;
 
 /// Send-side state for a `Sink<UdpPacket>` that frames packets onto a byte
 /// stream (UDP-over-TCP style outbounds).
@@ -96,33 +38,6 @@ impl StreamSendState {
 
 fn broken_err(kind: std::io::ErrorKind, msg: &str) -> std::io::Error {
     sink_closed(kind, format!("udp stream unusable after: {msg}"))
-}
-
-/// Marks an error from a `Sink<UdpPacket>` after which the sink will never
-/// accept another packet, so the caller should end the session instead of
-/// retrying (and logging) every later packet. Errors without this marker
-/// may be transient (e.g. one unreachable destination on a UDP socket).
-#[derive(Debug)]
-pub(crate) struct SinkClosed(String);
-
-impl Display for SinkClosed {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for SinkClosed {}
-
-pub(crate) fn sink_closed(
-    kind: std::io::ErrorKind,
-    msg: impl Into<String>,
-) -> std::io::Error {
-    std::io::Error::new(kind, SinkClosed(msg.into()))
-}
-
-/// Whether `e` reports a sink that can never send again (see [`SinkClosed`]).
-pub(crate) fn is_sink_closed(e: &std::io::Error) -> bool {
-    e.get_ref().is_some_and(|inner| inner.is::<SinkClosed>())
 }
 
 impl StreamSendState {
@@ -339,11 +254,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         // The stream is closed: later frames are refused, not queued.
         let err = st.start(BytesMut::from(&b"y"[..])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
     }
 
     #[tokio::test]
@@ -364,7 +285,10 @@ mod tests {
         assert_eq!(w.out, b"fra");
         let err = st.start(BytesMut::from(&b"x"[..])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
     }
 
     #[tokio::test]
@@ -385,12 +309,18 @@ mod tests {
         w.fail_after = None;
         let err = st.start(BytesMut::from(&b"frame-two"[..])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         let err = std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         assert_eq!(w.out, b"fra", "nothing written after the fragment");
     }
 
@@ -411,7 +341,10 @@ mod tests {
         w.fail_after = None;
         let err = st.start(BytesMut::from(&b"next"[..])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         assert!(w.out.is_empty());
     }
 
@@ -425,7 +358,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         assert_eq!(w.shutdowns, 1, "stream shut down despite send failure");
 
         // Retrying close still reaches the stream instead of erroring early,
@@ -434,7 +370,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         assert_eq!(w.shutdowns, 2);
     }
 
@@ -457,7 +396,10 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             "flush error kept"
         );
-        assert!(super::is_sink_closed(&err), "error marks the sink closed");
+        assert!(
+            crate::proxy::datagram::is_sink_closed(&err),
+            "error marks the sink closed"
+        );
         assert!(
             st.start(BytesMut::from(&b"x"[..])).is_err(),
             "sink is broken"

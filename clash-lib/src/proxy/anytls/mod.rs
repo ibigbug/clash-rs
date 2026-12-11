@@ -32,9 +32,8 @@ pub mod inbound;
 pub(crate) fn new_datagram(
     stream: AnyStream,
     peer: crate::session::SocksAddr,
-) -> super::framed_datagram::FramedDatagram<super::framed_datagram::LengthPacketCodec>
-{
-    use super::framed_datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec};
+) -> super::datagram::FramedDatagram<super::datagram::LengthPacketCodec> {
+    use super::datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec};
     FramedDatagram::new(
         stream,
         LengthPacketCodec::new(peer, EmptyPacket::Deliver),

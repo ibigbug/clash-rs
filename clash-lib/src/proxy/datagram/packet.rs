@@ -9,7 +9,7 @@ use std::{
 use futures::{Sink, Stream};
 use tracing::{debug, warn};
 
-use super::datagram::UdpPacket;
+use super::UdpPacket;
 
 /// A packet socket driven by [`PacketDatagram`].
 ///

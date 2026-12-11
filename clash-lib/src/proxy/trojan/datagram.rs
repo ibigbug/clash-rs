@@ -139,7 +139,7 @@ mod tests {
     use super::*;
     use crate::proxy::{
         AnyStream,
-        framed_datagram::{FramedDatagram, tests::SplitStream},
+        datagram::{FramedDatagram, SplitStream},
     };
     use std::io;
     use tokio::io::AsyncReadExt;

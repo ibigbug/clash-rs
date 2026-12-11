@@ -16,9 +16,8 @@ use tokio::{io::ReadBuf, net::UdpSocket};
 use tracing::{info, warn};
 
 use super::{
-    datagram::UdpPacket,
+    datagram::{PacketDatagram, PacketIo, UdpPacket, check_sent},
     inbound::InboundHandlerTrait,
-    packet_datagram::{PacketDatagram, PacketIo, check_sent},
     utils::apply_tcp_options,
 };
 

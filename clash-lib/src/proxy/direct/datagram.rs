@@ -1,8 +1,7 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::{
-        datagram::UdpPacket,
-        packet_datagram::{PacketIo, check_sent},
+        datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
     },
     session::SocksAddr,
@@ -203,9 +202,7 @@ impl PacketIo for DirectUdpIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        app::dns::MockClashResolver, proxy::packet_datagram::PacketDatagram,
-    };
+    use crate::{app::dns::MockClashResolver, proxy::datagram::PacketDatagram};
     use futures::{SinkExt, StreamExt};
     use std::{collections::HashSet, net::Ipv4Addr, sync::Arc, time::Duration};
     use tokio::net::UdpSocket;

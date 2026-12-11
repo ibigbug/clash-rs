@@ -20,7 +20,7 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         AnyOutboundDatagram, AnyOutboundHandler, AnyStream,
-        direct::datagram::DirectUdpIo, packet_datagram::PacketDatagram,
+        datagram::PacketDatagram, direct::datagram::DirectUdpIo,
     },
     session::{Network, Session, SocksAddr, Type},
 };

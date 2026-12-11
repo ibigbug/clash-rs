@@ -17,7 +17,7 @@ use crate::{
     },
     common::errors::new_io_error,
     proxy::{
-        channel_datagram::ChannelDatagram, datagram::UdpPacket,
+        datagram::{ChannelDatagram, UdpPacket},
         utils::must_bind_socket_on_interface,
     },
     session::{Session, SocksAddr},
