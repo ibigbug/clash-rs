@@ -75,24 +75,18 @@ pub enum Rotation {
 }
 
 impl Store {
-    /// Creates the state file only when it is missing; never replaces an
-    /// unreadable one.
+    /// A missing file starts empty and is written on the first grant; an
+    /// unreadable one is never replaced.
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let invalid =
             |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
-        let (state, fresh) = match std::fs::read_to_string(path) {
-            Ok(s) => {
-                let state: State = serde_yaml::from_str(&s)
-                    .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-                (state, false)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                State {
-                    key: random_token(32),
-                    grants: HashMap::new(),
-                },
-                true,
-            ),
+        let state = match std::fs::read_to_string(path) {
+            Ok(s) => serde_yaml::from_str(&s)
+                .map_err(|e| invalid(format!("{}: {e}", path.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State {
+                key: random_token(32),
+                grants: HashMap::new(),
+            },
             Err(e) => return Err(e),
         };
         let key = URL_SAFE_NO_PAD
@@ -100,15 +94,11 @@ impl Store {
             .ok()
             .filter(|k| k.len() >= 32)
             .ok_or_else(|| invalid(format!("{}: invalid key", path.display())))?;
-        let store = Self {
+        Ok(Self {
             path: path.to_owned(),
             key,
             state: Mutex::new(state),
-        };
-        if fresh {
-            store.save(&store.state.lock().unwrap())?;
-        }
-        Ok(store)
+        })
     }
 
     /// Writes through a fresh 0600 temp file, then renames it into place.
@@ -255,6 +245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.yaml");
         let store = Store::load(&path).unwrap();
+        assert!(!path.exists());
         let gid = store
             .insert_grant(Grant {
                 client_id: "https://example.com/client.json".into(),

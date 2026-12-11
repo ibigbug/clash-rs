@@ -515,12 +515,13 @@ pub struct Config {
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,
-    /// MCP server at `/mcp` on the external controller. Dashboards use the
-    /// controller secret; AI agents on this machine authorize with OAuth.
+    /// MCP server at `/mcp` on the external controller, on by default.
+    /// Dashboards use the controller secret; AI agents on this machine
+    /// authorize with OAuth.
     /// # Example
     /// ```yaml
     /// mcp:
-    ///   enable: true
+    ///   enable: false
     /// ```
     pub mcp: Option<McpConfig>,
     /// Outbound interface name or local IP address to use when TUN is enabled.
@@ -596,7 +597,7 @@ impl TryFrom<PathBuf> for Config {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct McpConfig {
-    #[serde(default)]
+    #[serde(default = "crate::common::utils::default_bool_true")]
     pub enable: bool,
 }
 

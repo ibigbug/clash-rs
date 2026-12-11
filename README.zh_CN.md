@@ -32,13 +32,11 @@
 
 ## 🤖 MCP 与 AI 助手
 
-ClashRS 可以在外部控制器上提供 [Model Context Protocol](https://modelcontextprotocol.io/) 端点，让 AI 智能体解释路由、查看失败连接、推荐规则和切换节点：
+ClashRS 在外部控制器的 `/mcp` 提供 [Model Context Protocol](https://modelcontextprotocol.io/) 端点，让 AI 智能体解释路由、查看失败连接、推荐规则和切换节点。只要设置了 `external-controller` 就会开启，如需关闭：
 
 ```yaml
-external-controller: 127.0.0.1:9090
-secret: "change-me"
 mcp:
-  enable: true
+  enable: false
 ```
 
 - **AI 智能体**：`claude mcp add --transport http clash-rs http://127.0.0.1:9090/mcp`。智能体只能从本机通过 OAuth 登录，每个都需要你在浏览器中批准，并选择读取、写入或管理权限。

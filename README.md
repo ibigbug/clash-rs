@@ -32,13 +32,11 @@ Full user documentation — including features, supported platforms, installatio
 
 ## 🤖 MCP & AI Assistant
 
-ClashRS can serve a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint on the external controller, so AI agents can explain routes, inspect failed connections, suggest rules and switch nodes:
+ClashRS serves a [Model Context Protocol](https://modelcontextprotocol.io/) endpoint at `/mcp` on the external controller, so AI agents can explain routes, inspect failed connections, suggest rules and switch nodes. It is on whenever `external-controller` is set; turn it off with:
 
 ```yaml
-external-controller: 127.0.0.1:9090
-secret: "change-me"
 mcp:
-  enable: true
+  enable: false
 ```
 
 - **AI agents**: `claude mcp add --transport http clash-rs http://127.0.0.1:9090/mcp`. Agents sign in with OAuth from this machine; you approve each one and choose read, write or admin access in the browser.

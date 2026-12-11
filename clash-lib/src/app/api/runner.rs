@@ -142,10 +142,6 @@ impl Runner for ApiRunner {
             })
             .ok()
         });
-        #[cfg(not(feature = "mcp"))]
-        if controller_cfg.mcp {
-            warn!("`mcp` is enabled but this build has no MCP support");
-        }
         #[cfg(feature = "mcp")]
         let (mcp_components, log_source) =
             (components.clone(), self.log_source.clone());
