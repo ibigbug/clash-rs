@@ -133,15 +133,20 @@ export function Chat() {
     staleTime: 60_000,
   });
 
-  const setItems = (update: (prev: Item[]) => Item[]) =>
-    setItemsState((prev) => (session.items = update(prev)));
+  // Through the session, so updates still land after the page unmounts.
+  const setItems = (update: (prev: Item[]) => Item[]) => {
+    session.items = update(session.items);
+    setItemsState(session.items);
+  };
+  const generation = useRef(0);
   const patchTool = (id: string, patch: Partial<Extract<Item, { kind: 'tool' }>>) =>
     setItems((prev) => prev.map((it) => (it.kind === 'tool' && it.id === id ? { ...it, ...patch } : it)));
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' });
   }, [items]);
-  useEffect(() => () => abortRef.current?.abort(), []);
+  // Leaving the page stops the turn and declines pending approvals.
+  useEffect(() => () => stopRef.current(), []);
 
   const decide = (id: string, ok: boolean) => {
     approvals.current.get(id)?.(ok);
@@ -153,6 +158,8 @@ export function Chat() {
     approvals.current.forEach((resolve) => resolve(false));
     approvals.current.clear();
   }
+  const stopRef = useRef(stop);
+  stopRef.current = stop;
 
   async function send(text: string) {
     text = text.trim();
@@ -162,9 +169,14 @@ export function Chat() {
     const abort = new AbortController();
     abortRef.current = abort;
     setItems((prev) => [...prev, { kind: 'user', text }]);
+    // A newer chat (New chat, provider switch) must not receive this turn's output.
+    const gen = generation.current;
+    const current = () => generation.current === gen;
+    const put = (update: (prev: Item[]) => Item[]) => { if (current()) setItems(update); };
+    const patchToolIf = (id: string, patch: Partial<Extract<Item, { kind: 'tool' }>>) => { if (current()) patchTool(id, patch); };
     const hooks: ChatHooks = {
           onText: (delta) => {
-            setItems((prev) => {
+            put((prev) => {
               const last = prev[prev.length - 1];
               if (last?.kind === 'assistant') {
                 return [...prev.slice(0, -1), { ...last, text: last.text + delta }];
@@ -173,30 +185,42 @@ export function Chat() {
             });
           },
           onToolStart: (id, name, toolInput, needsApproval) => {
-            setItems((prev) => [...prev, { kind: 'tool', id, name, input: toolInput, state: needsApproval ? 'pending' : 'running' }]);
+            put((prev) => [...prev, { kind: 'tool', id, name, input: toolInput, state: needsApproval ? 'pending' : 'running' }]);
           },
           approve: (id) =>
             new Promise<boolean>((resolve) => {
               approvals.current.set(id, (ok) => {
-                if (ok) patchTool(id, { state: 'running' });
+                if (ok) patchToolIf(id, { state: 'running' });
                 resolve(ok);
               });
             }),
-          onToolDone: (id, output, state) => patchTool(id, { output, state }),
+          onToolDone: (id, output, state) => patchToolIf(id, { output, state }),
     };
     const common = { tools: tools.data, signal: abort.signal, hooks };
-    try {
-      let end: TurnEnd;
-      if (config.provider === 'anthropic') {
-        session.anthropic = withUserText(session.anthropic, text);
-        end = await runAnthropicTurn({ ...common, config: config.anthropic, history: session.anthropic });
-      } else {
-        session.openai.push({ role: 'user', content: text });
-        end = await runOpenAITurn({ ...common, config: config.openai, history: session.openai });
+    // A turn that ends before any model step leaves the history as it was,
+    // so a failed or refused message is not resent with the next one.
+    const provider = config.provider;
+    const before = [...session[provider]];
+    const history = provider === 'anthropic'
+      ? (session.anthropic = withUserText(session.anthropic, text))
+      : (session.openai = [...session.openai, { role: 'user', content: text }]);
+    const started = history.length;
+    const rollback = () => {
+      if (current() && history.length === started) {
+        if (provider === 'anthropic') session.anthropic = before as AnthropicMessage[];
+        else session.openai = before as OpenAIMessage[];
       }
-      if (end === 'refusal') setItems((prev) => [...prev, { kind: 'notice', text: t('chat.refusal') }]);
-      if (end === 'aborted') setItems((prev) => [...prev, { kind: 'notice', text: t('chat.stopped') }]);
+    };
+    try {
+      const end: TurnEnd = provider === 'anthropic'
+        ? await runAnthropicTurn({ ...common, config: config.anthropic, history: session.anthropic })
+        : await runOpenAITurn({ ...common, config: config.openai, history: session.openai });
+      if (end !== 'done') rollback();
+      if (end === 'limit') put((prev) => [...prev, { kind: 'notice', text: t('chat.stepLimit') }]);
+      if (end === 'refusal') put((prev) => [...prev, { kind: 'notice', text: t('chat.refusal') }]);
+      if (end === 'aborted') put((prev) => [...prev, { kind: 'notice', text: t('chat.stopped') }]);
     } catch (err) {
+      rollback();
       const status = err instanceof Anthropic.APIError || err instanceof ProviderError ? err.status : undefined;
       const authFailed = status === 401 || status === 403;
       const text = authFailed
@@ -206,16 +230,17 @@ export function Chat() {
           : err instanceof TypeError && config.provider === 'openai'
             ? t('chat.errorNetwork', { error: err.message })
             : t('chat.errorOther', { error: err instanceof Error ? err.message : String(err) });
-      setItems((prev) => [...prev, { kind: 'notice', text, error: true }]);
-      if (authFailed) setEditing(true);
+      put((prev) => [...prev, { kind: 'notice', text, error: true }]);
+      if (authFailed && current()) setEditing(true);
     } finally {
-      abortRef.current = null;
+      if (abortRef.current === abort) abortRef.current = null;
       setBusy(false);
     }
   }
 
   function newChat() {
     stop();
+    generation.current += 1;
     session.anthropic = [];
     session.openai = [];
     setItems(() => []);
@@ -311,7 +336,11 @@ export function Chat() {
           if (item.kind === 'assistant') {
             return (
               <div key={i} className="chat-md max-w-[90%] text-[14px]" style={{ color: 'var(--color-text-primary)' }}>
-                <Markdown remarkPlugins={[remarkGfm]} components={{ a: (props) => <a {...props} target="_blank" rel="noreferrer" /> }}>
+                <Markdown remarkPlugins={[remarkGfm]} components={{
+                  a: (props) => <a {...props} target="_blank" rel="noreferrer" />,
+                  // Images would load on their own, so tool output could leak through a URL.
+                  img: ({ alt }) => (alt ? <span>[{alt}]</span> : null),
+                }}>
                   {item.text}
                 </Markdown>
               </div>

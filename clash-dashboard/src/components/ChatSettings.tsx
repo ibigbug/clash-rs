@@ -38,7 +38,8 @@ export function ChatSettings({ config, onSave }: {
     if (provider === 'anthropic' && !next.baseUrl && next.apiKey && !next.apiKey.startsWith('sk-ant-')) {
       return setError(t('chat.apiKeyInvalid'));
     }
-    if (provider === 'openai' && !/^https?:\/\//.test(next.baseUrl)) return setError(t('chat.baseUrlInvalid'));
+    const needsUrl = provider === 'openai' || next.baseUrl !== '';
+    if (needsUrl && !/^https?:\/\/[^/]/.test(next.baseUrl)) return setError(t('chat.baseUrlInvalid'));
     if (!next.model) return setError(t('chat.modelMissing'));
     if (provider === 'anthropic' && !next.apiKey) return setError(t('chat.needKey'));
     setDrafts((d) => ({ ...d, [provider]: { ...next, apiKey: '' } }));

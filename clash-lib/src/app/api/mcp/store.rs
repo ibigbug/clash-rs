@@ -157,29 +157,27 @@ impl Store {
         generation: u64,
         client_id: Option<&str>,
     ) -> std::io::Result<Rotation> {
-        {
-            let st = self.state.lock().unwrap();
-            match st.grants.get(gid) {
-                None => return Ok(Rotation::Rejected),
-                Some(g) if client_id.is_some_and(|c| c != g.client_id) => {
-                    return Ok(Rotation::Rejected);
-                }
-                Some(g) if g.generation != generation => {
-                    drop(st);
-                    warn!("MCP refresh token reused, revoking grant {gid}");
-                    self.revoke(gid)?;
-                    return Ok(Rotation::Rejected);
-                }
-                Some(_) => {}
+        // Check and bump under one lock, so concurrent reuse still revokes.
+        let res = self.update(|st| match st.grants.get_mut(gid) {
+            None => Rotation::Rejected,
+            Some(g) if client_id.is_some_and(|c| c != g.client_id) => {
+                Rotation::Rejected
             }
-        }
-        self.update(|st| match st.grants.get_mut(gid) {
             Some(g) if g.generation == generation => {
                 g.generation += 1;
                 Rotation::Rotated(g.clone())
             }
-            _ => Rotation::Rejected,
-        })
+            Some(_) => {
+                warn!("MCP refresh token reused, revoking grant {gid}");
+                st.grants.remove(gid);
+                Rotation::Rejected
+            }
+        });
+        // Fail closed when the state cannot be saved.
+        if res.is_err() {
+            self.state.lock().unwrap().grants.remove(gid);
+        }
+        res
     }
 
     pub fn touch(&self, gid: &str) {

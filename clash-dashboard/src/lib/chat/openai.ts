@@ -1,7 +1,7 @@
 import type { McpTool } from '../mcp';
 import {
   ProviderError, SYSTEM, executeCall, toolParameters,
-  type ChatHooks, type ProviderConfig, type TurnEnd,
+  type ChatHooks, type ProviderConfig, type TurnEnd, MAX_STEPS,
 } from './common';
 
 /** Chat Completions message, as OpenAI-compatible servers accept it. */
@@ -20,14 +20,13 @@ interface StreamChunk {
   choices?: Array<{
     delta?: {
       content?: string | null;
-      tool_calls?: Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }>;
+      tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
     };
     finish_reason?: string | null;
   }>;
   error?: { message?: string };
 }
 
-const MAX_STEPS = 30;
 
 function endpoint(baseUrl: string): string {
   const base = baseUrl.trim().replace(/\/+$/, '');
@@ -49,16 +48,21 @@ async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl).replace(/\r$/, '');
-      buf = buf.slice(nl + 1);
-      if (line.startsWith('data:')) yield line.slice(5).trim();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buf += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (line.startsWith('data:')) yield line.slice(5).trim();
+      }
+      if (done) return;
     }
+  } finally {
+    // Also runs when the caller stops early, e.g. on [DONE] or an error.
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -104,15 +108,16 @@ async function complete(
       hooks.onText(choice.delta.content);
     }
     for (const tc of choice.delta?.tool_calls ?? []) {
-      const call = (calls[tc.index] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
+      // Without an index, a new id starts a new call.
+      const index = tc.index ?? (tc.id && !calls.some((c) => c?.id === tc.id) ? calls.length : Math.max(calls.length - 1, 0));
+      const call = (calls[index] ??= { id: '', type: 'function', function: { name: '', arguments: '' } });
       if (tc.id) call.id = tc.id;
-      if (tc.function?.name) call.function.name += tc.function.name;
+      // Some servers repeat the full name in every chunk.
+      if (tc.function?.name && call.function.name !== tc.function.name) call.function.name += tc.function.name;
       if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
     }
     if (choice.finish_reason) finish = choice.finish_reason;
   }
-  // Some servers omit ids; the reply must still pair results with calls.
-  calls.forEach((c, i) => { if (!c.id) c.id = `call_${Date.now()}_${i}`; });
   return { text, calls: calls.filter(Boolean), finish };
 }
 
@@ -135,13 +140,20 @@ export async function runOpenAITurn(opts: {
   }));
   const byName = new Map(opts.tools.map((t) => [t.name, t]));
 
-  for (let step = 0; step < MAX_STEPS && !signal.aborted; step++) {
+  for (let step = 0; step < MAX_STEPS; step++) {
+    if (signal.aborted) return 'aborted';
     let reply: Awaited<ReturnType<typeof complete>>;
     try {
       reply = await complete(config, history, tools, hooks, signal);
     } catch (err) {
       if (signal.aborted) return 'aborted';
       throw err;
+    }
+    // Ids must pair results with calls; some servers omit or reuse them.
+    const used = new Set(history.flatMap((m) => (m.role === 'assistant' && m.tool_calls ? m.tool_calls.map((c) => c.id) : [])));
+    for (const c of reply.calls) {
+      if (!c.id || used.has(c.id)) c.id = `call_${crypto.randomUUID()}`;
+      used.add(c.id);
     }
     if (reply.calls.length === 0) {
       history.push({ role: 'assistant', content: reply.text });
@@ -165,5 +177,5 @@ export async function runOpenAITurn(opts: {
     }
     history.push({ role: 'assistant', content: reply.text || null, tool_calls: reply.calls }, ...results);
   }
-  return 'aborted';
+  return signal.aborted ? 'aborted' : 'limit';
 }

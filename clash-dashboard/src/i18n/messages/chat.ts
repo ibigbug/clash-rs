@@ -17,7 +17,8 @@ export const chat = defineMessages({
     openaiHint: 'Any Chat Completions endpoint with tool calling. It must allow requests from the browser (CORS). The key stays in this browser.',
     errorNetwork: 'Cannot reach the endpoint ({error}). Check the URL, and that it allows browser requests (CORS).',
 
-    apiKeyHint: 'Kept in this browser and sent only to api.anthropic.com.',
+    apiKeyHint: 'Kept in this browser and sent only to the base URL above (api.anthropic.com when empty).',
+    stepLimit: 'Stopped after 30 model steps. Send a message to continue.',
     apiKeyInvalid: 'That is not an Anthropic API key. Keys start with sk-ant-.',
     model: 'Model',
     save: 'Save',
@@ -64,7 +65,8 @@ export const chat = defineMessages({
     openaiHint: '支持任何带工具调用的 Chat Completions 接口，需允许浏览器跨域请求（CORS）。密钥只保存在本浏览器。',
     errorNetwork: '无法连接接口（{error}）。请检查地址，并确认它允许浏览器跨域请求（CORS）。',
 
-    apiKeyHint: '仅保存在本浏览器，只发送给 api.anthropic.com。',
+    apiKeyHint: '仅保存在本浏览器，只发送给上面的接口地址（留空时为 api.anthropic.com）。',
+    stepLimit: '已执行 30 步模型调用，先停在这里。发送消息可继续。',
     apiKeyInvalid: '这不是 Anthropic API 密钥，密钥以 sk-ant- 开头。',
     model: '模型',
     save: '保存',

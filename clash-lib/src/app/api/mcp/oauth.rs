@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use axum::{
     Form, Json,
-    extract::{Query, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
@@ -106,6 +107,7 @@ pub struct Pending {
 }
 
 const MAX_BAD_SECRETS: usize = 5;
+const MAX_PENDING: usize = 32;
 const BAD_SECRET_WINDOW: Duration = Duration::from_secs(60);
 
 impl Pending {
@@ -132,10 +134,19 @@ impl Pending {
 fn base_url(headers: &HeaderMap) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let name = match host.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => h,
+        Some(_) if !host.ends_with(']') => return None,
         _ => host,
     };
     is_loopback_host(name).then(|| format!("http://{host}"))
+}
+
+/// The TCP peer is this machine. IPC listeners carry no peer address and
+/// are local by construction.
+fn local_peer(req: &Request) -> bool {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback())
 }
 
 fn resource_of(base: &str) -> String {
@@ -196,7 +207,7 @@ fn www_authenticate(base: &str, scope: &str, error: Option<&str>) -> HeaderValue
 
 /// Every route on the agent listener answers only to loopback Host names.
 pub async fn require_loopback_host(req: Request, next: Next) -> Response {
-    if base_url(req.headers()).is_none() {
+    if base_url(req.headers()).is_none() || !local_peer(&req) {
         return bad_host();
     }
     if !loopback_origin(req.headers()) {
@@ -219,13 +230,22 @@ pub async fn require_token(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned);
-    let base = base_url(req.headers());
+    // Everything but the controller secret needs a local peer and Host.
+    let base = base_url(req.headers()).filter(|_| local_peer(&req));
+    let local_page = base.is_some() && loopback_origin(req.headers());
     let controller = match (&gate.secret, &bearer) {
         (Some(secret), Some(token)) => {
             constant_time_eq(token.as_bytes(), secret.as_bytes())
         }
         // Without a secret, only this machine's own pages and native clients.
-        (None, None) => base.is_some() && loopback_origin(req.headers()),
+        (None, None) => local_page,
+        // A leftover dashboard secret, as the REST API ignores it too.
+        (None, Some(token)) => {
+            local_page
+                && gate.shared.as_ref().is_none_or(|s| {
+                    s.store.verify(token, TokenKind::Access).is_none()
+                })
+        }
         _ => false,
     };
     if controller {
@@ -346,7 +366,11 @@ pub async fn authorize_get(
         admin_requested,
         shared.secret.is_some(),
     );
-    shared.pending.requests.lock().unwrap().insert(
+    let mut requests = shared.pending.requests.lock().unwrap();
+    if requests.len() >= MAX_PENDING {
+        return error_page("too many pending authorization requests, try later");
+    }
+    requests.insert(
         rid,
         AuthRequest {
             client,
@@ -384,6 +408,16 @@ pub async fn authorize_post(
     Form(f): Form<ConsentForm>,
 ) -> Response {
     shared.pending.prune();
+    // Unknown ids must not count against the secret lockout.
+    if !shared
+        .pending
+        .requests
+        .lock()
+        .unwrap()
+        .contains_key(&f.request_id)
+    {
+        return error_page("authorization request expired, start again");
+    }
     if f.action == "approve"
         && let Some(secret) = &shared.secret
     {
@@ -751,6 +785,26 @@ fn consent_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_url_needs_loopback_host_and_valid_port() {
+        let base = |host: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            base_url(&h)
+        };
+        for ok in ["localhost", "127.0.0.1:9090", "[::1]", "[::1]:9090"] {
+            assert_eq!(base(ok), Some(format!("http://{ok}")), "{ok}");
+        }
+        for bad in [
+            "localhost:",
+            "127.0.0.1:99999",
+            "evil.example",
+            "10.0.0.1:9090",
+        ] {
+            assert_eq!(base(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn origin_must_be_loopback() {

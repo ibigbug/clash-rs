@@ -78,7 +78,10 @@ export interface ChatHooks {
   onToolDone(id: string, output: string, state: 'done' | 'error' | 'denied'): void;
 }
 
-export type TurnEnd = 'done' | 'refusal' | 'aborted';
+export type TurnEnd = 'done' | 'refusal' | 'aborted' | 'limit';
+
+/** Model calls per user turn, so a tool loop cannot run forever. */
+export const MAX_STEPS = 30;
 
 /** An HTTP error from a model provider, for providers without a typed SDK. */
 export class ProviderError extends Error {
@@ -114,6 +117,10 @@ export async function executeCall(
   if (needsApproval && !(await hooks.approve(id))) {
     hooks.onToolDone(id, 'declined', 'denied');
     return { content: 'The user declined this action.', isError: true };
+  }
+  if (signal.aborted) {
+    hooks.onToolDone(id, 'stopped', 'denied');
+    return { content: 'Not executed: the user stopped this turn.', isError: true };
   }
   try {
     const out = await callTool(name, input, signal);

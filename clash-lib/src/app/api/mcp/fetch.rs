@@ -113,8 +113,12 @@ pub async fn get_public_https(
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
         .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-        .map_err(|e| e.to_string())?;
+    let server_name = match url.host() {
+        Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4).into(),
+        Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6).into(),
+        _ => rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|e| e.to_string())?,
+    };
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
         .await

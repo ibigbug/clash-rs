@@ -112,7 +112,16 @@ export async function revokeClient(id: string): Promise<void> {
 
 /** URL for agents on the core's machine; OAuth only answers loopback hosts. */
 export function agentEndpoint(): string {
-  const url = new URL(getApiUrl());
-  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) url.hostname = '127.0.0.1';
+  let url: URL;
+  try {
+    url = new URL(getApiUrl());
+  } catch {
+    return 'http://127.0.0.1:9090/mcp';
+  }
+  // Agents run on the core's machine and reach the plain-HTTP controller.
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    url.hostname = '127.0.0.1';
+    url.protocol = 'http:';
+  }
   return `${url.origin}/mcp`;
 }

@@ -53,6 +53,30 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, ErrorData> {
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))
 }
 
+/// URL and timeout for a latency probe. A custom URL makes the core fetch
+/// an address the caller picks, so it needs write access.
+fn probe_target<'a>(
+    ctx: &RequestContext<RoleServer>,
+    url: Option<&'a str>,
+    timeout_ms: Option<u64>,
+) -> Result<(&'a str, Duration), ErrorData> {
+    let url = match url {
+        None => DEFAULT_TEST_URL,
+        Some(u) => {
+            require(ctx, SCOPE_WRITE)?;
+            let parsed = url::Url::parse(u)
+                .map_err(|e| invalid(format!("invalid url: {e}")))?;
+            let host_ok = parsed.host_str().is_some_and(|h| h.len() <= 253);
+            if !matches!(parsed.scheme(), "http" | "https") || !host_ok {
+                return Err(invalid("url must be http(s) with a valid host"));
+            }
+            u
+        }
+    };
+    let timeout = timeout_ms.unwrap_or(5000).clamp(100, 30_000);
+    Ok((url, Duration::from_millis(timeout)))
+}
+
 fn require(ctx: &RequestContext<RoleServer>, scope: &str) -> Result<(), ErrorData> {
     let allowed = ctx
         .extensions
@@ -123,9 +147,10 @@ pub struct ListProxiesArgs {
 pub struct DelayArgs {
     /// Proxy or group name.
     name: String,
-    /// URL to probe. Defaults to a 204 endpoint.
+    /// URL to probe. Defaults to a 204 endpoint; another URL needs
+    /// clash:write.
     url: Option<String>,
-    /// Timeout in milliseconds, default 5000.
+    /// Timeout in milliseconds, default 5000, at most 30000.
     timeout_ms: Option<u64>,
 }
 
@@ -233,9 +258,10 @@ pub struct RuleProviderMatchArgs {
 pub struct GroupMembersArgs {
     /// Group name.
     group: String,
-    /// URL to probe. Defaults to a 204 endpoint.
+    /// URL to probe. Defaults to a 204 endpoint; another URL needs
+    /// clash:write.
     url: Option<String>,
-    /// Timeout in milliseconds, default 5000.
+    /// Timeout in milliseconds, default 5000, at most 30000.
     timeout_ms: Option<u64>,
 }
 
@@ -423,14 +449,15 @@ impl ClashMcp {
     async fn test_delay(
         &self,
         Parameters(args): Parameters<DelayArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let (url, timeout) =
+            probe_target(&ctx, args.url.as_deref(), args.timeout_ms)?;
         let om = self.comps().outbound_manager.clone();
         let proxy = om
             .get_outbound(&args.name)
             .await
             .ok_or_else(|| invalid(format!("no proxy named {}", args.name)))?;
-        let url = args.url.as_deref().unwrap_or(DEFAULT_TEST_URL);
-        let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(5000));
         // A plain test: unlike the REST group delay it never forces a
         // url-test group to switch.
         let res = om
@@ -793,7 +820,11 @@ impl ClashMcp {
         let res = self
             .call_api(http::Method::GET, "/providers/proxies", None)
             .await?;
-        let Some(all) = res.structured_content.as_ref() else {
+        let Some(all) = res
+            .structured_content
+            .as_ref()
+            .filter(|_| res.is_error != Some(true))
+        else {
             return Ok(res);
         };
         let providers: Vec<Value> = all["providers"]
@@ -873,7 +904,14 @@ impl ClashMcp {
         &self,
         Parameters(a): Parameters<RuleProviderMatchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let target = if a.target.contains(':') && !a.target.starts_with('[') {
+        // The endpoint wants host:port; add 443 when no port is given.
+        let target = if let Ok(ip) = a.target.parse::<std::net::IpAddr>() {
+            std::net::SocketAddr::new(ip, 443).to_string()
+        } else if a.target.parse::<std::net::SocketAddr>().is_ok()
+            || a.target
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        {
             a.target
         } else {
             format!("{}:443", a.target)
@@ -894,7 +932,9 @@ impl ClashMcp {
     async fn test_group_members(
         &self,
         Parameters(a): Parameters<GroupMembersArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let (url, timeout) = probe_target(&ctx, a.url.as_deref(), a.timeout_ms)?;
         let om = self.comps().outbound_manager.clone();
         let group = om
             .get_outbound(&a.group)
@@ -905,8 +945,6 @@ impl ClashMcp {
             .ok_or_else(|| invalid(format!("{} is not a group", a.group)))?
             .get_proxies()
             .await;
-        let url = a.url.as_deref().unwrap_or(DEFAULT_TEST_URL);
-        let timeout = Duration::from_millis(a.timeout_ms.unwrap_or(5000));
         let results = om.url_test(&members, url, timeout, true).await;
         let mut rows: Vec<Value> = members
             .iter()
@@ -948,7 +986,17 @@ impl ClashMcp {
         Parameters(a): Parameters<LogsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         const ORDER: &[&str] = &["trace", "debug", "info", "warning", "error"];
-        let rank = |l: &str| ORDER.iter().position(|o| *o == l).unwrap_or(0);
+        let rank = |l: &str| {
+            let l = if l.eq_ignore_ascii_case("warn") {
+                "warning"
+            } else {
+                l
+            };
+            ORDER
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(l))
+                .unwrap_or(0)
+        };
         let min = a.level.as_deref().map(rank).unwrap_or(0);
         let contains = a.contains.unwrap_or_default();
         let mut lines: Vec<_> = self

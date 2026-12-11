@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { McpTool } from '../mcp';
 import {
   ANTHROPIC_MODELS, SYSTEM, executeCall, toolParameters,
-  type ChatHooks, type ProviderConfig, type TurnEnd,
+  MAX_STEPS, type ChatHooks, type ProviderConfig, type TurnEnd,
 } from './common';
 
 export type AnthropicMessage = Anthropic.Beta.Messages.BetaMessageParam;
@@ -48,7 +48,8 @@ export async function runAnthropicTurn(opts: {
   const known = !config.baseUrl && ANTHROPIC_MODELS.some((m) => m.id === config.model);
   const fallback = known && config.model !== 'claude-haiku-5-5';
 
-  while (!signal.aborted) {
+  for (let step = 0; step < MAX_STEPS; step++) {
+    if (signal.aborted) return 'aborted';
     const stream = client.beta.messages.stream(
       {
         model: config.model,
@@ -90,5 +91,5 @@ export async function runAnthropicTurn(opts: {
     }
     history.push({ role: 'assistant', content: message.content }, { role: 'user', content: results });
   }
-  return 'aborted';
+  return signal.aborted ? 'aborted' : 'limit';
 }
