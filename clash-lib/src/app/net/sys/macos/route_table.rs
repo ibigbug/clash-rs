@@ -25,7 +25,7 @@ pub fn default_interface() -> Option<OutboundInterface> {
                 .ok()?;
             let index = route_msg::primary_interface(&dump)?;
             find_interface(|iface| iface.index == index)
-                .filter(|iface| !iface.name.starts_with("utun"))
+                .filter(super::carries_outbound)
         })
 }
 
