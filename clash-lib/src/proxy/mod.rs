@@ -36,11 +36,7 @@ pub mod tproxy;
 #[cfg(all(target_os = "linux", feature = "redir"))]
 pub mod redir;
 
-#[cfg(any(
-    feature = "tun",
-    all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
-))]
-mod channel_datagram;
+pub(crate) mod channel_datagram;
 pub(crate) mod datagram;
 #[cfg(any(
     feature = "tun",

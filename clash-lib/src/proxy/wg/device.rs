@@ -137,7 +137,7 @@ impl DeviceManager {
             .socket_notifier
             .send(Socket::Udp(socket, read_pair.0, write_pair.1))
             .await;
-        UdpPair::new(read_pair.1, write_pair.0)
+        UdpPair::new(write_pair.0, read_pair.1)
     }
 
     /// Ends every socket and refuses new ones. For a tunnel that was replaced

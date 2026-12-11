@@ -1,7 +1,5 @@
 mod datagram;
 
-use datagram::TailscaleDatagramOutbound;
-
 use std::{
     collections::HashMap,
     fmt::Debug,
@@ -358,7 +356,7 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        let d = TailscaleDatagramOutbound::new(udp, device, resolver);
+        let d = datagram::new_datagram(udp, device, resolver);
         let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;
         Ok(Box::new(d))
@@ -888,7 +886,7 @@ mod tests {
 
         assert!(n > 0, "expected non-empty tcp response over tailscale");
 
-        // UDP via TailscaleDatagramOutbound: exercise connect_datagram and the
+        // UDP via the tailscale datagram: exercise connect_datagram and the
         // Sink/Stream wrappers by sending a real DNS query to the homelab.
         let resolver =
             std::sync::Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver);

@@ -1,22 +1,35 @@
 use super::datagram::UdpPacket;
 use futures::{Sink, Stream};
 use std::{
-    io,
+    any::Any,
+    fmt, io,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
-#[derive(Debug)]
-pub struct ChannelDatagram {
-    rx: mpsc::Receiver<UdpPacket>,
-    tx: PollSender<UdpPacket>,
+type Encode<T> = Box<dyn Fn(UdpPacket) -> io::Result<T> + Send + Sync>;
+type Decode<R> = Box<dyn Fn(R) -> Option<UdpPacket> + Send + Sync>;
+
+/// Outbound datagram backed by a pair of channels to a task that owns the
+/// actual transport. `T` is sent to the task, `R` is received from it.
+pub struct ChannelDatagram<T = UdpPacket, R = UdpPacket> {
+    tx: PollSender<T>,
+    rx: mpsc::Receiver<R>,
+    reserved: bool,
+    encode: Encode<T>,
+    decode: Decode<R>,
+    _guard: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl ChannelDatagram {
     /// Connect a dispatcher datagram to the inbound's request sender and reply
     /// receiver.
+    #[cfg(any(
+        feature = "tun",
+        all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
+    ))]
     pub fn channel(
         capacity: usize,
     ) -> (Self, mpsc::Sender<UdpPacket>, mpsc::Receiver<UdpPacket>) {
@@ -26,49 +39,99 @@ impl ChannelDatagram {
     }
 
     pub fn new(tx: mpsc::Sender<UdpPacket>, rx: mpsc::Receiver<UdpPacket>) -> Self {
-        Self {
-            rx,
-            tx: PollSender::new(tx),
-        }
+        Self::with_codec(tx, rx, Ok, Some)
     }
 }
 
-impl Stream for ChannelDatagram {
+impl<T: Send + 'static, R: Send + 'static> ChannelDatagram<T, R> {
+    /// `encode` maps an outgoing packet (an error rejects it); `decode` maps an
+    /// incoming item (`None` drops it).
+    pub fn with_codec(
+        tx: mpsc::Sender<T>,
+        rx: mpsc::Receiver<R>,
+        encode: impl Fn(UdpPacket) -> io::Result<T> + Send + Sync + 'static,
+        decode: impl Fn(R) -> Option<UdpPacket> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tx: PollSender::new(tx),
+            rx,
+            reserved: false,
+            encode: Box::new(encode),
+            decode: Box::new(decode),
+            _guard: None,
+        }
+    }
+
+    /// Keeps `guard` alive until this datagram is dropped.
+    #[cfg_attr(
+        not(any(feature = "naive", feature = "tailscale", feature = "wireguard")),
+        allow(dead_code)
+    )]
+    pub fn with_guard(mut self, guard: impl Any + Send + Sync) -> Self {
+        self._guard = Some(Box::new(guard));
+        self
+    }
+}
+
+impl<T, R> fmt::Debug for ChannelDatagram<T, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelDatagram")
+            .field("reserved", &self.reserved)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, R> Stream for ChannelDatagram<T, R> {
     type Item = UdpPacket;
 
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        loop {
+            let Some(item) = ready!(self.rx.poll_recv(cx)) else {
+                return Poll::Ready(None);
+            };
+            if let Some(packet) = (self.decode)(item) {
+                return Poll::Ready(Some(packet));
+            }
+        }
     }
 }
 
-impl Sink<UdpPacket> for ChannelDatagram {
+impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
     type Error = io::Error;
 
     fn poll_ready(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        self.tx
-            .poll_reserve(cx)
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        ready!(self.tx.poll_reserve(cx)).map_err(|_| broken_pipe())?;
+        self.reserved = true;
+        Poll::Ready(Ok(()))
     }
 
     fn start_send(
         mut self: Pin<&mut Self>,
         item: UdpPacket,
     ) -> Result<(), Self::Error> {
+        if !std::mem::take(&mut self.reserved) {
+            return Err(io::Error::other("start_send called before poll_ready"));
+        }
         // Reject a close we can already observe. If the receiver drops after
         // this check, send_item can still return Ok using the reserved permit.
         if self.tx.get_ref().is_some_and(mpsc::Sender::is_closed) {
             self.tx.abort_send();
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(broken_pipe());
         }
-        self.tx
-            .send_item(item)
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        let item = match (self.encode)(item) {
+            Ok(item) => item,
+            Err(err) => {
+                self.tx.abort_send();
+                return Err(err);
+            }
+        };
+        self.tx.send_item(item).map_err(|_| broken_pipe())
     }
 
     fn poll_flush(
@@ -82,16 +145,25 @@ impl Sink<UdpPacket> for ChannelDatagram {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
+        self.reserved = false;
         self.tx.abort_send();
         self.tx.close();
         Poll::Ready(Ok(()))
     }
 }
 
+fn broken_pipe() -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::SinkExt;
+    use futures::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio_test::{assert_pending, assert_ready, task};
 
     fn full_queue() -> (ChannelDatagram, mpsc::Receiver<UdpPacket>) {
@@ -133,6 +205,18 @@ mod tests {
     }
 
     #[test]
+    fn closed_receiver_is_an_error() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
+        let mut send = task::spawn(sink.send(UdpPacket::default()));
+        assert_eq!(
+            assert_ready!(send.poll()).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
     fn receiver_closing_after_reservation_rejects_packet() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
@@ -145,5 +229,82 @@ mod tests {
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn start_send_without_poll_ready_is_an_error() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
+        assert!(sink.start_send_unpin(UdpPacket::default()).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_packet_releases_permit() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = ChannelDatagram::with_codec(
+            tx,
+            mpsc::channel::<()>(1).1,
+            |p: UdpPacket| {
+                if p.data.is_empty() {
+                    Err(io::ErrorKind::InvalidInput.into())
+                } else {
+                    Ok(p.data)
+                }
+            },
+            |_| None,
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
+        assert!(sink.start_send_unpin(UdpPacket::default()).is_err());
+        assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
+        sink.start_send_unpin(UdpPacket {
+            data: vec![1],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), [1]);
+    }
+
+    #[test]
+    fn stream_maps_skips_and_ends_when_sender_drops() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut stream = ChannelDatagram::with_codec(
+            mpsc::channel::<()>(1).0,
+            rx,
+            |_| Ok(()),
+            |n: u8| {
+                (n != 0).then(|| UdpPacket {
+                    data: vec![n],
+                    ..Default::default()
+                })
+            },
+        );
+        let mut next = task::spawn(stream.next());
+        assert_pending!(next.poll());
+        tx.try_send(0).unwrap();
+        tx.try_send(7).unwrap();
+        assert!(next.is_woken());
+        assert_eq!(assert_ready!(next.poll()).unwrap().data, [7]);
+        drop(next);
+        drop(tx);
+        let mut next = task::spawn(stream.next());
+        assert!(assert_ready!(next.poll()).is_none());
+    }
+
+    #[test]
+    fn guard_lives_until_drop() {
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let datagram = ChannelDatagram::new(mpsc::channel(1).0, mpsc::channel(1).1)
+            .with_guard(Flag(dropped.clone()));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(datagram);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

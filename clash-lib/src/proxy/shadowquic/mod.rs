@@ -5,18 +5,6 @@ use std::{
 
 use async_trait::async_trait;
 
-use compat::UdpSessionWrapper;
-use shadowquic::{
-    config,
-    dns::ResolverManager,
-    msgs::socks5::SocksAddr as SQAddr,
-    quic::QuicClient,
-    shadowquic::{EndClient, outbound::ShadowQuicClient},
-    utils::socket_opt::SocketFactory,
-};
-use tokio::sync::RwLock;
-use tokio_util::sync::PollSender;
-mod compat;
 use crate::{
     app::{
         dispatcher::{
@@ -28,9 +16,22 @@ use crate::{
         net::{OutboundInterface, PerBinding},
     },
     common::errors::new_io_error,
-    proxy::utils::must_bind_socket_on_interface,
+    proxy::{
+        channel_datagram::ChannelDatagram, datagram::UdpPacket,
+        utils::must_bind_socket_on_interface,
+    },
     session::{Session, SocksAddr},
 };
+use bytes::Bytes;
+use shadowquic::{
+    config,
+    dns::ResolverManager,
+    msgs::socks5::SocksAddr as SQAddr,
+    quic::QuicClient,
+    shadowquic::{EndClient, outbound::ShadowQuicClient},
+    utils::socket_opt::SocketFactory,
+};
+use tokio::sync::RwLock;
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
@@ -276,11 +277,21 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        let chain = InstrumentedDatagramWrapper::new(UdpSessionWrapper {
-            s: PollSender::new(socket.0),
-            r: socket.1,
-            src_addr: sess.source.into(),
-        });
+        let local_addr: SocksAddr = sess.source.into();
+        let chain = InstrumentedDatagramWrapper::new(ChannelDatagram::with_codec(
+            socket.0,
+            socket.1,
+            |packet| Ok((packet.data.into(), to_sq_socks_addr(packet.dst_addr))),
+            move |(data, addr): (Bytes, SQAddr)| {
+                let Some(src_addr) = to_clash_socks_addr(addr) else {
+                    tracing::warn!(
+                        "shadowquic: dropping udp packet with invalid source domain"
+                    );
+                    return None;
+                };
+                Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
+            },
+        ));
         chain.append_to_chain(self.name()).await;
         Ok(Box::new(chain))
     }
