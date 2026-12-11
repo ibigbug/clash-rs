@@ -1387,6 +1387,8 @@ dependencies = [
  "mockall",
  "moka",
  "murmur3",
+ "netlink-packet-core 0.8.1",
+ "netlink-packet-route 0.28.0",
  "network-interface",
  "nix 0.32.0",
  "notify 9.0.0",

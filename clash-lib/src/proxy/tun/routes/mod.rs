@@ -6,7 +6,7 @@
 //! Linux and FreeBSD also provide `setup_policy_routing`, which sends all
 //! traffic to the TUN while our own still reaches the network.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod command;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
@@ -197,9 +197,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
         || !cfg.routes.is_empty()
         || (cfg!(windows) && cfg.dns_mode.is_some())
     {
-        #[cfg(target_os = "linux")]
-        linux::check_ip_command_installed()?;
-
         let tun_iface = tun_interface(tun_name)?;
 
         if cfg.route_all {

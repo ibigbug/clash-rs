@@ -248,6 +248,11 @@ anyhow = "1"
 
 [target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]
 sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
+[target.'cfg(target_os="linux")'.dependencies]
+# The versions tun-rs already uses, through route_manager.
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.28"
+
 [target.'cfg(unix)'.dependencies]
 hyperlocal = { version = "0.9", features = ["client"] }
 

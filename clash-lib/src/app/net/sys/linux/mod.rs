@@ -7,6 +7,8 @@ mod netlink_msg;
 
 #[cfg(target_os = "linux")]
 pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
+#[cfg(target_os = "linux")]
+pub(crate) use imp::{dump_messages, transact};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -67,6 +69,76 @@ mod imp {
             }
         }
         Err(io::ErrorKind::InvalidData.into())
+    }
+
+    fn encode(
+        message: netlink_packet_route::RouteNetlinkMessage,
+        flags: u16,
+    ) -> Vec<u8> {
+        let mut message = netlink_packet_core::NetlinkMessage::from(message);
+        message.header.flags = netlink_packet_core::NLM_F_REQUEST | flags;
+        message.header.sequence_number = 1;
+        message.finalize();
+        let mut buf = vec![0; message.buffer_len()];
+        message.serialize(&mut buf);
+        buf
+    }
+
+    /// Sends `message` with `flags` and waits for the kernel to acknowledge
+    /// it.
+    pub(crate) fn transact(
+        message: netlink_packet_route::RouteNetlinkMessage,
+        flags: u16,
+    ) -> io::Result<()> {
+        let fd = request(&encode(message, netlink_packet_core::NLM_F_ACK | flags))?;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = recv(&fd, &mut buf)?;
+            for (typ, payload) in msg::messages(&buf[..n]) {
+                if typ == msg::NLMSG_ERROR {
+                    let e = nlmsg_error(payload);
+                    return if e.raw_os_error() == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+    }
+
+    /// The kernel's answer to the dump request `message`.
+    pub(crate) fn dump_messages(
+        message: netlink_packet_route::RouteNetlinkMessage,
+    ) -> io::Result<Vec<netlink_packet_route::RouteNetlinkMessage>> {
+        use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
+
+        let fd = request(&encode(message, netlink_packet_core::NLM_F_DUMP))?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = recv(&fd, &mut buf)?;
+            let mut rest = &buf[..n];
+            while rest.len() >= 16 {
+                let len = u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize;
+                if len < 16 || len > rest.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let message = NetlinkMessage::<
+                    netlink_packet_route::RouteNetlinkMessage,
+                >::deserialize(&rest[..len])
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                })?;
+                match message.payload {
+                    NetlinkPayload::Done(_) => return Ok(out),
+                    NetlinkPayload::Error(e) => return Err(e.to_io()),
+                    NetlinkPayload::InnerMessage(inner) => out.push(inner),
+                    _ => {}
+                }
+                rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
+            }
+        }
     }
 
     /// The error an `NLMSG_ERROR` payload carries.
