@@ -431,6 +431,37 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(windows)]
+    async fn test_named_pipe_listener_keeps_instance_after_accept()
+    -> anyhow::Result<()> {
+        use axum::serve::Listener;
+        use tokio::{
+            net::windows::named_pipe::ClientOptions,
+            time::{Duration, timeout},
+        };
+
+        let path = test_pipe_path("test_named_pipe_listener_next");
+        let mut listener = NamedPipeListener {
+            path: path.to_string(),
+            sddl: std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?,
+            first_instance: true,
+            next: None,
+        };
+        listener.next = Some(listener.try_create()?);
+
+        let client1 = ClientOptions::new().open(path)?;
+        let (server1, ()) =
+            timeout(Duration::from_secs(5), listener.accept()).await?;
+        drop(server1);
+        drop(client1);
+
+        // No retry: an instance must already be listening.
+        let _client2 = ClientOptions::new().open(path)?;
+        let _ = timeout(Duration::from_secs(5), listener.accept()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[traced_test]
     #[cfg(windows)]
     async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
