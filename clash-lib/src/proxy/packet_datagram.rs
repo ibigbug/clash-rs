@@ -47,12 +47,26 @@ const MAX_SKIPS_PER_POLL: usize = 32;
 /// ICMP error surfacing as a reset, a packet that fails to decode) is
 /// treated as per-packet and skipped.
 pub(crate) fn is_fatal_recv_error(e: &io::Error) -> bool {
-    matches!(
+    if matches!(
         e.kind(),
         io::ErrorKind::UnexpectedEof
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
-    )
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    // Uncategorized errors that persist on a dead socket.
+    #[cfg(unix)]
+    const DEAD_SOCKET: &[i32] =
+        &[libc::EBADF, libc::ENOTSOCK, libc::EFAULT, libc::ESHUTDOWN];
+    // WSAENOTSOCK, WSAESHUTDOWN, WSANOTINITIALISED
+    #[cfg(windows)]
+    const DEAD_SOCKET: &[i32] = &[10038, 10058, 10093];
+    #[cfg(not(any(unix, windows)))]
+    const DEAD_SOCKET: &[i32] = &[];
+    e.raw_os_error().is_some_and(|c| DEAD_SOCKET.contains(&c))
 }
 
 /// Error for a datagram that went out short.
@@ -145,6 +159,10 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
         for _ in 0..MAX_SKIPS_PER_POLL {
             match ready!(this.io.poll_recv(cx)) {
                 Ok(pkt) => return Poll::Ready(Some(pkt)),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    debug!("udp transport closed: {e}");
+                    return Poll::Ready(None);
+                }
                 Err(e) if is_fatal_recv_error(&e) => {
                     warn!("udp receive failed, closing: {e}");
                     return Poll::Ready(None);
@@ -278,6 +296,27 @@ mod tests {
         let mut d = PacketDatagram::new(io);
 
         assert!(d.next().await.is_none());
+    }
+
+    #[test]
+    fn persistent_socket_error_ends_stream() {
+        let errors = [
+            io::Error::from(io::ErrorKind::InvalidInput),
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            #[cfg(unix)]
+            io::Error::from_raw_os_error(libc::EBADF),
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(10038),
+        ];
+        for e in errors {
+            let mut io = MockIo::default();
+            io.recv.push_back(Poll::Ready(Err(e)));
+            let mut d = PacketDatagram::new(io);
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+
+            assert!(matches!(d.poll_next_unpin(&mut cx), Poll::Ready(None)));
+        }
     }
 
     struct CountWake(AtomicUsize);
