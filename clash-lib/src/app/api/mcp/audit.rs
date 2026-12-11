@@ -211,8 +211,15 @@ fn security(f: &ConfigFacts, out: &mut Vec<Finding>) {
     }
 }
 
-fn domain_covers(suffix: &str, domain: &str) -> bool {
-    domain == suffix || domain.ends_with(&format!(".{suffix}"))
+/// Earliest suffix rule covering `domain`: the name itself or a parent.
+fn covering_suffix(
+    suffixes: &HashMap<String, usize>,
+    domain: &str,
+) -> Option<usize> {
+    std::iter::once(domain)
+        .chain(domain.match_indices('.').map(|(i, _)| &domain[i + 1..]))
+        .filter_map(|s| suffixes.get(s).copied())
+        .min()
 }
 
 fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
@@ -243,32 +250,35 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
     }
 
     let end = first_match.unwrap_or(rules.len());
-    let mut seen: HashMap<(&str, &str, bool, bool), usize> = HashMap::new();
+    let mut seen: HashMap<(&str, String, bool), usize> = HashMap::new();
     let mut dup = vec![];
     let mut shadow_conflict = vec![];
     let mut shadow_redundant = vec![];
-    let mut suffixes: Vec<(usize, &str)> = vec![];
-    let mut nets: Vec<(usize, IpNet, bool, bool)> = vec![];
+    let mut suffixes: HashMap<String, usize> = HashMap::new();
+    let mut nets: Vec<(usize, IpNet, bool)> = vec![];
     for (i, r) in rules[..end].iter().enumerate() {
-        // A no-resolve copy before a resolving one still lets the latter match.
-        let key = (r.kind.as_str(), r.payload.as_str(), r.src, r.resolves_ip);
+        let domain_rule = matches!(r.kind.as_str(), "Domain" | "DomainSuffix");
+        // Whether a no-resolve destination rule matches depends on whether
+        // a rule in between resolved the name, so leave those out.
+        if !domain_rule && !r.src && !r.resolves_ip {
+            continue;
+        }
+        let payload = if domain_rule {
+            r.payload.trim_end_matches('.').to_ascii_lowercase()
+        } else {
+            r.payload.clone()
+        };
+        let key = (r.kind.as_str(), payload.clone(), r.src);
         if seen.contains_key(&key) {
             dup.push(i);
             continue;
         }
         seen.insert(key, i);
         let earlier = match r.kind.as_str() {
-            "Domain" | "DomainSuffix" => suffixes
-                .iter()
-                .find(|(_, s)| domain_covers(s, &r.payload))
-                .map(|(j, _)| *j),
-            "IPCIDR" => r.payload.parse::<IpNet>().ok().and_then(|net| {
+            "Domain" | "DomainSuffix" => covering_suffix(&suffixes, &payload),
+            "IPCIDR" => payload.parse::<IpNet>().ok().and_then(|net| {
                 nets.iter()
-                    .find(|(_, n, src, resolves)| {
-                        *src == r.src
-                            && n.contains(&net)
-                            && (*resolves || !r.resolves_ip)
-                    })
+                    .find(|(_, n, src)| *src == r.src && n.contains(&net))
                     .map(|(j, ..)| *j)
             }),
             _ => None,
@@ -281,12 +291,11 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
             }
         }
         if r.kind == "DomainSuffix" {
-            suffixes.push((i, &r.payload));
-        }
-        if r.kind == "IPCIDR"
-            && let Ok(net) = r.payload.parse::<IpNet>()
+            suffixes.entry(payload).or_insert(i);
+        } else if r.kind == "IPCIDR"
+            && let Ok(net) = payload.parse::<IpNet>()
         {
-            nets.push((i, net, r.src, r.resolves_ip));
+            nets.push((i, net, r.src));
         }
     }
     if !shadow_conflict.is_empty() {
@@ -347,14 +356,7 @@ fn group_checks(f: &ConfigFacts, rules: &[RuleView], out: &mut Vec<Finding>) {
         used.extend(g.members.iter().map(String::as_str));
     }
     used.extend(f.listeners.iter().filter_map(|l| l.proxy.as_deref()));
-    used.extend(
-        f.dns
-            .nameservers
-            .iter()
-            .chain(&f.dns.fallback)
-            .chain(&f.dns.default_nameservers)
-            .filter_map(|n| n.proxy.as_deref()),
-    );
+    used.extend(f.dns.all().filter_map(|n| n.proxy.as_deref()));
     let empty: Vec<_> = f
         .groups
         .iter()
@@ -499,11 +501,14 @@ fn dns_tun_checks(f: &ConfigFacts, out: &mut Vec<Finding>) {
 
 /// Static leak checks. `host_global_v6` says whether this machine has a
 /// global IPv6 address.
+/// `dns_routes` maps a nameserver host to the rule target its connections
+/// take when `dns.respect-rules` is on.
 pub fn static_leaks(
     f: &ConfigFacts,
     rules: &[RuleView],
     mode: RunMode,
     host_global_v6: bool,
+    dns_routes: &HashMap<String, String>,
 ) -> Vec<Finding> {
     let mut out = vec![];
     if mode == RunMode::Direct {
@@ -552,14 +557,20 @@ pub fn static_leaks(
         );
     }
 
-    if f.dns.enable && !f.dns.respect_rules {
+    if f.dns.enable {
+        // With respect-rules, a server is proxied only if its rule says so.
+        let routed = |host: &str| {
+            f.dns.respect_rules
+                && dns_routes
+                    .get(host)
+                    .is_some_and(|t| t != "DIRECT" && t != "REJECT")
+        };
         // A loopback server is a local stub (e.g. dnscrypt-proxy), not a leak.
         let plain: Vec<_> = f
             .dns
-            .nameservers
-            .iter()
-            .chain(&f.dns.fallback)
-            .filter(|n| n.plaintext() && n.proxy.is_none())
+            .upstreams()
+            .filter(|n| n.plaintext() && !n.via_proxy())
+            .filter(|n| n.proxy.is_some() || !routed(&n.host))
             .filter(|n| !n.ip().is_some_and(|ip| ip.is_loopback()))
             .collect();
         if !plain.is_empty() {
@@ -587,8 +598,9 @@ pub fn static_leaks(
                     list.join(", ")
                 ),
                 "Use DoH or DoT nameservers (for example \
-                 `https://1.1.1.1/dns-query`), or set `dns.respect-rules: true` so \
-                 queries follow the rules.",
+                 `https://1.1.1.1/dns-query`), or send them through a proxy \
+                 (`#<proxy>` on the server, or `dns.respect-rules` with a rule \
+                 that proxies it).",
             ));
         }
     }
@@ -741,10 +753,74 @@ mod tests {
         assert!(!ids(&f).contains(&"duplicate-rule"), "{:?}", ids(&f));
         assert!(!ids(&f).contains(&"shadowed-rule"), "{:?}", ids(&f));
 
-        let f = static_leaks(&ConfigFacts::default(), &r, RunMode::Direct, false);
+        let f = static_leaks(
+            &ConfigFacts::default(),
+            &r,
+            RunMode::Direct,
+            false,
+            &HashMap::new(),
+        );
         assert_eq!(f[0].id, "direct-mode");
-        let f = static_leaks(&ConfigFacts::default(), &r, RunMode::Global, false);
+        let f = static_leaks(
+            &ConfigFacts::default(),
+            &r,
+            RunMode::Global,
+            false,
+            &HashMap::new(),
+        );
         assert!(!ids(&f).contains(&"dns-resolve-before-proxy"));
+    }
+
+    #[test]
+    fn coderabbit_cases() {
+        // Case-insensitive suffix shadowing.
+        let r = vec![
+            rule("DomainSuffix", "EXAMPLE.COM", "DIRECT"),
+            rule("Domain", "www.example.com", "Proxy"),
+            rule("Match", "", "Proxy"),
+        ];
+        let f = audit(&ConfigFacts::default(), &r, RunMode::Rule);
+        assert!(ids(&f).contains(&"shadowed-rule"));
+        // A rule in between may resolve the name: no duplicate.
+        let mut r = vec![
+            rule("IPCIDR", "1.1.1.0/24", "DIRECT"),
+            rule("IPCIDR", "10.0.0.0/8", "DIRECT"),
+            rule("IPCIDR", "1.1.1.0/24", "Proxy"),
+            rule("Match", "", "DIRECT"),
+        ];
+        r[0].resolves_ip = false;
+        r[2].resolves_ip = false;
+        let f = audit(&ConfigFacts::default(), &r, RunMode::Rule);
+        assert!(!ids(&f).contains(&"duplicate-rule"), "{:?}", ids(&f));
+
+        // Plain DNS: explicit DIRECT and policy servers leak; respect-rules
+        // only helps when the rule proxies the server.
+        let ns = |host: &str, proxy: Option<&str>| NameServerFacts {
+            net: "udp".into(),
+            host: host.into(),
+            port: 53,
+            proxy: proxy.map(Into::into),
+        };
+        let mut facts = ConfigFacts::default();
+        facts.dns.enable = true;
+        facts.dns.nameservers = vec![ns("8.8.8.8", Some("DIRECT"))];
+        facts.dns.policy = vec![ns("9.9.9.9", None)];
+        facts.tun.enable = true;
+        facts.tun.dns_hijack = true;
+        facts.tun.ipv6 = true;
+        let r = [rule("Match", "", "DIRECT")];
+        let f = static_leaks(&facts, &r, RunMode::Rule, false, &HashMap::new());
+        let d = &f.iter().find(|x| x.id == "plaintext-dns").unwrap().detail;
+        assert!(d.contains("8.8.8.8") && d.contains("9.9.9.9"), "{d}");
+        facts.dns.respect_rules = true;
+        let routes: HashMap<_, _> = [
+            ("8.8.8.8".to_owned(), "DIRECT".to_owned()),
+            ("9.9.9.9".to_owned(), "Proxy".to_owned()),
+        ]
+        .into();
+        let f = static_leaks(&facts, &r, RunMode::Rule, false, &routes);
+        let d = &f.iter().find(|x| x.id == "plaintext-dns").unwrap().detail;
+        assert!(d.contains("8.8.8.8") && !d.contains("9.9.9.9"), "{d}");
     }
 
     #[test]
@@ -759,7 +835,7 @@ mod tests {
         }];
         facts.tun.enable = true;
         let rules = vec![rule("GeoIP", "CN", "DIRECT"), rule("Match", "", "Proxy")];
-        let f = static_leaks(&facts, &rules, RunMode::Rule, true);
+        let f = static_leaks(&facts, &rules, RunMode::Rule, true, &HashMap::new());
         let got = ids(&f);
         for id in [
             "dns-resolve-before-proxy",
@@ -779,6 +855,9 @@ mod tests {
         facts.tun.ipv6 = true;
         let mut r = rules;
         r[0].resolves_ip = false;
-        assert!(static_leaks(&facts, &r, RunMode::Rule, true).is_empty());
+        assert!(
+            static_leaks(&facts, &r, RunMode::Rule, true, &HashMap::new())
+                .is_empty()
+        );
     }
 }

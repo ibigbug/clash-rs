@@ -42,7 +42,26 @@ pub struct DnsFacts {
     pub nameservers: Vec<NameServerFacts>,
     pub fallback: Vec<NameServerFacts>,
     pub default_nameservers: Vec<NameServerFacts>,
-    pub policy_count: usize,
+    /// Upstreams from `nameserver-policy`.
+    pub policy: Vec<NameServerFacts>,
+    pub proxy_server_nameservers: Vec<NameServerFacts>,
+}
+
+impl DnsFacts {
+    /// Every upstream that resolves names for traffic.
+    pub fn upstreams(&self) -> impl Iterator<Item = &NameServerFacts> {
+        self.nameservers
+            .iter()
+            .chain(&self.fallback)
+            .chain(&self.policy)
+    }
+
+    /// Every upstream, including bootstrap and proxy-server resolvers.
+    pub fn all(&self) -> impl Iterator<Item = &NameServerFacts> {
+        self.upstreams()
+            .chain(&self.default_nameservers)
+            .chain(&self.proxy_server_nameservers)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -58,6 +77,11 @@ impl NameServerFacts {
     /// Plain DNS (UDP/TCP) whose queries anyone on the path can read.
     pub fn plaintext(&self) -> bool {
         matches!(self.net.as_str(), "udp" | "tcp" | "dhcp")
+    }
+
+    /// Sent through a proxy or group rather than DIRECT.
+    pub fn via_proxy(&self) -> bool {
+        self.proxy.as_deref().is_some_and(|p| p != "DIRECT")
     }
 
     pub fn ip(&self) -> Option<IpAddr> {
@@ -122,34 +146,32 @@ fn strings(v: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+impl From<&InboundOpts> for ListenerFacts {
+    fn from(opts: &InboundOpts) -> Self {
+        let common = opts.common_opts();
+        let v = serde_json::to_value(opts).unwrap_or_default();
+        let text = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
+        ListenerFacts {
+            name: common.name.clone(),
+            kind: text("type").unwrap_or_default(),
+            listen: common.listen.0,
+            port: common.port,
+            allow_lan: common.allow_lan,
+            uses_proxy_auth: matches!(
+                opts,
+                InboundOpts::Http { .. }
+                    | InboundOpts::Socks { .. }
+                    | InboundOpts::Mixed { .. }
+            ),
+            proxy: text("proxy"),
+        }
+    }
+}
+
 impl From<&Config> for ConfigFacts {
     fn from(c: &Config) -> Self {
         let controller = &c.general.controller;
-        let listeners = c
-            .listeners
-            .iter()
-            .map(|opts| {
-                let common = opts.common_opts();
-                let v = serde_json::to_value(opts).unwrap_or_default();
-                let text =
-                    |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
-                let kind = text("type").unwrap_or_default();
-                ListenerFacts {
-                    name: common.name.clone(),
-                    kind,
-                    listen: common.listen.0,
-                    port: common.port,
-                    allow_lan: common.allow_lan,
-                    uses_proxy_auth: matches!(
-                        opts,
-                        InboundOpts::Http { .. }
-                            | InboundOpts::Socks { .. }
-                            | InboundOpts::Mixed { .. }
-                    ),
-                    proxy: text("proxy"),
-                }
-            })
-            .collect();
+        let listeners = c.listeners.iter().map(ListenerFacts::from).collect();
         let mut groups: Vec<GroupFacts> = c
             .proxy_groups
             .values()
@@ -199,7 +221,17 @@ impl From<&Config> for ConfigFacts {
                 nameservers: ns(&c.dns.nameserver),
                 fallback: ns(&c.dns.fallback),
                 default_nameservers: ns(&c.dns.default_nameserver),
-                policy_count: c.dns.nameserver_policy.len(),
+                policy: ns(&c
+                    .dns
+                    .nameserver_policy
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()),
+                proxy_server_nameservers: ns(c
+                    .dns
+                    .proxy_server_nameserver
+                    .as_deref()
+                    .unwrap_or_default()),
             },
             tun: TunFacts {
                 enable: c.tun.enable,

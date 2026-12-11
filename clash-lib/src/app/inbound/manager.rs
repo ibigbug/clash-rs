@@ -541,6 +541,16 @@ impl InboundManager {
         ports
     }
 
+    /// Options of every running listener, static and provider-owned.
+    pub async fn listener_opts(&self) -> Vec<InboundOpts> {
+        let mut out: Vec<_> =
+            self.inbound_handlers.read().await.keys().cloned().collect();
+        for handles in self.provider_handles.read().await.values() {
+            out.extend(handles.keys().cloned());
+        }
+        out
+    }
+
     pub async fn get_allow_lan(&self) -> bool {
         let guard = self.inbound_handlers.read().await;
         if let Some((opts, _)) = guard.iter().next() {

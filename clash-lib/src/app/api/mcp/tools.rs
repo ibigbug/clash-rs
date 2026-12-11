@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::IpAddr,
     sync::{Arc, RwLock},
     time::Duration,
@@ -1175,11 +1176,14 @@ impl ClashMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
         let mode = c.dispatcher.get_mode().await;
+        let facts = live_facts(&c).await;
+        let routes = dns_routes(&c, &facts).await;
         let mut findings = audit::static_leaks(
-            &live_facts(&c).await,
+            &facts,
             &rule_views(&c),
             mode,
             host_has_global_v6(),
+            &routes,
         );
         let mut probe = Value::Null;
         if args.probe.unwrap_or(false) {
@@ -1221,27 +1225,42 @@ fn rule_views(c: &RuntimeComponents) -> Vec<audit::RuleView> {
         .collect()
 }
 
-/// The loaded config with the settings `PATCH /configs` changes at runtime.
+/// The loaded config, with listeners and ipv6 as they are now: `PATCH
+/// /configs` changes them, and inbound providers add listeners.
 async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
     let mut f = (*c.config_facts).clone();
-    let im = &c.inbound_manager;
-    let (allow_lan, listen) =
-        (im.get_allow_lan().await, im.get_bind_address().await);
-    let ports: std::collections::HashMap<_, _> = im
-        .get_listeners()
+    f.listeners = c
+        .inbound_manager
+        .listener_opts()
         .await
-        .into_iter()
-        .map(|l| (l.name, l.port))
+        .iter()
+        .map(Into::into)
         .collect();
-    for l in &mut f.listeners {
-        if let Some(port) = ports.get(&l.name) {
-            l.port = *port;
-            l.allow_lan = allow_lan;
-            l.listen = listen.0;
-        }
-    }
     f.ipv6 = c.dns_resolver.ipv6();
     f
+}
+
+/// Rule target for each plain nameserver, used with `dns.respect-rules`.
+async fn dns_routes(
+    c: &RuntimeComponents,
+    f: &ConfigFacts,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if !f.dns.respect_rules {
+        return out;
+    }
+    for n in f.dns.upstreams().filter(|n| n.plaintext()) {
+        let Some(ip) = n.ip() else { continue };
+        let mut sess = Session {
+            network: Network::Udp,
+            typ: Type::Http,
+            destination: SocksAddr::from((ip, n.port)),
+            ..Default::default()
+        };
+        let (target, _) = c.router.match_route(&mut sess).await;
+        out.insert(n.host.clone(), target.to_owned());
+    }
+    out
 }
 
 fn summarize(findings: &[audit::Finding]) -> Value {
