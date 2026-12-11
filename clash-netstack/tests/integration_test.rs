@@ -216,19 +216,20 @@ async fn test_speedtest_bulk_download() {
 /// Verifies that a new TCP connection gets a SYN-ACK (not RST) while another
 /// connection is actively bulk-transferring data.
 ///
-/// **Bug B root cause**: `poll_sockets` only drained `notifier_rx` in the
-/// `else` branch, which was skipped whenever `should_poll_now = true`.  During
-/// an active download `poll_delay` ≈ 0 keeps `should_poll_now = true`
-/// permanently, so new `IfaceEvent::TcpStream` events were never consumed
+/// **Bug B root cause**: `poll_sockets` only drained the new-socket channel in
+/// the `else` branch, which was skipped whenever `should_poll_now = true`.
+/// During an active download `poll_delay` ≈ 0 keeps `should_poll_now = true`
+/// permanently, so newly created sockets were never registered
 /// before `iface.poll()` ran.  smoltcp saw the incoming SYN with no matching
 /// socket in the `SocketSet` and replied with RST.
 ///
-/// **Fix**: drain `notifier_rx` with `try_recv()` before every `iface.poll()`
+/// **Fix**: drain `new_socket_rx` with `try_recv()` before every `iface.poll()`
 /// call, regardless of `should_poll_now`.
 ///
-/// **How to observe the failure**: remove the `loop { notifier_rx.try_recv() …
-/// }` block in `poll_sockets` (tcp_listener.rs ~line 327).  The test will then
-/// either panic with "Got RST" or time out at the 5-second SYN-ACK deadline.
+/// **How to observe the failure**: remove the `while let …
+/// new_socket_rx.try_recv()` }` block in `poll_sockets` (tcp_listener.rs ~line
+/// 327).  The test will then either panic with "Got RST" or time out at the
+/// 5-second SYN-ACK deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_new_connection_during_active_transfer() {
     init();
@@ -343,7 +344,7 @@ async fn test_new_connection_during_active_transfer() {
                 if is_rst(pkt.data()) {
                     panic!(
                         "connection 2 received RST — Bug B not fixed (drain \
-                         notifier_rx before iface.poll() is missing)"
+                         new_socket_rx before iface.poll() is missing)"
                     );
                 }
             }

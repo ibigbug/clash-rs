@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use futures::Stream;
 use log::debug;
@@ -11,10 +9,7 @@ use std::{
 use tokio::sync::mpsc;
 
 use crate::{
-    UdpSocket,
-    debug::trace_ip_packet,
-    packet::IpPacket,
-    tcp_listener::{TcpListener, TcpStreamHandle},
+    UdpSocket, debug::trace_ip_packet, packet::IpPacket, tcp_listener::TcpListener,
 };
 
 /// Thin `Stream` wrapper around a bounded `mpsc::Receiver`.
@@ -31,18 +26,6 @@ impl Stream for ReceiverStream {
     }
 }
 
-/// Events that carry data; plain readiness goes through
-/// [`crate::kick::StackKick`].
-pub(crate) enum IfaceEvent<'a> {
-    TcpStream(Box<(smoltcp::socket::tcp::Socket<'a>, Arc<TcpStreamHandle>)>), /* new TCP stream created */
-}
-impl std::fmt::Debug for IfaceEvent<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IfaceEvent::TcpStream(_) => write!(f, "IfaceEvent::TcpStream"),
-        }
-    }
-}
 /// IO of the stack:
 /// Sink to the stack with any IP packets
 /// it will be demultiplexed to the correct protocol handler and each handler

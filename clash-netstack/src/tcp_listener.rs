@@ -1,7 +1,7 @@
 use crate::{
     Packet, device::NetstackDevice, kick::StackKick, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, stack::IfaceEvent,
-    tcp_close_state::TcpCloseState, tcp_stream::TcpStream,
+    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState,
+    tcp_stream::TcpStream,
 };
 use futures::task::AtomicWaker;
 use log::{error, trace, warn};
@@ -48,6 +48,9 @@ fn new_tcp_socket() -> tcp::Socket<'static> {
 /// How long an aborted socket may wait for its RST to be sent (the TUN
 /// side may be backpressured) before it is dropped anyway.
 const RST_FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
+/// A socket created for a SYN, handed to the stack task to register.
+type NewSocket = (tcp::Socket<'static>, Arc<TcpStreamHandle>);
 
 pub(crate) struct TcpStreamHandle {
     pub(crate) recv_buffer: LockFreeRingBuffer,
@@ -106,8 +109,7 @@ impl TcpListener {
         inbound: mpsc::UnboundedReceiver<Packet>,
         outbound: mpsc::Sender<Packet>,
     ) -> Self {
-        // the global bus that drives the iface polling
-        let (iface_notifier, iface_notifier_rx) = mpsc::unbounded_channel();
+        let (new_socket_tx, new_socket_rx) = mpsc::unbounded_channel();
         let kick = Arc::new(StackKick::default());
 
         let mut config =
@@ -148,8 +150,8 @@ impl TcpListener {
         let task_handle = tokio::spawn(async move {
             let rv = tokio::select! {
                 biased;
-                rv = Self::poll_packets(inbound, device.create_injector(), iface_notifier, kick.clone(), socket_stream_emitter) => rv,
-                rv = Self::poll_sockets(&mut iface, &mut device, iface_notifier_rx, &kick) => rv,
+                rv = Self::poll_packets(inbound, device.create_injector(), new_socket_tx, kick.clone(), socket_stream_emitter) => rv,
+                rv = Self::poll_sockets(&mut iface, &mut device, new_socket_rx, &kick) => rv,
             };
             if let Err(e) = rv {
                 error!("Error in TCP listener: {e}");
@@ -165,7 +167,7 @@ impl TcpListener {
     async fn poll_packets(
         mut inbound: mpsc::UnboundedReceiver<Packet>,
         device_injector: mpsc::UnboundedSender<Packet>,
-        iface_notifier: mpsc::UnboundedSender<IfaceEvent<'static>>,
+        new_socket_tx: mpsc::UnboundedSender<NewSocket>,
         kick: Arc<StackKick>,
         tcp_stream_emitter: mpsc::UnboundedSender<TcpStream>,
     ) -> std::io::Result<()> {
@@ -274,12 +276,10 @@ impl TcpListener {
                             error!("Failed to send TCP stream: {e}");
                             std::io::Error::other("Failed to send TCP stream")
                         })?;
-                    iface_notifier
-                        .send(IfaceEvent::TcpStream(Box::new((socket, handle))))
-                        .map_err(|e| {
-                            error!("Failed to send TCP stream event: {e}");
-                            std::io::Error::other("Failed to send TCP stream event")
-                        })?;
+                    new_socket_tx.send((socket, handle)).map_err(|e| {
+                        error!("Failed to register TCP socket: {e}");
+                        std::io::Error::other("Failed to register TCP socket")
+                    })?;
                 } else {
                     // Non-SYN packet: the connection has progressed past the
                     // handshake, so remove the tracker entry to free the slot.
@@ -305,7 +305,7 @@ impl TcpListener {
     async fn poll_sockets(
         iface: &mut Interface,
         device: &mut NetstackDevice,
-        mut notifier_rx: mpsc::UnboundedReceiver<IfaceEvent<'_>>,
+        mut new_socket_rx: mpsc::UnboundedReceiver<NewSocket>,
         kick: &StackKick,
     ) -> std::io::Result<()> {
         // Create a socket set for TCP sockets
@@ -367,10 +367,10 @@ impl TcpListener {
             if should_poll_now {
                 trace!("Woke up to poll sockets");
 
-                // Drain any pending notifier events before calling
+                // Register any new sockets before calling
                 // iface.poll().
                 //
-                // The critical case is IfaceEvent::TcpStream: poll_packets
+                // The critical case is a new socket: poll_packets
                 // creates a smoltcp socket and queues it here
                 // *before* injecting the raw SYN packet into
                 // the device buffer.  If iface.poll() runs before the
@@ -382,10 +382,9 @@ impl TcpListener {
                 // keeping should_poll_now=true and never
                 // entering the else branch below. Draining here
                 // ensures sockets are always registered in time.
-                while let Ok(IfaceEvent::TcpStream(stream)) = notifier_rx.try_recv()
-                {
-                    let socket_handle = sockets.add(stream.0);
-                    socket_maps.insert(socket_handle, stream.1);
+                while let Ok((socket, handle)) = new_socket_rx.try_recv() {
+                    let socket_handle = sockets.add(socket);
+                    socket_maps.insert(socket_handle, handle);
                     added_at.insert(socket_handle, std::time::Instant::now());
                 }
                 // Readiness kicked before this point is served by this poll.
@@ -715,7 +714,7 @@ impl TcpListener {
                     }
                     // No socket has a deadline: nothing to do until a packet
                     // arrives or the app reads/writes, both of which kick the
-                    // notifier event. Polling again right away would spin,
+                    // stack. Polling again right away would spin,
                     // e.g. on a TimeWait-expired socket kept only to deliver
                     // a stashed RX tail into a ring the app is not draining.
                     None => Some(Duration::MAX),
@@ -740,17 +739,12 @@ impl TcpListener {
                 tokio::task::yield_now().await;
             } else {
                 tokio::select! {
-                    Some(event) = notifier_rx.recv() => {
-                        trace!("Received iface event: {event:?}, will poll sockets");
+                    Some((socket, handle)) = new_socket_rx.recv() => {
                         next_poll = None; // reset the next poll time
-                        match event {
-                            IfaceEvent::TcpStream(stream) => {
-                                let socket_handle = sockets.add(stream.0);
-                                socket_maps.insert(socket_handle, stream.1);
-                            added_at.insert(socket_handle, std::time::Instant::now());
-                                trace!("Added new TCP socket: {socket_handle:?}");
-                            }
-                        }
+                        let socket_handle = sockets.add(socket);
+                        socket_maps.insert(socket_handle, handle);
+                        added_at.insert(socket_handle, std::time::Instant::now());
+                        trace!("Added new TCP socket: {socket_handle:?}");
                     }
                     _ = kick.kicked() => {
                         trace!("Stack kicked, will poll sockets");
