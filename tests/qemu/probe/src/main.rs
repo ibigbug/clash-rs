@@ -1,7 +1,9 @@
-use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    thread,
+    time::{Duration, Instant},
+};
 
 mod tcp;
 
@@ -11,15 +13,18 @@ const PAYLOAD: &[u8] = b"wintun-guest-udp-echo";
 
 fn main() -> io::Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_default();
-    let builder = tun_rs::DeviceBuilder::new().mtu(1500);
+    const MTU: u16 = 1500;
+    let builder = tun_rs::DeviceBuilder::new().mtu(MTU);
     #[cfg(windows)]
     let builder = {
         let builder = builder.name("TunRsEmbedQA").ipv4(LOCAL, 24, None);
-        if mode == "external" {
-            let dll = std::env::current_exe()?.with_file_name("wintun.dll");
-            builder.wintun_file(dll.to_string_lossy().into_owned())
-        } else {
-            builder
+        match mode.as_str() {
+            "external" => {
+                let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+                builder.wintun_file(dll.to_string_lossy().into_owned())
+            }
+            "embedded" => builder,
+            _ => return Err(io::Error::other("expected external or embedded")),
         }
     };
     #[cfg(target_os = "macos")]
@@ -33,9 +38,24 @@ fn main() -> io::Result<()> {
     let device = builder.build_sync()?;
     #[cfg(target_os = "macos")]
     device.set_nonblocking(true)?;
-    println!("opened {} mtu={}", device.name()?, device.mtu()?);
+    let name = device.name()?;
+    let mtu = device.mtu()?;
+    println!("opened {name} mtu={mtu}");
+    #[cfg(windows)]
+    let expected_name = name == "TunRsEmbedQA";
+    #[cfg(target_os = "macos")]
+    let expected_name = name.strip_prefix("utun").is_some_and(|index| {
+        !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if !expected_name || mtu != MTU {
+        return Err(io::Error::other(format!(
+            "unexpected TUN adapter {name} mtu={mtu}"
+        )));
+    }
     test_udp(&device)?;
-    tcp::test(&device)
+    tcp::test(&device)?;
+    println!("tun-echo: ok");
+    Ok(())
 }
 
 fn read_packet(device: &tun_rs::SyncDevice, buf: &mut [u8]) -> io::Result<usize> {
@@ -97,7 +117,8 @@ fn test_udp(device: &tun_rs::SyncDevice) -> io::Result<()> {
                 "read outbound UDP payload ({} bytes) from TUN",
                 PAYLOAD.len()
             );
-            // Reversing both endpoints preserves the IPv4 and UDP checksum sums.
+            // Reversing both endpoints preserves the IPv4 and UDP checksum
+            // sums.
             packet[12..16].copy_from_slice(&PEER.octets());
             packet[16..20].copy_from_slice(&LOCAL.octets());
             packet[header..header + 2].copy_from_slice(&peer.port().to_be_bytes());
