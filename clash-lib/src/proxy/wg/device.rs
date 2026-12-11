@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -12,15 +13,12 @@ use rand::seq::IndexedRandom;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::Device,
-    socket::{
-        tcp::{self, RecvError},
-        udp,
-    },
+    socket::{tcp, udp},
     time::Instant,
     wire::IpCidr,
 };
 use tokio::sync::{
-    Mutex,
+    Mutex, Notify,
     mpsc::{Receiver, Sender},
 };
 use tracing::{Instrument, debug, error, trace, trace_span, warn};
@@ -50,14 +48,238 @@ enum Socket {
 }
 
 enum Transfer {
-    Tcp(SocketHandle, Bytes, bool),
     Udp(SocketHandle, UdpPacket, bool),
 }
 
 enum SenderType {
-    Tcp(Sender<Bytes>),
+    Tcp(TcpPipe),
     Udp(Sender<UdpPacket>),
 }
+
+/// The device end of a TCP `SocketPair`.
+struct TcpPipe {
+    /// Taken once the remote's FIN is delivered, which reads as EOF.
+    to_local: Option<Sender<Bytes>>,
+    from_local: Receiver<Bytes>,
+    /// Received but not yet accepted by the smoltcp send buffer.
+    pending: Option<Bytes>,
+    /// Taken out of a TIME-WAIT socket, which drops its buffer on expiry.
+    unread: VecDeque<Bytes>,
+    fin_sent: bool,
+    /// Send queue length after the last pump, and since when it has not
+    /// shrunk while nobody waits on the connection.
+    last_queue: usize,
+    stalled_since: Option<Instant>,
+    /// Kicks the device when `from_local` has news.
+    waker: Waker,
+}
+
+struct Kick(Arc<Notify>);
+
+impl Wake for Kick {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+impl TcpPipe {
+    fn new(
+        to_local: Sender<Bytes>,
+        from_local: Receiver<Bytes>,
+        kick: Arc<Notify>,
+    ) -> Self {
+        Self {
+            to_local: Some(to_local),
+            from_local,
+            pending: None,
+            unread: VecDeque::new(),
+            fin_sent: false,
+            last_queue: 0,
+            stalled_since: None,
+            waker: Arc::new(Kick(kick)).into(),
+        }
+    }
+
+    fn recv(socket: &mut tcp::Socket<'static>) -> Option<Bytes> {
+        match socket.recv(|data| (data.len(), Bytes::copy_from_slice(data))) {
+            Ok(data) => Some(data),
+            Err(e) => {
+                warn!("failed to receive tcp packet: {:?}", e);
+                None
+            }
+        }
+    }
+
+    fn has_unread(&self, socket: &tcp::Socket<'static>) -> bool {
+        socket.can_recv() || !self.unread.is_empty()
+    }
+
+    /// Move data between `socket` and the channels as far as both allow.
+    /// Returns when the socket must be pumped again at the latest.
+    fn pump(
+        &mut self,
+        socket: &mut tcp::Socket<'static>,
+        now: Instant,
+    ) -> Option<Instant> {
+        use tcp::State;
+
+        let acked = socket.send_queue() < self.last_queue;
+
+        let mut reader_gone = false;
+        if let Some(tx) = &self.to_local {
+            if socket.state() == State::TimeWait {
+                while socket.can_recv() {
+                    let Some(data) = Self::recv(socket) else {
+                        break;
+                    };
+                    self.unread.push_back(data);
+                }
+            }
+            while self.has_unread(socket) {
+                // A full channel leaves data in the socket, closing the TCP
+                // window; the reader kicks the device once it makes room.
+                let permit = match tx.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(())) => break,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                        reader_gone = true;
+                        break;
+                    }
+                };
+                let data = match self.unread.pop_front() {
+                    Some(data) => data,
+                    None => match Self::recv(socket) {
+                        Some(data) => data,
+                        None => break,
+                    },
+                };
+                permit.send(data);
+            }
+            reader_gone |= tx.is_closed();
+            let remote_fin = matches!(
+                socket.state(),
+                State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+            );
+            if remote_fin && !self.has_unread(socket) {
+                self.to_local = None;
+            }
+        }
+
+        // A reset socket sends nothing more: fail later writes.
+        if socket.state() == State::Closed {
+            self.from_local.close();
+        }
+
+        loop {
+            if self.pending.is_none() {
+                // `try_recv` would park the thread on a send in progress.
+                let mut cx = Context::from_waker(&self.waker);
+                match self.from_local.poll_recv(&mut cx) {
+                    Poll::Ready(Some(data)) => self.pending = Some(data),
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
+                        // Closing before the handshake ends would drop the
+                        // connection instead of half-closing it.
+                        let connecting = matches!(
+                            socket.state(),
+                            State::SynSent | State::SynReceived
+                        );
+                        if !self.fin_sent && !connecting {
+                            trace!("local side shut down, sending FIN");
+                            socket.close();
+                            self.fin_sent = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !socket.can_send() {
+                break;
+            }
+            let Some(data) = self.pending.take() else {
+                break;
+            };
+            match socket.send_slice(&data) {
+                Ok(sent) if sent < data.len() => {
+                    self.pending = Some(data.slice(sent..));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(
+                        "Failed to send slice via virtual client socket: {:?}",
+                        e
+                    );
+                    break;
+                }
+            }
+        }
+
+        match socket.state() {
+            // Nobody will use a connection still being set up.
+            State::SynSent | State::SynReceived
+                if reader_gone && self.from_local.is_closed() =>
+            {
+                trace!("tcp socket dropped while connecting, aborting");
+                socket.abort();
+            }
+            // Nobody will read the rest and everything we sent was acknowledged.
+            State::FinWait2 if reader_gone && self.fin_sent => {
+                trace!("tcp reader gone after FIN, aborting");
+                socket.abort();
+            }
+            _ => {}
+        }
+        // Nobody waits on this connection: give up on a peer that stops
+        // taking data. Not a smoltcp timeout, which counts idle time from
+        // before the FIN and also misses a peer answering zero-window probes.
+        let orphaned =
+            self.from_local.is_closed() && (reader_gone || self.to_local.is_none());
+        let mut deadline = None;
+        if orphaned && socket.is_active() {
+            let since = match self.stalled_since {
+                Some(since) if !acked => since,
+                _ => *self.stalled_since.insert(now),
+            };
+            if now >= since + CLOSE_TIMEOUT {
+                trace!("orphaned tcp socket made no progress, aborting");
+                socket.abort();
+            } else {
+                deadline = Some(since + CLOSE_TIMEOUT);
+            }
+        }
+        self.last_queue = socket.send_queue();
+        deadline
+    }
+
+    /// Whether the socket can be removed.
+    fn finished(&self, socket: &tcp::Socket<'static>) -> bool {
+        if socket.is_active() {
+            return false;
+        }
+        // An aborted socket sends its RST on the next poll.
+        if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some()
+        {
+            return false;
+        }
+        let reader_waits = self.to_local.as_ref().is_some_and(|tx| !tx.is_closed());
+        !(self.has_unread(socket) && reader_waits)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NextPoll {
+    Now,
+    At(tokio::time::Instant),
+    Idle,
+}
+
+const CLOSE_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(60);
 
 pub struct DeviceManager {
     addr: Ipv4Addr,
@@ -75,6 +297,12 @@ pub struct DeviceManager {
 
     socket_notifier: Sender<Socket>,
     socket_notifier_receiver: Arc<Mutex<Receiver<Socket>>>,
+
+    /// Woken by TCP sockets with new data, a shutdown, or room to read.
+    kick: Arc<Notify>,
+
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicUsize,
 }
 
 impl DeviceManager {
@@ -111,6 +339,11 @@ impl DeviceManager {
 
             socket_notifier,
             socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
+
+            kick: Arc::new(Notify::new()),
+
+            #[cfg(test)]
+            polls: Default::default(),
         }
     }
 
@@ -124,7 +357,7 @@ impl DeviceManager {
             .socket_notifier
             .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
             .await;
-        SocketPair::new(read_pair.1, write_pair.0)
+        SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
     }
 
     pub async fn new_udp_socket(&self) -> UdpPair {
@@ -280,14 +513,12 @@ impl DeviceManager {
 
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
-        let mut tcp_queue: HashMap<SocketHandle, VecDeque<(Bytes, bool)>> =
-            HashMap::new();
         let mut udp_queue: HashMap<SocketHandle, VecDeque<(UdpPacket, bool)>> =
             HashMap::new();
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
         // when it closes, so the port must be remembered here to be released.
         let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
-        let mut next_poll = None;
+        let mut next_poll = NextPoll::Now;
 
         loop {
             let mut sockets = self.socket_set.lock().await;
@@ -306,7 +537,7 @@ impl DeviceManager {
                     // pre-empting the poll that existing sockets are due.
 
                     match socket {
-                        Socket::Tcp(mut socket, remote, sender, mut receiver) => {
+                        Socket::Tcp(mut socket, remote, sender, receiver) => {
                             // Dropping `sender`/`receiver` on failure closes the
                             // pair, so the caller sees a reset instead of the
                             // whole process aborting.
@@ -334,29 +565,8 @@ impl DeviceManager {
                             let handle = sockets.add(socket);
                             bound_ports.insert(handle, local_port);
 
-                            let device_sender = device_sender.clone();
-                            tokio::spawn(async move {
-                                loop {
-                                    let data = match receiver.recv().await {
-                                        Some(data) => data,
-                                        None => {
-                                            break;
-                                        }
-                                    };
-                                    trace!("sending {} bytes", data.len());
-                                    // Fails once the tunnel stopped.
-                                    if device_sender.send(Transfer::Tcp(handle, data, true)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                trace!("socket {} closed, sending close signal", handle);
-                                let _ = device_sender
-                                    .send(Transfer::Tcp(handle, Vec::new().into(), false))
-                                    .await;
-                            });
+                            socket_pairs.insert(handle, SenderType::Tcp(TcpPipe::new(sender, receiver, self.kick.clone())));
 
-                            socket_pairs.insert(handle, SenderType::Tcp(sender));
-                            tcp_queue.insert(handle, VecDeque::new());
                         }
                         Socket::Udp(socket, sender, mut receiver) => {
                             let handle = sockets.add(socket);
@@ -393,137 +603,95 @@ impl DeviceManager {
                     };
 
 
-                    next_poll = None;
+                    next_poll = NextPoll::Now;
+                }
+
+                _ = self.kick.notified() => {
+                    next_poll = NextPoll::Now;
                 }
 
                 _ = packet_notifier.recv() => {
                     trace!("lower layer packet received, polling sockets");
-                    next_poll = None;
+                    next_poll = NextPoll::Now;
                 }
 
                 Some(transfer) = device_receiver.recv() => {
                     match transfer {
-                        Transfer::Tcp(handle, data, active) => {
-                            if let Some(queue) = tcp_queue.get_mut(&handle) {
-                                queue.push_back((data, active));
-                                next_poll = None;
-                            }
-                        }
-
                         Transfer::Udp(handle, data, active) => {
                             if let Some(queue) = udp_queue.get_mut(&handle) {
                                 queue.push_back((data, active));
-                                next_poll = None;
+                                next_poll = NextPoll::Now;
                             }
                         }
                     }
                 }
 
                 _ = match (next_poll, socket_pairs.len()) {
-                    (None, 0) => {
-                        tokio::time::sleep(Duration::MAX)
-                    },
-                    (None, _) => {
+                    (NextPoll::Now, 1..) => {
                         tokio::time::sleep(Duration::ZERO)
                     },
                     // An absolute deadline: rebuilding a relative sleep on
                     // every loop pass let a stream of incoming events keep
                     // pushing back retransmit timers.
-                    (Some(deadline), _) => {
+                    (NextPoll::At(deadline), _) => {
                         tokio::time::sleep_until(deadline)
                     }
+                    // Every source of work wakes one of the other branches.
+                    _ => {
+                        tokio::time::sleep(Duration::MAX)
+                    },
                 } => {
                     let _ = trace_span!("poll_sockets").enter();
+                    #[cfg(test)]
+                    self.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                     let timestamp = Instant::now();
                     iface.poll(timestamp, &mut device, &mut sockets);
 
+                    let mut pipe_deadline: Option<Instant> = None;
                     for (handle, sender) in socket_pairs.iter_mut() {
                         match sender {
-                            SenderType::Tcp(sender) => {
-                                let socket = sockets.get_mut::<tcp::Socket>(*handle);
-                                if socket.may_recv() {
-                                    match socket.recv(|data| (data.len(), data.to_owned())) {
-                                        Ok(data) if !data.is_empty() => match sender.try_send(data.into()) {
-                                            Ok(_) => {}
-                                            Err(_) => {
-                                                trace!("socket {} closed from remote(?), aboring connection", handle);
-                                                socket.abort();
-                                            }
-                                        },
-                                        Ok(_) => {}
-                                        Err(RecvError::Finished) => {
-                                            warn!("tcp socket finished");
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            warn!("failed to receive tcp packet: {:?}", e);
-                                        }
-                                    }
+                            SenderType::Tcp(pipe) => {
+                                let deadline = pipe.pump(sockets.get_mut::<tcp::Socket>(*handle), timestamp);
+                                if let Some(d) = deadline {
+                                    pipe_deadline = Some(pipe_deadline.map_or(d, |p| p.min(d)));
                                 }
-
-                                if socket.may_send()
-                                    && let Some(queue) = tcp_queue.get_mut(handle) {
-                                        let data = queue.pop_front();
-                                        match data { Some((to_transfer_slice, active)) => {
-                                            if !active {
-                                                trace!("socket {} closed from local(?), aboring socket", handle);
-                                                socket.abort();
-                                            } else {
-                                                let total = to_transfer_slice.len();
-                                                trace!("socket {} sending {} bytes", handle, total);
-                                                match socket.send_slice(&to_transfer_slice) {
-                                                    Ok(sent) => {
-                                                        if sent < total {
-                                                            // Sometimes only a subset is sent, so the rest needs to be sent on the next poll
-                                                            let tx_extra = Vec::from(&to_transfer_slice[sent..total]);
-                                                            queue.push_front((tx_extra.into(), true));
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        error!(
-                                                            "Failed to send slice via virtual client socket: {:?}",
-                                                            e
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        } _ => {
-                                            // the local side has closed, but we don't know if the remote should be closed
-                                            // let the dispatcher timeout to close the connection
-                                        }}
-                                    }
                             }
                             SenderType::Udp(sender) => {
                                 let socket = sockets.get_mut::<udp::Socket>(*handle);
-                                if socket.can_recv() {
+                                // Drain it all: nothing re-polls an idle device.
+                                while socket.can_recv() {
                                     match socket.recv() {
                                         Ok((data, md)) if !data.is_empty() => match sender.try_send(UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4())) {
                                             Ok(_) => {}
                                             Err(_) => {
                                                 trace!("socket {} closed from remote(?), aboring connection", handle);
                                                 socket.close();
+                                                break;
                                             }
                                         },
                                         Ok(_) => {}
                                         Err(udp::RecvError::Exhausted) => {
                                             trace!("no more data");
-                                            continue;
+                                            break;
                                         }
                                         Err(udp::RecvError::Truncated) => {
                                             warn!("wireguard: dropping truncated udp packet on socket {}", handle);
-                                            continue;
                                         }
                                     }
                                 }
+                                if !socket.is_open() && bound_ports.contains_key(handle) {
+                                    continue;
+                                }
 
-                                if socket.can_send()
-                                    && let Some(queue) = udp_queue.get_mut(handle) {
+                                if let Some(queue) = udp_queue.get_mut(handle) {
+                                    while socket.can_send() {
                                         let data = queue.pop_front();
                                         if let Some((pkt, active)) = data {
                                             if !active {
                                                 trace!("socket {} closed from local(?), aboring socket", handle);
                                                 socket.close();
+                                                break;
                                             } else {
                                                 let ip = match &pkt.dst_addr {
                                                     SocksAddr::Ip(addr) => addr.ip(),
@@ -558,8 +726,7 @@ impl DeviceManager {
                                                 };
 
                                                 // Without an IPv6 address we can't send this packet, but
-                                                // the association must stay alive for later IPv4 packets:
-                                                // an unbound socket is removed by the `retain` below.
+                                                // the association must stay alive for later IPv4 packets.
                                                 let unroutable_v6 = ip.is_ipv6() && self.addr_v6.is_none();
                                                 if !socket.is_open() {
                                                     let local_addr: IpAddr = match (ip, self.addr_v6) {
@@ -574,8 +741,7 @@ impl DeviceManager {
                                                         }
                                                     };
                                                     if let Err(e) = socket.bind((local_addr, local_port)) {
-                                                        // The unbound socket is cleaned up by the
-                                                        // `retain` below.
+                                                        // The next packet retries the bind.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
                                                         self.release_ephemeral_udp_port(local_port).await;
                                                         continue;
@@ -598,10 +764,10 @@ impl DeviceManager {
                                                 }
                                             }
                                         } else {
-                                            // the local side has closed, but we don't know if the remote should be closed
-                                            // let the dispatcher timeout to close the connection
+                                            break;
                                         }
                                     }
+                                }
 
                             }
                         };
@@ -612,9 +778,9 @@ impl DeviceManager {
 
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
-                            SenderType::Tcp(_) => {
+                            SenderType::Tcp(pipe) => {
                                 let socket = sockets.get::<tcp::Socket>(*handle);
-                                if socket.is_active() {
+                                if !pipe.finished(socket) {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -623,14 +789,15 @@ impl DeviceManager {
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
                                     sockets.remove(*handle);
-                                    tcp_queue.remove(handle);
                                     false
 
                                 }
                             }
-                            SenderType::Udp(_) => {
+                            SenderType::Udp(sender) => {
                                 let socket = sockets.get::<udp::Socket>(*handle);
-                                if socket.is_open() {
+                                // A new socket is bound by its first packet.
+                                let unbound = !bound_ports.contains_key(handle);
+                                if socket.is_open() || (unbound && !sender.is_closed()) {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -654,13 +821,20 @@ impl DeviceManager {
                         self.release_ephemeral_udp_port(port).await;
                     }
 
-                    next_poll = match iface.poll_delay(timestamp, &sockets) {
-                        Some(smoltcp::time::Duration::ZERO) => None,
+                    let pipe_delay = pipe_deadline.map(|d| d - timestamp);
+                    let delay = match (iface.poll_delay(timestamp, &sockets), pipe_delay) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    // `None`: smoltcp waits for ingress, which the packet
+                    // notifier signals.
+                    next_poll = match delay {
+                        Some(smoltcp::time::Duration::ZERO) => NextPoll::Now,
                         Some(delay) => {
                             trace!("device poll delay: {:?}", delay);
-                            Some(tokio::time::Instant::now() + Duration::from(delay))
+                            NextPoll::At(tokio::time::Instant::now() + Duration::from(delay))
                         }
-                        None => None,
+                        None => NextPoll::Idle,
                     };
                 }
             }
@@ -874,5 +1048,411 @@ mod tests {
             );
             assert_eq!(read.await.expect("EOF, not a hang").unwrap(), 0);
         }
+    }
+
+    use smoltcp::{
+        phy::{Loopback, Medium},
+        wire::{HardwareAddress, IpAddress},
+    };
+    use tcp::State;
+
+    /// A client `TcpPipe` and a server socket on one loopback interface.
+    struct Net {
+        iface: Interface,
+        device: Loopback,
+        sockets: SocketSet<'static>,
+        client: SocketHandle,
+        server: SocketHandle,
+        pipe: TcpPipe,
+        reader: Option<Receiver<Bytes>>,
+        writer: Option<Sender<Bytes>>,
+        kick: Arc<Notify>,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let mut device = Loopback::new(Medium::Ip);
+            let mut iface = Interface::new(
+                Config::new(HardwareAddress::Ip),
+                &mut device,
+                Instant::now(),
+            );
+            iface.update_ip_addrs(|addrs| {
+                addrs
+                    .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
+                    .unwrap();
+            });
+            let mut sockets = SocketSet::new(Vec::new());
+            let mut server = DeviceManager::new_client_socket();
+            server.listen(80).unwrap();
+            let server = sockets.add(server);
+            let mut client = DeviceManager::new_client_socket();
+            client
+                .connect(
+                    iface.context(),
+                    (IpAddress::v4(10, 0, 0, 1), 80),
+                    (IpAddress::v4(10, 0, 0, 1), 4000),
+                )
+                .unwrap();
+            let client = sockets.add(client);
+            let (to_local, reader) = tokio::sync::mpsc::channel(1);
+            let (writer, from_local) = tokio::sync::mpsc::channel(1);
+            let kick = Arc::new(Notify::new());
+            Self {
+                iface,
+                device,
+                sockets,
+                client,
+                server,
+                pipe: TcpPipe::new(to_local, from_local, kick.clone()),
+                reader: Some(reader),
+                writer: Some(writer),
+                kick,
+            }
+        }
+
+        fn step(&mut self) {
+            self.step_at(Instant::now());
+        }
+
+        fn step_at(&mut self, now: Instant) {
+            for _ in 0..10 {
+                self.iface.poll(now, &mut self.device, &mut self.sockets);
+                self.pump(now);
+            }
+        }
+
+        fn pump(&mut self, now: Instant) -> Option<Instant> {
+            self.pipe
+                .pump(self.sockets.get_mut::<tcp::Socket>(self.client), now)
+        }
+
+        fn client(&self) -> &tcp::Socket<'static> {
+            self.sockets.get::<tcp::Socket>(self.client)
+        }
+
+        fn server(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut::<tcp::Socket>(self.server)
+        }
+
+        fn finished(&self) -> bool {
+            self.pipe.finished(self.client())
+        }
+
+        fn established() -> Self {
+            let mut net = Self::new();
+            net.step();
+            assert_eq!(net.client().state(), State::Established);
+            net
+        }
+    }
+
+    #[test]
+    fn data_left_in_time_wait_still_reaches_the_reader() {
+        let mut net = Net::established();
+        drop(net.writer.take());
+        net.server().send_slice(b"hello").unwrap();
+        net.step();
+        // The channel is full: the rest stays in the socket.
+        net.server().send_slice(b"world").unwrap();
+        net.server().close();
+        net.step();
+        assert_eq!(net.client().state(), State::TimeWait);
+        assert!(!net.finished(), "unread data is kept for the reader");
+
+        // TIME-WAIT expires and smoltcp clears the socket.
+        let later = Instant::now() + smoltcp::time::Duration::from_secs(60);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "unread data outlives TIME-WAIT");
+
+        let mut reader = net.reader.take().unwrap();
+        assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+        net.pump(Instant::now());
+        assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+        assert!(net.finished());
+    }
+
+    #[test]
+    fn dropped_while_connecting_aborts() {
+        let mut net = Net::new();
+        drop(net.reader.take());
+        drop(net.writer.take());
+        assert_eq!(net.client().state(), State::SynSent);
+        net.pump(Instant::now());
+        assert_eq!(net.client().state(), State::Closed);
+    }
+
+    #[test]
+    fn dropped_after_fin_times_out() {
+        let mut net = Net::established();
+        drop(net.reader.take());
+        drop(net.writer.take());
+        let now = Instant::now();
+        assert_eq!(net.pump(now), Some(now + CLOSE_TIMEOUT));
+        assert_eq!(net.client().state(), State::FinWait1);
+    }
+
+    #[test]
+    fn abort_in_fin_wait_2_resets_the_peer() {
+        let mut net = Net::established();
+        drop(net.writer.take());
+        net.step();
+        assert_eq!(net.client().state(), State::FinWait2);
+        drop(net.reader.take());
+        net.pump(Instant::now());
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "the RST is not sent yet");
+
+        net.iface
+            .poll(Instant::now(), &mut net.device, &mut net.sockets);
+        assert!(net.finished());
+        net.iface
+            .poll(Instant::now(), &mut net.device, &mut net.sockets);
+        assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
+    }
+
+    #[test]
+    fn orphan_facing_a_closed_window_is_aborted() {
+        let mut net = Net::established();
+        let big = Bytes::from(vec![0u8; 200_000]);
+        net.writer.as_ref().unwrap().try_send(big).unwrap();
+        let start = Instant::now();
+        net.step_at(start);
+        drop(net.writer.take());
+        drop(net.reader.take());
+        net.step_at(start);
+        assert_eq!(net.client().state(), State::Established, "FIN is queued");
+        assert_eq!(net.pump(start), Some(start + CLOSE_TIMEOUT));
+
+        // The peer never reads but answers every zero-window probe.
+        let mut secs = 0;
+        while net.client().is_active() {
+            secs += 1;
+            assert!(secs < 120, "orphaned socket never ended");
+            net.step_at(start + smoltcp::time::Duration::from_secs(secs));
+        }
+        assert!(secs >= 60, "aborted only after {secs}s without progress");
+        assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
+    }
+
+    #[test]
+    fn slow_orphan_is_not_aborted() {
+        let mut net = Net::established();
+        let big = Bytes::from(vec![0u8; 200_000]);
+        net.writer.as_ref().unwrap().try_send(big).unwrap();
+        let start = Instant::now();
+        net.step_at(start);
+        drop(net.writer.take());
+        drop(net.reader.take());
+        for secs in 1..90 {
+            let mut buf = [0u8; 1000];
+            net.server().recv_slice(&mut buf).unwrap();
+            net.step_at(start + smoltcp::time::Duration::from_secs(secs));
+            assert!(net.client().is_active(), "aborted after {secs}s");
+        }
+    }
+
+    #[test]
+    fn closing_after_a_long_idle_sends_a_fin() {
+        let mut net = Net::established();
+        let later = Instant::now() + smoltcp::time::Duration::from_secs(120);
+        net.step_at(later);
+        drop(net.reader.take());
+        drop(net.writer.take());
+        net.pump(later);
+        assert_eq!(net.client().state(), State::FinWait1);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        net.iface.poll(later, &mut net.device, &mut net.sockets);
+        assert_eq!(net.server().state(), State::CloseWait, "FIN, not RST");
+    }
+
+    #[test]
+    fn writes_fail_after_a_reset_with_unread_data() {
+        let mut net = Net::established();
+        net.server().set_nagle_enabled(false);
+        net.server().send_slice(b"hello").unwrap();
+        net.step();
+        net.server().send_slice(b"world").unwrap();
+        net.step();
+        net.server().abort();
+        net.step();
+        assert_eq!(net.client().state(), State::Closed);
+        assert!(!net.finished(), "unread data is kept for the reader");
+        let writer = net.writer.take().unwrap();
+        assert!(writer.try_send(Bytes::from_static(b"x")).is_err());
+
+        let mut reader = net.reader.take().unwrap();
+        assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+        net.pump(Instant::now());
+        assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+    }
+
+    #[test]
+    fn a_write_kicks_the_device_through_the_pipe() {
+        use futures::FutureExt;
+
+        let mut net = Net::established();
+        while net.kick.notified().now_or_never().is_some() {}
+        net.pump(Instant::now());
+        let writer = net.writer.as_ref().unwrap();
+        writer.try_send(Bytes::from_static(b"x")).unwrap();
+        assert!(net.kick.notified().now_or_never().is_some());
+    }
+
+    /// The far end of a `VirtualIpDevice`, for a peer stack in the test.
+    struct PeerDevice {
+        rx: VecDeque<Bytes>,
+        tx: Sender<(PortProtocol, Bytes)>,
+    }
+
+    struct PeerRx(Bytes);
+
+    impl smoltcp::phy::RxToken for PeerRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+
+    struct PeerTx(Sender<(PortProtocol, Bytes)>);
+
+    impl smoltcp::phy::TxToken for PeerTx {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut buf = vec![0; len];
+            let r = f(&mut buf);
+            let _ = self.0.try_send((PortProtocol::Tcp, buf.into()));
+            r
+        }
+    }
+
+    impl Device for PeerDevice {
+        type RxToken<'a> = PeerRx;
+        type TxToken<'a> = PeerTx;
+
+        fn receive(&mut self, _: Instant) -> Option<(PeerRx, PeerTx)> {
+            let packet = self.rx.pop_front()?;
+            Some((PeerRx(packet), PeerTx(self.tx.clone())))
+        }
+
+        fn transmit(&mut self, _: Instant) -> Option<PeerTx> {
+            Some(PeerTx(self.tx.clone()))
+        }
+
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = Medium::Ip;
+            caps.max_transmission_unit = 1420;
+            caps
+        }
+    }
+
+    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1.
+    async fn echo_peer(
+        mut from_device: Receiver<Bytes>,
+        to_device: Sender<(PortProtocol, Bytes)>,
+    ) {
+        let mut device = PeerDevice {
+            rx: VecDeque::new(),
+            tx: to_device,
+        };
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
+                .unwrap();
+        });
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp = DeviceManager::new_client_socket();
+        tcp.listen(80).unwrap();
+        let tcp = sockets.add(tcp);
+        let mut udp = DeviceManager::new_client_datagram();
+        udp.bind(53).unwrap();
+        let udp = sockets.add(udp);
+        loop {
+            tokio::select! {
+                packet = from_device.recv() => match packet {
+                    Some(packet) => device.rx.push_back(packet),
+                    None => return,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            while let Ok(packet) = from_device.try_recv() {
+                device.rx.push_back(packet);
+            }
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(tcp);
+            if socket.can_recv() {
+                let data = socket.recv(|d| (d.len(), d.to_vec())).unwrap();
+                socket.send_slice(&data).unwrap();
+            }
+            let socket = sockets.get_mut::<udp::Socket>(udp);
+            while let Ok((data, meta)) = socket.recv() {
+                let data = data.to_vec();
+                socket.send_slice(&data, meta.endpoint).unwrap();
+            }
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_device_parks_and_wakes_for_new_data() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec![],
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+
+        let mut tcp = manager.new_tcp_socket("10.0.0.1:80".parse().unwrap()).await;
+        let mut udp = manager.new_udp_socket().await;
+        let peer_udp: SocketAddr = "10.0.0.1:53".parse().unwrap();
+        let wait = Duration::from_secs(2);
+        let echo = async |tcp: &mut SocketPair, udp: &mut UdpPair, msg: &[u8]| {
+            tcp.write_all(msg).await.unwrap();
+            let mut buf = vec![0; msg.len()];
+            tokio::time::timeout(wait, tcp.read_exact(&mut buf))
+                .await
+                .expect("tcp echo")
+                .unwrap();
+            assert_eq!(buf, msg);
+            let packet =
+                UdpPacket::new(msg.to_vec(), SocksAddr::any_ipv4(), peer_udp.into());
+            udp.send(packet).await.unwrap();
+            let reply = tokio::time::timeout(wait, udp.next())
+                .await
+                .expect("udp echo")
+                .unwrap();
+            assert_eq!(reply.data, msg);
+        };
+        echo(&mut tcp, &mut udp, b"ping").await;
+
+        // Let delayed ACKs settle, then count passes while nothing happens.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = manager.polls.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let idle = manager.polls.load(Ordering::Relaxed) - before;
+        assert!(idle < 10, "{idle} poll passes while idle");
+
+        echo(&mut tcp, &mut udp, b"after idle").await;
+        poller.abort();
+        peer.abort();
     }
 }

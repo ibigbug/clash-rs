@@ -75,6 +75,11 @@ pub struct TunConfig {
     /// An omitted DNS mode is automatic for shared profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_mode: Option<TunDnsMode>,
+    /// With Windows auto-routing, block off-TUN port 53 when DNS interception
+    /// is enabled. Also restrict IPv6 if the TUN lacks an IPv6 gateway.
+    /// See COMPATIBILITY.md for exceptions.
+    #[serde(default)]
+    pub strict_route: bool,
     #[serde(default)]
     pub auto_redirect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -511,7 +516,10 @@ pub struct Config {
     pub external_ui_url: Option<String>,
     /// external controller secret
     pub secret: Option<String>,
-    /// CORS policy for the external controller.
+    /// CORS policy for the external controller. When neither this nor
+    /// `cors-allow-origins` is set, a loopback controller accepts any origin
+    /// if `secret` is set, otherwise only pages served from loopback addresses
+    /// or `*.localhost`; a non-loopback controller refuses to start.
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,

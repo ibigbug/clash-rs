@@ -1,12 +1,11 @@
 use std::{
     io,
     net::SocketAddr,
-    pin::Pin,
     sync::Mutex,
     task::{Context, Poll},
 };
 
-use futures::{Sink, SinkExt, Stream, StreamExt, ready};
+use futures::{SinkExt, StreamExt, ready};
 use shadowsocks::{
     ProxySocket,
     relay::udprelay::{
@@ -15,227 +14,120 @@ use shadowsocks::{
     },
 };
 use tokio::io::ReadBuf;
-use tracing::{debug, error, trace};
+use tracing::{error, trace};
 
 use crate::{
     common::errors::new_io_error,
     proxy::{
         AnyOutboundDatagram,
         datagram::{UdpPacket, sink_closed},
+        packet_datagram::{PacketIo, check_sent},
     },
     session::SocksAddr,
 };
 
-/// OutboundDatagram wrapper for shadowsocks socket, that takes ShadowsocksUdpIo
-/// as underlying I/O
-pub struct OutboundDatagramShadowsocks<S> {
+/// Shadowsocks client socket over a [`ShadowsocksUdpIo`] transport.
+pub struct ShadowsocksPacketIo<S> {
     inner: ProxySocket<S>,
     /// The SS server addr
     remote_addr: SocketAddr,
-
-    // for Sink
-    pkt: Option<UdpPacket>,
-
-    // for Stream
     buf: Vec<u8>,
-
     ss_control: UdpSocketControlData,
     /// Packet ids are used up: every later send must fail rather than
     /// repeat the last (session_id, packet_id) nonce.
     exhausted: bool,
 }
 
-impl<S> OutboundDatagramShadowsocks<S> {
+impl<S> ShadowsocksPacketIo<S> {
     pub fn new(inner: ProxySocket<S>, remote_addr: SocketAddr) -> Self {
         let mut ss_control = UdpSocketControlData::default();
         ss_control.client_session_id = rand::random::<u64>();
 
         Self {
             inner,
-            pkt: None,
             remote_addr,
             buf: vec![0u8; 65535],
-
             ss_control,
             exhausted: false,
         }
     }
 }
 
-impl<S> Sink<UdpPacket> for OutboundDatagramShadowsocks<S>
+impl<S> PacketIo for ShadowsocksPacketIo<S>
 where
-    S: DatagramSend + Unpin,
+    S: DatagramSend + DatagramReceive + Unpin,
 {
-    type Error = io::Error;
+    type Outgoing = (shadowsocks::relay::Address, Vec<u8>);
 
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
+    fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
         if self.exhausted {
-            return Poll::Ready(Err(packet_id_closed()));
-        }
-        if self.pkt.is_some() {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        if pin.exhausted {
             return Err(packet_id_closed());
         }
-        pin.pkt = Some(item);
-        Ok(())
+        let addr = (pkt.dst_addr.host(), pkt.dst_addr.port()).into();
+        Ok((addr, pkt.data))
     }
 
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
+    fn poll_send(
+        &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
+        (addr, data): &mut Self::Outgoing,
+    ) -> Poll<io::Result<()>> {
+        let res = ready!(self.inner.poll_send_to_with_ctrl(
+            self.remote_addr,
+            addr,
+            &self.ss_control,
+            data,
+            cx
+        ));
+        // Even a failed send may have gone out in part; never reuse its
+        // packet_id, or the peer's replay filter drops the next packet.
+        if !advance_packet_id(&mut self.ss_control) {
+            self.exhausted = true;
+            return Poll::Ready(Err(packet_id_exhausted()));
+        }
+        let n = res?;
+        trace!(
+            "send udp packet to remote ss server, len: {}, remote_addr: {}, \
+             dst_addr: {}",
+            n, self.remote_addr, addr
+        );
+        Poll::Ready(check_sent(n, data.len()))
+    }
+
+    fn check_open(&self) -> io::Result<()> {
         if self.exhausted {
-            self.pkt = None;
-            return Poll::Ready(Err(packet_id_closed()));
-        }
-        if self.pkt.is_none() {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut inner,
-            ref mut pkt,
-            ref remote_addr,
-
-            ref mut ss_control,
-            ref mut exhausted,
-            ..
-        } = *self;
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            let data = pkt.data.as_ref();
-            let addr: shadowsocks::relay::Address =
-                (pkt.dst_addr.host(), pkt.dst_addr.port()).into();
-
-            let n = match ready!(inner.poll_send_to_with_ctrl(
-                *remote_addr,
-                &addr,
-                ss_control,
-                data,
-                cx
-            )) {
-                Ok(n) => n,
-                Err(e) => {
-                    // The transport may have sent some or all of it before
-                    // failing; never reuse its packet_id, or the peer's
-                    // replay filter drops the next packet. Gaps are fine.
-                    // Drop the packet so the next poll_ready doesn't retry
-                    // it and wedge the session on the same failure.
-                    *pkt_container = None;
-                    if !advance_packet_id(ss_control) {
-                        *exhausted = true;
-                        return Poll::Ready(Err(packet_id_exhausted()));
-                    }
-                    return Poll::Ready(Err(e.into()));
-                }
-            };
-
-            trace!(
-                "send udp packet to remote ss server, len: {}, remote_addr: {}, \
-                 dst_addr: {}",
-                n, remote_addr, addr
-            );
-
-            if !advance_packet_id(ss_control) {
-                *exhausted = true;
-                *pkt_container = None;
-                return Poll::Ready(Err(packet_id_exhausted()));
-            }
-
-            let wrote_all = n == data.len();
-            *pkt_container = None;
-
-            let res = if wrote_all {
-                Ok(())
-            } else {
-                Err(new_io_error(format!(
-                    "failed to write entire datagram, written: {n}"
-                )))
-            };
-            Poll::Ready(res)
+            Err(packet_id_closed())
         } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(io::Error::other("no packet to send")))
+            Ok(())
         }
     }
 
-    fn poll_close(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        ready!(self.poll_flush(cx))?;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<S> Stream for OutboundDatagramShadowsocks<S>
-where
-    S: DatagramReceive + Unpin,
-{
-    type Item = UdpPacket;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let &mut Self {
-            ref mut buf,
-            ref inner,
-            ..
-        } = self.get_mut();
-
-        loop {
-            let mut buf = ReadBuf::new(buf);
-
-            match ready!(inner.poll_recv(cx, &mut buf)) {
-                Ok((n, src, ..)) => {
-                    return Poll::Ready(Some(UdpPacket {
-                        data: buf.filled()[..n].to_vec(),
-                        src_addr: match src {
-                            shadowsocks::relay::Address::SocketAddress(a) => {
-                                a.into()
-                            }
-                            shadowsocks::relay::Address::DomainNameAddress(
-                                host,
-                                port,
-                            ) => SocksAddr::try_from((host, port))
-                                .unwrap_or_else(|_| SocksAddr::any_ipv4()),
-                        },
-                        dst_addr: SocksAddr::any_ipv4(),
-                        inbound_user: None,
-                    }));
-                }
-                Err(ProxySocketError::IoError(e))
-                    if e.kind() == io::ErrorKind::Interrupted => {}
-                // The underlying transport is gone: end the stream.
-                Err(ProxySocketError::IoError(e)) => {
-                    debug!("shadowsocks udp session closed: {e}");
-                    return Poll::Ready(None);
-                }
-                // A datagram we can't decrypt or parse. Anyone who can reach
-                // our socket can send one, so skip it instead of tearing the
-                // session down.
-                Err(e) => {
-                    debug!("dropping invalid shadowsocks udp packet: {e}");
-                }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
+        let mut buf = ReadBuf::new(&mut self.buf);
+        let (n, src, ..) = match ready!(self.inner.poll_recv(cx, &mut buf)) {
+            Ok(v) => v,
+            // The underlying transport is gone.
+            Err(ProxySocketError::IoError(e)) => return Poll::Ready(Err(e)),
+            // Anyone who can reach our socket can send one we can't decrypt.
+            Err(e) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    e,
+                )));
             }
-        }
+        };
+        Poll::Ready(Ok(UdpPacket {
+            data: buf.filled()[..n].to_vec(),
+            src_addr: match src {
+                shadowsocks::relay::Address::SocketAddress(a) => a.into(),
+                shadowsocks::relay::Address::DomainNameAddress(host, port) => {
+                    SocksAddr::try_from((host, port))
+                        .unwrap_or_else(|_| SocksAddr::any_ipv4())
+                }
+            },
+            dst_addr: SocksAddr::any_ipv4(),
+            inbound_user: None,
+        }))
     }
 }
 
@@ -378,7 +270,9 @@ impl DatagramReceive for ShadowsocksUdpIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::proxy::packet_datagram::PacketDatagram;
+    use futures::{Sink, Stream};
+    use std::{pin::Pin, sync::Arc};
 
     /// A datagram whose first flush returns Pending, recording what it sends.
     struct SlowFlushDatagram {
@@ -495,8 +389,9 @@ mod tests {
             &cfg,
             io,
         );
-        let mut datagram = OutboundDatagramShadowsocks::new(socket, server);
-        datagram.ss_control.packet_id = u64::MAX;
+        let mut datagram =
+            PacketDatagram::new(ShadowsocksPacketIo::new(socket, server));
+        datagram.io.ss_control.packet_id = u64::MAX;
 
         let pkt = || UdpPacket {
             data: b"x".to_vec(),
@@ -510,7 +405,11 @@ mod tests {
         // Later sends fail before anything is encrypted or sent.
         let err = datagram.send(pkt()).await.unwrap_err();
         assert!(crate::proxy::datagram::is_sink_closed(&err));
-        assert_eq!(datagram.ss_control.packet_id, u64::MAX);
+        let err = futures::future::poll_fn(|cx| datagram.poll_ready_unpin(cx))
+            .await
+            .unwrap_err();
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        assert_eq!(datagram.io.ss_control.packet_id, u64::MAX);
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
 

@@ -1,27 +1,26 @@
 /// ref: https://github.com/Hanaasagi/tokio-splice & clash_lib/src/common/io/mod.rs
 use std::{
-    future::Future,
-    io::{Error, ErrorKind},
-    marker::PhantomData,
+    io::{self, Error, ErrorKind},
     os::unix::io::{AsRawFd, RawFd},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
-use libc;
-use tokio::io::{AsyncRead, AsyncWrite, Interest};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, Interest},
+    net::{TcpStream, UnixStream},
+};
 
-use tokio::net::{TcpStream, UnixStream};
-
+use super::{
+    CopyBidirectionalError,
+    copy::{CopyBidirectional, DEFAULT_IDLE_TIMEOUT, Transfer},
+};
 use crate::app::dispatcher::TrackCopy;
-
-use super::CopyBidirectionalError;
 
 /// the size of PIPE_BUF
 const PIPE_SIZE: usize = 65536;
-
-type Result<T> = std::result::Result<T, CopyBidirectionalError>;
 
 /// splice()  moves  data between two file descriptors without copying between
 /// kernel address space and user address space. It transfers up to len bytes of
@@ -82,7 +81,7 @@ struct Pipe(RawFd, RawFd);
 
 impl Pipe {
     /// Create a pipe
-    fn new() -> Result<Self> {
+    fn new() -> io::Result<Self> {
         let mut pipe = std::mem::MaybeUninit::<[libc::c_int; 2]>::uninit();
         unsafe {
             // pipe() creates a pipe, a unidirectional data channel that can be
@@ -118,7 +117,7 @@ impl Pipe {
                 libc::O_CLOEXEC | libc::O_NONBLOCK,
             ) < 0
             {
-                return Err(CopyBidirectionalError::Other(Error::last_os_error()));
+                return Err(Error::last_os_error());
             }
             let [r_fd, w_fd] = pipe.assume_init();
             libc::fcntl(w_fd, libc::F_SETPIPE_SZ, PIPE_SIZE);
@@ -146,277 +145,130 @@ impl Drop for Pipe {
     }
 }
 
-struct CopyBuffer<R, W> {
-    read_done: bool,
-    need_flush: bool,
-    pos: usize,
-    cap: usize,
-    amt: u64,
-    buf: Pipe,
-    _marker_r: PhantomData<R>,
-    _marker_w: PhantomData<W>,
-}
-
-impl<R, W> CopyBuffer<R, W>
-where
-    R: Stream + Unpin,
-    W: Stream + Unpin,
-{
-    fn new(buf: Pipe) -> Self {
-        Self {
-            read_done: false,
-            need_flush: false,
-            pos: 0,
-            cap: 0,
-            amt: 0,
-            buf,
-            _marker_r: PhantomData,
-            _marker_w: PhantomData,
-        }
-    }
-
-    fn amount_transferred(&self) -> u64 {
-        self.amt
-    }
-
-    fn poll_fill_buf(
-        &mut self,
-        cx: &mut Context<'_>,
-        stream: &mut R,
-    ) -> Poll<Result<usize>> {
-        loop {
-            ready!(stream.poll_read_ready_n(cx))?;
-
-            let res: std::result::Result<_, std::io::Error> =
-                stream.try_io_n(Interest::READABLE, || {
-                    match splice(
-                        stream.as_raw_fd(),
-                        self.buf.write_fd(),
-                        isize::MAX as usize,
-                    ) {
-                        size if size >= 0 => Ok(size as usize),
-                        _ => {
-                            let err = Error::last_os_error();
-                            match err.raw_os_error() {
-                                Some(e)
-                                    if e == libc::EWOULDBLOCK
-                                        || e == libc::EAGAIN =>
-                                {
-                                    Err(ErrorKind::WouldBlock.into())
-                                }
-                                _ => Err(err),
-                            }
-                        }
-                    }
-                });
-
-            match res {
-                Ok(size) => {
-                    if self.cap == size {
-                        self.read_done = true;
-                    }
-                    self.cap = size;
-                    return Poll::Ready(Ok(size));
+#[inline]
+fn splice_io(fd_in: RawFd, fd_out: RawFd, size: usize) -> io::Result<usize> {
+    match splice(fd_in, fd_out, size) {
+        n if n >= 0 => Ok(n as usize),
+        _ => {
+            let err = Error::last_os_error();
+            match err.raw_os_error() {
+                Some(e) if e == libc::EWOULDBLOCK || e == libc::EAGAIN => {
+                    Err(ErrorKind::WouldBlock.into())
                 }
-                Err(e) => {
-                    if e.kind() == ErrorKind::WouldBlock {
-                        continue;
-                    }
-
-                    return Poll::Ready(Err(e.into()));
-                }
-            }
-        }
-    }
-
-    fn poll_write_buf(
-        &mut self,
-        cx: &mut Context<'_>,
-        stream: &mut W,
-    ) -> Poll<Result<usize>> {
-        loop {
-            ready!(stream.poll_write_ready_n(cx)?);
-
-            let res = stream.try_io_n(Interest::WRITABLE, || {
-                match splice(
-                    self.buf.read_fd(),
-                    stream.as_raw_fd(),
-                    self.cap - self.pos,
-                ) {
-                    size if size >= 0 => Ok(size as usize),
-                    _ => {
-                        let err = Error::last_os_error();
-                        match err.raw_os_error() {
-                            Some(e)
-                                if e == libc::EWOULDBLOCK || e == libc::EAGAIN =>
-                            {
-                                Err(ErrorKind::WouldBlock.into())
-                            }
-                            _ => Err(err),
-                        }
-                    }
-                }
-            });
-
-            match res {
-                Ok(size) => return Poll::Ready(Ok(size)),
-                Err(e) => {
-                    if e.kind() == ErrorKind::WouldBlock {
-                        continue;
-                    }
-
-                    return Poll::Ready(Err(e.into()));
-                }
-            }
-        }
-    }
-
-    fn poll_flush_buf(
-        &mut self,
-        cx: &mut Context<'_>,
-        stream: &mut W,
-    ) -> Poll<Result<()>> {
-        Pin::new(stream).poll_flush(cx).map_err(|e| e.into())
-    }
-}
-
-impl<R, W> CopyBuffer<R, W>
-where
-    R: Stream + Unpin,
-    W: Stream + Unpin,
-{
-    fn poll_copy(
-        &mut self,
-        cx: &mut Context<'_>,
-        r: &mut R,
-        w: &mut W,
-    ) -> Poll<Result<u64>> {
-        loop {
-            // If our buffer is empty, then we need to read some data to
-            // continue.
-            if self.pos == self.cap && !self.read_done {
-                self.pos = 0;
-                self.cap = 0;
-
-                match self.poll_fill_buf(cx, r) {
-                    Poll::Ready(Ok(_)) => (),
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Pending => {
-                        // Try flushing when the reader has no progress to avoid
-                        // deadlock when the reader depends
-                        // on buffered writer.
-                        if self.need_flush {
-                            ready!(self.poll_flush_buf(cx, w))?;
-                            self.need_flush = false;
-                        }
-
-                        return Poll::Pending;
-                    }
-                };
-            }
-
-            while self.pos < self.cap {
-                let size = ready!(self.poll_write_buf(cx, w))?;
-
-                if size == 0 {
-                    return Poll::Ready(Err(CopyBidirectionalError::Other(
-                        Error::new(
-                            ErrorKind::WriteZero,
-                            "write zero byte into writer",
-                        ),
-                    )));
-                } else {
-                    self.pos += size;
-                    self.amt += size as u64;
-                    self.need_flush = true;
-                }
-            }
-
-            // If pos larger than cap, this loop will never stop.
-            // In particular, user's wrong poll_write implementation returning
-            // incorrect written length may lead to thread blocking.
-            debug_assert!(
-                self.pos <= self.cap,
-                "writer returned length larger than input slice"
-            );
-
-            // If we've written all the data and we've seen EOF, flush out the
-            // data and finish the transfer.
-            if self.pos == self.cap && self.read_done {
-                ready!(self.poll_flush_buf(cx, w))?;
-                return Poll::Ready(Ok(self.amt));
+                _ => Err(err),
             }
         }
     }
 }
 
-enum TransferState<SR, SW> {
-    Running(CopyBuffer<SR, SW>),
-    ShuttingDown(u64),
-    Done,
+/// Kernel pipe as the copy buffer; drained bytes are accounted immediately so
+/// statistics survive errors and cancellation.
+struct SplicePipe {
+    pipe: Pipe,
+    len: usize,
+    tracker: Arc<dyn TrackCopy + Send + Sync>,
+}
+
+impl SplicePipe {
+    fn new(tracker: Arc<dyn TrackCopy + Send + Sync>) -> io::Result<Self> {
+        Ok(Self {
+            pipe: Pipe::new()?,
+            len: 0,
+            tracker,
+        })
+    }
+}
+
+impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
+    fn poll_fill(
+        &mut self,
+        cx: &mut Context<'_>,
+        r: Pin<&mut R>,
+    ) -> Poll<io::Result<usize>> {
+        let r = &*r;
+        loop {
+            ready!(r.poll_read_ready_n(cx))?;
+            let fd_out = self.pipe.write_fd();
+            match r.try_io_n(Interest::READABLE, || {
+                splice_io(r.as_raw_fd(), fd_out, isize::MAX as usize)
+            }) {
+                Ok(n) => {
+                    self.len = n;
+                    return Poll::Ready(Ok(n));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        w: Pin<&mut W>,
+        max: usize,
+    ) -> Poll<io::Result<usize>> {
+        let w = &*w;
+        loop {
+            ready!(w.poll_write_ready_n(cx))?;
+            let fd_in = self.pipe.read_fd();
+            let len = self.len.min(max);
+            match w.try_io_n(Interest::WRITABLE, || {
+                splice_io(fd_in, w.as_raw_fd(), len)
+            }) {
+                Ok(n) => {
+                    self.len -= n;
+                    self.tracker.track(n);
+                    return Poll::Ready(Ok(n));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn buffered(&self) -> usize {
+        self.len
+    }
 }
 
 /// `AsyncRead` + `AsyncWrite` + `AsRawFd` Wrapper for stream.
 /// This trait is auto implemented for `TcpStream` and `UnixStream`.
-pub trait Stream: AsyncRead + AsyncWrite + AsRawFd {
-    fn poll_read_ready_n(&self, cx: &mut Context<'_>) -> Poll<Result<()>>;
-    fn poll_write_ready_n(&self, cx: &mut Context<'_>) -> Poll<Result<()>>;
+pub trait Stream: AsyncRead + AsyncWrite + AsRawFd + Unpin {
+    fn poll_read_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn poll_write_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
     fn try_io_n<R>(
         &self,
         interest: Interest,
-        f: impl FnOnce() -> std::result::Result<R, std::io::Error>,
-    ) -> std::result::Result<R, std::io::Error>;
-}
-
-/// Copies data in both directions between `a` and `b`.
-///
-/// This function returns a future that will read from both streams,
-/// writing any data read to the opposing stream.
-/// This happens in both directions concurrently.
-pub async fn zero_copy_bidirectional<A, B>(
-    a: &mut A,
-    b: &mut B,
-    read_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
-    write_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
-    a_to_b_timeout_duration: Duration,
-    b_to_a_timeout_duration: Duration,
-) -> Result<(u64, u64)>
-where
-    A: Stream + Unpin,
-    B: Stream + Unpin,
-{
-    CopyBidirectional::new(
-        a,
-        b,
-        CopyBuffer::new(Pipe::new()?),
-        CopyBuffer::new(Pipe::new()?),
-        a_to_b_timeout_duration,
-        b_to_a_timeout_duration,
-        write_tracker,
-        read_tracker,
-    )
-    .await
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R>;
 }
 
 macro_rules! impl_stream_for {
     ($stream:ident) => {
         impl Stream for $stream {
             #[inline]
-            fn poll_read_ready_n(&self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-                self.poll_read_ready(cx).map_err(|e| e.into())
+            fn poll_read_ready_n(
+                &self,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.poll_read_ready(cx)
             }
 
             #[inline]
-            fn poll_write_ready_n(&self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-                self.poll_write_ready(cx).map_err(|e| e.into())
+            fn poll_write_ready_n(
+                &self,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.poll_write_ready(cx)
             }
 
             #[inline]
             fn try_io_n<R>(
                 &self,
                 interest: Interest,
-                f: impl FnOnce() -> std::result::Result<R, std::io::Error>,
-            ) -> std::result::Result<R, std::io::Error> {
+                f: impl FnOnce() -> io::Result<R>,
+            ) -> io::Result<R> {
                 self.try_io(interest, f)
             }
         }
@@ -426,188 +278,121 @@ macro_rules! impl_stream_for {
 impl_stream_for!(TcpStream);
 impl_stream_for!(UnixStream);
 
-struct CopyBidirectional<'a, A, B> {
-    a: &'a mut A,
-    b: &'a mut B,
-    a_to_b: TransferState<A, B>,
-    b_to_a: TransferState<B, A>,
-    a_to_b_count: u64,
-    b_to_a_count: u64,
-    a_to_b_delay: Option<Pin<Box<tokio::time::Sleep>>>,
-    b_to_a_delay: Option<Pin<Box<tokio::time::Sleep>>>,
+/// Copies data in both directions between `a` and `b` through kernel pipes.
+///
+/// `write_tracker` accounts `a -> b` (upload), `read_tracker` `b -> a`.
+pub async fn zero_copy_bidirectional<A, B>(
+    a: &mut A,
+    b: &mut B,
+    read_tracker: Arc<dyn TrackCopy + Send + Sync>,
+    write_tracker: Arc<dyn TrackCopy + Send + Sync>,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
-    write_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
-    read_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
+) -> std::result::Result<(u64, u64), CopyBidirectionalError>
+where
+    A: Stream,
+    B: Stream,
+{
+    CopyBidirectional::new(
+        a,
+        b,
+        SplicePipe::new(write_tracker)?,
+        SplicePipe::new(read_tracker)?,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        DEFAULT_IDLE_TIMEOUT,
+    )
+    .await
 }
 
-impl<'a, A, B> CopyBidirectional<'a, A, B> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        a: &'a mut A,
-        b: &'a mut B,
-        a_to_b_buffer: CopyBuffer<A, B>,
-        b_to_a_buffer: CopyBuffer<B, A>,
-        a_to_b_timeout_duration: Duration,
-        b_to_a_timeout_duration: Duration,
-        write_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
-        read_tracker: std::sync::Arc<dyn TrackCopy + Send + Sync>,
-    ) -> Self
-    where
-        A: Stream + Unpin,
-        B: Stream + Unpin,
-    {
-        Self {
-            a,
-            b,
-            a_to_b: TransferState::Running(a_to_b_buffer),
-            b_to_a: TransferState::Running(b_to_a_buffer),
-            a_to_b_count: 0,
-            b_to_a_count: 0,
-            a_to_b_delay: None,
-            b_to_a_delay: None,
-            a_to_b_timeout_duration,
-            b_to_a_timeout_duration,
-            write_tracker,
-            read_tracker,
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl TrackCopy for Counter {
+        fn track(&self, n: usize) {
+            self.0.fetch_add(n, Ordering::Relaxed);
         }
     }
-}
 
-impl<A, B> Future for CopyBidirectional<'_, A, B>
-where
-    A: Stream + Unpin + Sized,
-    B: Stream + Unpin + Sized,
-{
-    type Output = std::result::Result<(u64, u64), CopyBidirectionalError>;
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        (c, s)
+    }
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let CopyBidirectional {
-            a,
-            b,
-            a_to_b,
-            b_to_a,
-            a_to_b_count,
-            b_to_a_count,
-            a_to_b_delay,
-            b_to_a_delay,
-            a_to_b_timeout_duration,
-            b_to_a_timeout_duration,
-            write_tracker,
-            read_tracker,
-        } = &mut *self;
+    #[tokio::test]
+    async fn splice_counts_both_directions_on_error() {
+        let (mut client, mut a) = tcp_pair().await;
+        let (mut b, server) = tcp_pair().await;
+        let up = Arc::new(Counter::default());
+        let down = Arc::new(Counter::default());
 
-        loop {
-            match a_to_b {
-                TransferState::Running(buf) => {
-                    let res = buf.poll_copy(cx, *a, *b);
-                    match res {
-                        Poll::Ready(Ok(count)) => {
-                            *a_to_b = TransferState::ShuttingDown(count);
-                            continue;
-                        }
-                        Poll::Ready(Err(err)) => {
-                            write_tracker.track(buf.amount_transferred() as _);
-                            return Poll::Ready(Err(err));
-                        }
-                        Poll::Pending => {
-                            if let Some(delay) = a_to_b_delay {
-                                match delay.as_mut().poll(cx) {
-                                    Poll::Ready(()) => {
-                                        *a_to_b = TransferState::ShuttingDown(
-                                            buf.amount_transferred(),
-                                        );
-                                        continue;
-                                    }
-                                    Poll::Pending => (),
-                                }
-                            }
-                        }
-                    }
-                }
-                TransferState::ShuttingDown(count) => {
-                    let res = Pin::new(&mut *b).poll_shutdown(cx);
-                    match res {
-                        Poll::Ready(Ok(())) => {
-                            *a_to_b_count += *count;
-                            write_tracker.track(*count as _);
-                            *a_to_b = TransferState::Done;
-                            b_to_a_delay.replace(Box::pin(tokio::time::sleep(
-                                *b_to_a_timeout_duration,
-                            )));
-                            continue;
-                        }
-                        Poll::Ready(Err(err)) => {
-                            return Poll::Ready(Err(
-                                CopyBidirectionalError::LeftClosed(err),
-                            ));
-                        }
-                        Poll::Pending => (),
-                    }
-                }
-                TransferState::Done => (),
-            }
+        let (u, d) = (up.clone(), down.clone());
+        let copy = tokio::spawn(async move {
+            zero_copy_bidirectional(
+                &mut a,
+                &mut b,
+                d,
+                u,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .await
+        });
 
-            match b_to_a {
-                TransferState::Running(buf) => {
-                    let res = buf.poll_copy(cx, *b, *a);
-                    match res {
-                        Poll::Ready(Ok(count)) => {
-                            *b_to_a = TransferState::ShuttingDown(count);
-                            continue;
-                        }
-                        // crucial for down/up load counting
-                        // the copy & write are done by kernel
-                        // we still need to track the amount of data when error
-                        // occurs such as broken pipe
-                        Poll::Ready(Err(err)) => {
-                            read_tracker.track(buf.amount_transferred() as _);
-                            return Poll::Ready(Err(err));
-                        }
-                        Poll::Pending => {
-                            if let Some(delay) = b_to_a_delay {
-                                match delay.as_mut().poll(cx) {
-                                    Poll::Ready(()) => {
-                                        *b_to_a = TransferState::ShuttingDown(
-                                            buf.amount_transferred(),
-                                        );
-                                        continue;
-                                    }
-                                    Poll::Pending => (),
-                                }
-                            }
-                        }
-                    }
-                }
-                TransferState::ShuttingDown(count) => {
-                    let res = Pin::new(&mut *a).poll_shutdown(cx);
-                    match res {
-                        Poll::Ready(Ok(())) => {
-                            *b_to_a_count += *count;
-                            read_tracker.track(*count as _);
-                            *b_to_a = TransferState::Done;
-                            a_to_b_delay.replace(Box::pin(tokio::time::sleep(
-                                *a_to_b_timeout_duration,
-                            )));
-                            continue;
-                        }
-                        Poll::Ready(Err(err)) => {
-                            return Poll::Ready(Err(
-                                CopyBidirectionalError::RightClosed(err),
-                            ));
-                        }
-                        Poll::Pending => (),
-                    }
-                }
-                TransferState::Done => (),
-            }
+        let mut server = server;
+        client.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        server.read_exact(&mut buf).await.unwrap();
+        server.write_all(b"goodbye").await.unwrap();
+        let mut buf = [0u8; 7];
+        client.read_exact(&mut buf).await.unwrap();
+        // RST from the remote
+        server.set_zero_linger().unwrap();
+        drop(server);
 
-            match (&a_to_b, &b_to_a) {
-                (TransferState::Done, TransferState::Done) => break,
-                _ => return Poll::Pending,
-            }
-        }
+        let err = copy.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, CopyBidirectionalError::RightClosed(_)),
+            "{err}"
+        );
+        assert_eq!(up.0.load(Ordering::Relaxed), 5);
+        assert_eq!(down.0.load(Ordering::Relaxed), 7);
+    }
 
-        Poll::Ready(Ok((*a_to_b_count, *b_to_a_count)))
+    #[tokio::test(start_paused = true)]
+    async fn splice_closes_after_idle_timeout() {
+        let (mut client, mut a) = tcp_pair().await;
+        let (mut b, mut server) = tcp_pair().await;
+        let start = tokio::time::Instant::now();
+
+        let res = zero_copy_bidirectional(
+            &mut a,
+            &mut b,
+            Arc::new(Counter::default()),
+            Arc::new(Counter::default()),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, (0, 0));
+        assert!(start.elapsed() >= DEFAULT_IDLE_TIMEOUT);
+
+        let mut buf = [0u8; 1];
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(server.read(&mut buf).await.unwrap(), 0);
     }
 }

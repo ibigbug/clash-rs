@@ -1,5 +1,6 @@
 mod grpc;
 mod h2;
+pub(crate) mod message_io;
 mod reality;
 #[cfg(feature = "shadowsocks")]
 mod shadow_tls;

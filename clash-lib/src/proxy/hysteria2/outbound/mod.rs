@@ -537,15 +537,13 @@ impl HysteriaConnection {
     }
 
     pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<HystStream> {
-        let (mut tx, mut rx) = self.conn.open_bi().await?;
+        let (mut tx, rx) = self.conn.open_bi().await?;
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
             .await?;
 
-        match tokio_util::codec::FramedRead::new(&mut rx, Hy2TcpCodec)
-            .next()
-            .await
-        {
+        let mut framed_rx = tokio_util::codec::FramedRead::new(rx, Hy2TcpCodec);
+        match framed_rx.next().await {
             Some(Ok(resp)) => {
                 if resp.status != 0x00 {
                     return Err(std::io::Error::other(format!(
@@ -559,14 +557,26 @@ impl HysteriaConnection {
                     );
                 }
             }
-            _ => {
+            Some(Err(e)) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("invalid hysteria2 response from server: {e}"),
+                ));
+            }
+            None => {
                 return Err(std::io::Error::other(
                     "not receive hysteria2 response from server",
                 ));
             }
         };
 
-        Ok(HystStream::new(tx, rx))
+        // Keep payload bytes read in the same chunk as the response.
+        let parts = framed_rx.into_parts();
+        Ok(HystStream::with_prefix(
+            tx,
+            parts.io,
+            parts.read_buf.freeze(),
+        ))
     }
 
     pub async fn connect_udp(

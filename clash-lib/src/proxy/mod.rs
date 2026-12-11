@@ -48,6 +48,7 @@ pub(crate) mod datagram;
 ))]
 mod dns_hijack;
 mod framed_datagram;
+pub(crate) mod packet_datagram;
 
 pub mod anytls;
 pub mod converters;

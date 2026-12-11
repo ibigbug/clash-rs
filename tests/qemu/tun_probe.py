@@ -108,15 +108,19 @@ def wintun_packages(guest):
     )
 
 
-def run_windows_echo(guest, mode, probe, dll, *, timeout=90):
-    directory = rf"C:\Windows\Temp\wintun-qa-{uuid.uuid4().hex}"
-    exe = directory + r"\probe.exe"
-    guest_dll = directory + r"\wintun.dll"
+def make_windows_directory(guest, directory):
     created = guest.execute(
         r"C:\Windows\System32\cmd.exe", "/D", "/C", f"mkdir {directory}"
     )
     if created.get("exitcode") != 0:
         raise RuntimeError(f"could not create guest directory {directory}: {created}")
+
+
+def run_windows_echo(guest, mode, probe, dll, *, timeout=90):
+    directory = rf"C:\Windows\Temp\wintun-qa-{uuid.uuid4().hex}"
+    exe = directory + r"\probe.exe"
+    guest_dll = directory + r"\wintun.dll"
+    make_windows_directory(guest, directory)
     guest.upload(probe, exe)
     if mode == "external":
         guest.upload(dll, guest_dll)
