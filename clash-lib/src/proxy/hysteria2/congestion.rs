@@ -114,7 +114,9 @@ impl Controller for Burtal {
             return 10240;
         }
         let w = self.get_bandwidth() * self.rtt * CONGESTION_WINDOW_MULTIPLIER;
-        (w as u64).max(self.max_datagram_size)
+        // Keep the floor above one datagram plus quinn's untracked
+        // bytes so a tiny negotiated rate cannot stall the sender.
+        (w as u64).max(self.max_datagram_size * 2 + 1)
     }
 
     fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {}
