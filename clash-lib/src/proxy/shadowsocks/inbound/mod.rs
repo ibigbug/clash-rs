@@ -313,7 +313,9 @@ where
             Err(e) if first => return Err(e),
             Err(e) => {
                 warn!("shadowsocks inbound {addr}: UDP rebind failed: {e}");
-                tokio::time::sleep(UDP_RESTART_DELAY).await;
+                if !restart_delay(&users_rx).await {
+                    return Ok(());
+                }
                 continue;
             }
         };
@@ -335,9 +337,25 @@ where
             }
             () = closer.closed() => {
                 warn!("shadowsocks inbound {addr}: UDP session ended, rebinding");
-                tokio::time::sleep(UDP_RESTART_DELAY).await;
+                if !restart_delay(&users_rx).await {
+                    return Ok(());
+                }
             }
         }
+    }
+}
+
+/// Waits out the rebind delay. False once the user-list sender is dropped,
+/// i.e. the listener is shutting down.
+async fn restart_delay(
+    users_rx: &tokio::sync::watch::Receiver<Vec<InboundUser>>,
+) -> bool {
+    // A clone, so changes seen here are still picked up by the rebind.
+    let mut rx = users_rx.clone();
+    let closed = async { while rx.changed().await.is_ok() {} };
+    tokio::select! {
+        () = tokio::time::sleep(UDP_RESTART_DELAY) => true,
+        () = closed => false,
     }
 }
 
@@ -446,5 +464,37 @@ mod tests {
         })
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_rebind_retries_stop_on_shutdown() {
+        let (users_tx, users_rx) = tokio::sync::watch::channel(Vec::new());
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let mut first = Some(first_tx);
+        let task = tokio::spawn(supervise_udp(users_rx, addr(), move |_| {
+            let first = first.take();
+            async move {
+                match first {
+                    Some(tx) => {
+                        let (closer, session) = tokio::sync::oneshot::channel();
+                        tx.send(session).unwrap();
+                        Ok(closer)
+                    }
+                    None => Err(std::io::Error::other("bind failed")),
+                }
+            }
+        }));
+
+        // The session ends and every rebind then fails.
+        drop(first_rx.await.unwrap());
+        tokio::time::sleep(UDP_RESTART_DELAY * 5).await;
+        assert!(!task.is_finished());
+
+        drop(users_tx);
+        tokio::time::timeout(UDP_RESTART_DELAY / 10, task)
+            .await
+            .expect("shutdown must not wait out the rebind delay")
+            .unwrap()
+            .unwrap();
     }
 }

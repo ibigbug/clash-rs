@@ -187,6 +187,8 @@ impl PacketIo for DirectUdpIo {
         let src_addr = self
             .ip_to_logical
             .get(&src)
+            // Entries outlive the TTL until the next sweep.
+            .filter(|(_, at)| at.elapsed() < UDP_DOMAIN_MAP_TTL)
             .map(|(logical, _)| logical.clone())
             .unwrap_or_else(|| src.into());
         Poll::Ready(Ok(UdpPacket {
@@ -476,5 +478,30 @@ mod tests {
         assert_eq!(pkt.data, b"unsolicited");
         // src_addr is the raw IP because the sender is not in ip_to_logical.
         assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
+    }
+
+    #[tokio::test]
+    async fn expired_mapping_is_not_used_before_sweep() {
+        let mut datagram = make_datagram().await;
+        let outbound = datagram.io.socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        // `Instant` can't go below boot time on some platforms (Windows).
+        let Some(stale) =
+            Instant::now().checked_sub(UDP_DOMAIN_MAP_TTL + Duration::from_secs(1))
+        else {
+            return;
+        };
+        datagram.io.ip_to_logical.insert(
+            peer_addr,
+            (SocksAddr::Domain("old.test".to_owned(), 53), stale),
+        );
+
+        peer.send_to(b"late", outbound).await.unwrap();
+        let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended");
+        assert_eq!(pkt.src_addr, SocksAddr::Ip(peer_addr));
     }
 }
