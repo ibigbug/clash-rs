@@ -12,7 +12,7 @@ use tokio_util::sync::PollSender;
 type Encode<T> = Box<dyn Fn(UdpPacket) -> io::Result<T> + Send + Sync>;
 type Decode<R> = Box<dyn Fn(R) -> Option<UdpPacket> + Send + Sync>;
 
-/// Outbound datagram backed by a pair of channels to a task that owns the
+/// Datagram backed by a pair of channels to a task that owns the
 /// actual transport. `T` is sent to the task, `R` is received from it.
 pub struct ChannelDatagram<T = UdpPacket, R = UdpPacket> {
     tx: PollSender<T>,
@@ -106,6 +106,13 @@ impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
+        // A permit held from an earlier poll_ready outlives the receiver.
+        if self.tx.get_ref().is_some_and(mpsc::Sender::is_closed) {
+            self.reserved = false;
+            self.tx.abort_send();
+            self.tx.close();
+            return Poll::Ready(Err(broken_pipe()));
+        }
         ready!(self.tx.poll_reserve(cx)).map_err(|_| broken_pipe())?;
         self.reserved = true;
         Poll::Ready(Ok(()))
@@ -122,6 +129,7 @@ impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
         // this check, send_item can still return Ok using the reserved permit.
         if self.tx.get_ref().is_some_and(mpsc::Sender::is_closed) {
             self.tx.abort_send();
+            self.tx.close();
             return Err(broken_pipe());
         }
         let item = match (self.encode)(item) {
@@ -153,12 +161,13 @@ impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
 }
 
 fn broken_pipe() -> io::Error {
-    io::ErrorKind::BrokenPipe.into()
+    super::datagram::sink_closed(io::ErrorKind::BrokenPipe, "udp channel closed")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::datagram::is_sink_closed;
     use futures::{SinkExt, StreamExt};
     use std::sync::{
         Arc,
@@ -210,10 +219,34 @@ mod tests {
         drop(rx);
         let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
         let mut send = task::spawn(sink.send(UdpPacket::default()));
-        assert_eq!(
-            assert_ready!(send.poll()).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        let err = assert_ready!(send.poll()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(is_sink_closed(&err), "a closed channel is final");
+    }
+
+    #[test]
+    fn held_permit_does_not_hide_a_closed_receiver() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
+        drop(rx);
+        let err = assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap_err();
+        assert!(is_sink_closed(&err));
+    }
+
+    #[test]
+    fn close_releases_permit_and_ends_the_channel() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = ChannelDatagram::new(tx, mpsc::channel(1).1);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
+        assert_ready!(sink.poll_close_unpin(&mut cx)).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(assert_ready!(sink.poll_ready_unpin(&mut cx)).is_err());
     }
 
     #[test]
@@ -256,7 +289,8 @@ mod tests {
         );
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
-        assert!(sink.start_send_unpin(UdpPacket::default()).is_err());
+        let err = sink.start_send_unpin(UdpPacket::default()).unwrap_err();
+        assert!(!is_sink_closed(&err), "a rejected packet is not final");
         assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
         sink.start_send_unpin(UdpPacket {
             data: vec![1],
@@ -283,6 +317,8 @@ mod tests {
         let mut next = task::spawn(stream.next());
         assert_pending!(next.poll());
         tx.try_send(0).unwrap();
+        assert!(next.is_woken());
+        assert_pending!(next.poll());
         tx.try_send(7).unwrap();
         assert!(next.is_woken());
         assert_eq!(assert_ready!(next.poll()).unwrap().data, [7]);

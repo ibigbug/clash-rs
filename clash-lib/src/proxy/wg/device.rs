@@ -875,4 +875,28 @@ mod tests {
             assert_eq!(read.await.expect("EOF, not a hang").unwrap(), 0);
         }
     }
+
+    #[tokio::test]
+    async fn a_closed_tunnel_ends_its_udp_sockets() {
+        let (_notify, packets) = tokio::sync::mpsc::channel(1);
+        let manager = DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec![],
+            packets,
+        );
+        let mut before = manager.new_udp_socket().await;
+        manager.close().await;
+        let mut after = manager.new_udp_socket().await;
+        for socket in [&mut before, &mut after] {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                socket.next(),
+            );
+            assert!(next.await.expect("end, not a hang").is_none());
+            let err = socket.send(UdpPacket::default()).await.unwrap_err();
+            assert!(crate::proxy::datagram::is_sink_closed(&err));
+        }
+    }
 }

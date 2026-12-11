@@ -52,16 +52,15 @@ pub async fn new_datagram(
         while let Some(next_send) = send_rx.recv().await {
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1);
-            let dst = next_send.dst_addr;
             if let Err(e) = conn.send_packet(
                 next_send.data.into(),
-                dst.clone(),
+                next_send.dst_addr,
                 session_id,
                 pkt_id,
             ) {
                 if is_per_packet_error(&e) {
                     tracing::debug!(
-                        "hysteria2 dropped udp packet to {dst} in session \
+                        "hysteria2 dropped udp packet {pkt_id} in session \
                          [{session_id:#06x}]: {e}"
                     );
                     continue;
