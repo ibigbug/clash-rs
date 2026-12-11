@@ -23,10 +23,14 @@ impl StackKick {
         self.pending.swap(false, Ordering::AcqRel)
     }
 
-    /// Waits for a kick, then clears it.
+    /// Waits for a kick, then clears it. Skips permits left by a `take`.
     pub(crate) async fn kicked(&self) {
-        self.notify.notified().await;
-        self.take();
+        loop {
+            self.notify.notified().await;
+            if self.take() {
+                return;
+            }
+        }
     }
 }
 
@@ -53,6 +57,19 @@ mod tests {
         let kick = StackKick::default();
         kick.kick();
         assert!(kick.kicked().now_or_never().is_some());
+        kick.kick();
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    #[test]
+    fn take_consumes_the_kick() {
+        let kick = StackKick::default();
+        kick.kick();
+        assert!(kick.take());
+        assert!(
+            kick.kicked().now_or_never().is_none(),
+            "a kick served by take must not wake again"
+        );
         kick.kick();
         assert!(kick.kicked().now_or_never().is_some());
     }

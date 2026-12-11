@@ -411,24 +411,41 @@ async fn test_listener_ends_when_stack_drops() {
     assert!(ended, "listener should report end-of-stream");
 }
 
-/// A sink with a packet still buffered becomes ready again by flushing it.
+/// A buffered packet is flushed by `poll_ready`, and one for a dropped UDP
+/// socket is discarded instead of wedging the sink.
 #[tokio::test]
 async fn test_sink_poll_ready_flushes_pending_packet() {
     init();
 
-    let (stack, _tcp_listener, _udp_socket) = NetStack::new();
+    let (stack, mut tcp_listener, udp_socket) = NetStack::new();
     let (mut stack_sink, _stack_stream) = stack.split();
+    drop(udp_socket);
 
     let waker = futures::task::noop_waker();
     let mut cx = std::task::Context::from_waker(&waker);
-    std::pin::Pin::new(&mut stack_sink)
+    let mut sink = std::pin::Pin::new(&mut stack_sink);
+
+    sink.as_mut()
+        .start_send(Packet::new(build_udp_packet()))
+        .unwrap();
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+
+    sink.as_mut()
         .start_send(Packet::new(build_tcp_syn_packet()))
         .unwrap();
-    assert!(
-        std::pin::Pin::new(&mut stack_sink)
-            .poll_ready(&mut cx)
-            .is_ready()
-    );
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+
+    let stream =
+        tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
+            .await
+            .expect("SYN flushed by poll_ready never reached the stack");
+    assert!(stream.is_some());
 }
 
 #[tokio::test]

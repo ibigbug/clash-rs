@@ -113,7 +113,7 @@ impl TcpListener {
         let mut config =
             smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
-        let mut device = NetstackDevice::new(outbound, kick.clone());
+        let mut device = NetstackDevice::new(outbound);
         let mut iface = smoltcp::iface::Interface::new(
             config,
             &mut device,
@@ -724,7 +724,7 @@ impl TcpListener {
                         Some(delay.into())
                     }
                     // No socket has a deadline: nothing to do until a packet
-                    // arrives or the app reads/writes, both of which send a
+                    // arrives or the app reads/writes, both of which kick the
                     // notifier event. Polling again right away would spin,
                     // e.g. on a TimeWait-expired socket kept only to deliver
                     // a stashed RX tail into a ring the app is not draining.
@@ -769,6 +769,9 @@ impl TcpListener {
                     _ = kick.kicked() => {
                         trace!("Stack kicked, will poll sockets");
                         next_poll = None;
+                        // With no sockets, still let smoltcp answer queued
+                        // packets (e.g. RST for a stray segment).
+                        force_poll |= device.rx_pending();
                     }
                     // The TUN writer drained the outbound channel that made
                     // the last poll stall (inbound packets are left queued

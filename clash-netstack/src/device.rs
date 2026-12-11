@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use crate::{Packet, kick::StackKick};
+use crate::Packet;
 use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
@@ -24,12 +22,10 @@ pub struct NetstackDevice {
     /// would only spin.
     tx_full: bool,
     capabilities: DeviceCapabilities,
-
-    kick: Arc<StackKick>,
 }
 
 impl NetstackDevice {
-    pub fn new(tx_sender: mpsc::Sender<Packet>, kick: Arc<StackKick>) -> Self {
+    pub fn new(tx_sender: mpsc::Sender<Packet>) -> Self {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = 1500;
         capabilities.medium = Medium::Ip;
@@ -43,7 +39,6 @@ impl NetstackDevice {
             tx_blocked: false,
             tx_full: false,
             capabilities,
-            kick,
         }
     }
 
@@ -100,7 +95,6 @@ impl Device for NetstackDevice {
 
         let rx_token = RxTokenImpl { packet };
         let tx_token = TxTokenImpl { tx_sender: permit };
-        self.kick.kick();
         Some((rx_token, tx_token))
     }
 
@@ -163,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn test_receive_drops_inbound_packet_when_tx_channel_full() {
         let (tx_sender, mut tx_receiver) = tokio::sync::mpsc::channel::<Packet>(1);
-        let mut device = NetstackDevice::new(tx_sender, Default::default());
+        let mut device = NetstackDevice::new(tx_sender);
         let injector = device.create_injector();
 
         // Fill the tx channel to its capacity of 1
