@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::{body::Body, extract::Query, http::Request, response::Response};
 use futures::future::BoxFuture;
 use http::Method;
@@ -15,14 +13,12 @@ struct AuthQuery {
 
 #[derive(Debug, Clone)]
 pub struct AuthMiddlewareLayer {
-    token: Option<Arc<str>>,
+    pub token: String,
 }
 
 impl AuthMiddlewareLayer {
     pub fn new(token: String) -> Self {
-        Self {
-            token: (!token.is_empty()).then(|| token.into()),
-        }
+        Self { token }
     }
 }
 
@@ -30,46 +26,32 @@ impl<S> Layer<S> for AuthMiddlewareLayer {
     type Service = AuthMiddleware<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        AuthMiddleware {
-            inner,
-            token: self.token.clone(),
-        }
+        AuthMiddleware::new(inner, self.token.clone())
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthMiddleware<S> {
     inner: S,
-    token: Option<Arc<str>>,
+    token: String,
+}
+
+impl<S> AuthMiddleware<S> {
+    pub fn new(inner: S, token: String) -> Self {
+        Self { inner, token }
+    }
+
+    fn is_websocket(&self, req: &Request<Body>) -> bool {
+        is_request_websocket(req.headers())
+    }
+
+    fn token_matches(&self, candidate: &str) -> bool {
+        constant_time_eq(candidate.as_bytes(), self.token.as_bytes())
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
-}
-
-fn is_authorized(token: &str, req: &Request<Body>) -> bool {
-    let matches =
-        |candidate: &str| constant_time_eq(candidate.as_bytes(), token.as_bytes());
-
-    if is_request_websocket(req.headers())
-        && let Ok(q) = Query::<AuthQuery>::try_from_uri(req.uri())
-        && matches(&q.token)
-    {
-        return true;
-    }
-
-    req.headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|x| x.to_str().ok())
-        .and_then(|x| x.strip_prefix("Bearer "))
-        .is_some_and(matches)
-}
-
-fn unauthorized() -> Response {
-    Response::builder()
-        .status(http::StatusCode::UNAUTHORIZED)
-        .body("unauthorized".into())
-        .expect("static response")
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -89,9 +71,9 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let Some(token) = &self.token else {
+        if self.token.is_empty() {
             return Box::pin(self.inner.call(req));
-        };
+        }
 
         // CORS preflight requests never include credentials per the CORS spec.
         // Pass them through so the CorsLayer can add proper CORS headers.
@@ -103,7 +85,7 @@ where
 
         // /ui is a public endpoint — no auth required regardless of transport
         let path = req.uri().path();
-        if path == "/ui" || path.starts_with("/ui/") || is_authorized(token, &req) {
+        if path == "/ui" || path.starts_with("/ui/") {
             return Box::pin(self.inner.call(req));
         }
         #[cfg(feature = "mcp")]
@@ -111,7 +93,30 @@ where
             return Box::pin(self.inner.call(req));
         }
 
-        Box::pin(async { Ok(unauthorized()) })
+        if self.is_websocket(&req) {
+            let q = Query::<AuthQuery>::try_from_uri(req.uri()).ok();
+            if let Some(q) = q
+                && self.token_matches(&q.token)
+            {
+                return Box::pin(self.inner.call(req));
+            }
+        }
+
+        let bearer = req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|x| x.to_str().ok())
+            .and_then(|x| x.strip_prefix("Bearer "));
+
+        if bearer.is_some_and(|t| self.token_matches(t)) {
+            return Box::pin(self.inner.call(req));
+        }
+
+        let unauthorised = Response::builder()
+            .status(http::StatusCode::UNAUTHORIZED)
+            .body("unauthorized".to_string().into())
+            .unwrap();
+        Box::pin(async move { Ok(unauthorised) })
     }
 }
 
