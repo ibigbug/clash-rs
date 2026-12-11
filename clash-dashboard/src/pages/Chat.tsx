@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import Anthropic from '@anthropic-ai/sdk';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { ArrowUp, Check, ChevronRight, KeyRound, Plus, Sparkles, Square, Wrench, X } from 'lucide-react';
 import { listTools, McpError } from '../lib/mcp';
 import {
@@ -92,6 +94,7 @@ export function Chat() {
   const [busy, setBusy] = useState(false);
   const [apiKey, setApiKey] = useState(getAnthropicKey);
   const [keyDraft, setKeyDraft] = useState('');
+  const [keyError, setKeyError] = useState(false);
   const [editingKey, setEditingKey] = useState(() => !getAnthropicKey());
   const [model, setModel] = useState<ModelId>(getChatModel);
   const abortRef = useRef<AbortController | null>(null);
@@ -190,6 +193,11 @@ export function Chat() {
   function saveKey() {
     const key = keyDraft.trim();
     if (!key) return;
+    if (!key.startsWith('sk-ant-')) {
+      setKeyError(true);
+      return;
+    }
+    setKeyError(false);
     setAnthropicKey(key);
     setApiKey(key);
     setKeyDraft('');
@@ -246,7 +254,7 @@ export function Chat() {
             <input
               type="password"
               value={keyDraft}
-              onChange={(e) => setKeyDraft(e.target.value)}
+              onChange={(e) => { setKeyDraft(e.target.value); setKeyError(false); }}
               onKeyDown={(e) => e.key === 'Enter' && saveKey()}
               placeholder={apiKey ? '••••••••' : 'sk-ant-…'}
               autoComplete="off"
@@ -257,7 +265,9 @@ export function Chat() {
               {t('chat.save')}
             </button>
           </div>
-          <div className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>{t('chat.apiKeyHint')}</div>
+          <div className="text-[12px]" style={{ color: keyError ? '#ff3b30' : 'var(--color-text-secondary)' }}>
+            {keyError ? t('chat.apiKeyInvalid') : t('chat.apiKeyHint')}
+          </div>
         </div>
       )}
 
@@ -294,7 +304,11 @@ export function Chat() {
           }
           if (item.kind === 'assistant') {
             return (
-              <div key={i} className="max-w-[90%] text-[14px] leading-relaxed whitespace-pre-wrap" style={{ color: 'var(--color-text-primary)' }}>{item.text}</div>
+              <div key={i} className="chat-md max-w-[90%] text-[14px]" style={{ color: 'var(--color-text-primary)' }}>
+                <Markdown remarkPlugins={[remarkGfm]} components={{ a: (props) => <a {...props} target="_blank" rel="noreferrer" /> }}>
+                  {item.text}
+                </Markdown>
+              </div>
             );
           }
           if (item.kind === 'tool') {
