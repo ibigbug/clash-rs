@@ -83,6 +83,16 @@ impl VlessStream {
             ));
         }
 
+        // The address length is a single byte on the wire.
+        if let SocksAddr::Domain(domain, _) = destination
+            && domain.len() > u8::MAX as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VLESS destination domain is too long",
+            ));
+        }
+
         debug!("VLESS stream created for destination: {}", destination);
 
         Ok(Self {
@@ -495,6 +505,76 @@ mod tests {
         assert_eq!(hdr[17] as usize, 2 + MAX_FLOW_LEN);
         assert_eq!(hdr[18], 0x0A);
         assert_eq!(hdr[19] as usize, MAX_FLOW_LEN);
+        assert_eq!(
+            &hdr[20..20 + MAX_FLOW_LEN],
+            "x".repeat(MAX_FLOW_LEN).as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_domain_length_bound() {
+        let longest = SocksAddr::Domain("a".repeat(u8::MAX as usize), 443);
+        let s = VlessStream::new(dummy_stream(), TEST_UUID, &longest, false, None)
+            .unwrap();
+        let hdr = s.build_handshake_header();
+        // version, uuid, addon_len, cmd, port(2), atyp, len
+        assert_eq!(hdr[22] as usize, u8::MAX as usize);
+        assert_eq!(hdr.len(), 23 + u8::MAX as usize);
+
+        let overlong = SocksAddr::Domain("a".repeat(u8::MAX as usize + 1), 443);
+        let err =
+            VlessStream::new(dummy_stream(), TEST_UUID, &overlong, false, None)
+                .err()
+                .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn test_stalled_large_first_write_keeps_header_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(8);
+        let mut s =
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
+                .unwrap();
+        let expected = s.build_handshake_header().to_vec();
+        let payload = vec![0xabu8; 4 * MAX_COALESCED_PAYLOAD];
+
+        let header_state = |s: &VlessStream| match &s.write_state {
+            WriteState::Sending { header, pos } => {
+                (header.len(), header.capacity(), *pos)
+            }
+            _ => panic!("expected Sending"),
+        };
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut s).poll_write(&mut cx, &payload).is_pending());
+        let (len, cap, pos) = header_state(&s);
+        assert_eq!(len, expected.len());
+        assert_eq!(pos, 8);
+        assert!(
+            cap < expected.len() + 2 * MAX_COALESCED_PAYLOAD,
+            "cap {cap}"
+        );
+
+        // Free the pipe and retry: progress is made, nothing grows.
+        let mut chunk = [0u8; 8];
+        server.read_exact(&mut chunk).await.unwrap();
+        assert_eq!(&chunk[..], &expected[..8]);
+        assert!(Pin::new(&mut s).poll_write(&mut cx, &payload).is_pending());
+        let (len2, cap2, pos2) = header_state(&s);
+        assert_eq!(len2, expected.len());
+        assert_eq!(cap2, cap);
+        assert_eq!(pos2, 16);
+
+        // Abandon the write; shutdown sends the rest of the header only.
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        s.shutdown().await.unwrap();
+        drop(s);
+        assert_eq!(reader.await.unwrap(), expected[8..].to_vec());
     }
 
     #[test]
