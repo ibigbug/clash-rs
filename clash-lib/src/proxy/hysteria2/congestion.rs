@@ -53,13 +53,11 @@ pub struct Burtal {
     max_datagram_size: u64,
     slots: [SlotInfo; SLOT_COUNT as usize],
     start: Instant,
-    sess: quinn::Connection,
 }
 
 impl Burtal {
-    pub fn new(bps: u64, sess: quinn::Connection) -> Self {
+    pub fn new(bps: u64) -> Self {
         Self {
-            sess,
             bps,
             ack_rate: 1.0,
             rtt: 0.0,
@@ -141,6 +139,9 @@ impl Controller for Burtal {
         _is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        if lost_bytes == 0 {
+            return;
+        }
         let n = (lost_bytes / self.max_datagram_size.max(1)).max(1);
         self.current_slot(now).lost += n;
         self.update_ack_rate(now);
@@ -168,7 +169,6 @@ impl Controller for Burtal {
             max_datagram_size: self.max_datagram_size,
             slots: self.slots,
             start: self.start,
-            sess: self.sess.clone(),
         })
     }
 

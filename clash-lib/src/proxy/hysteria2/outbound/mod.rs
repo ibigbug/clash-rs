@@ -75,7 +75,7 @@ pub struct HystOption {
     pub alpn: Vec<String>,
     pub hop_interval: Option<std::time::Duration>,
     #[allow(dead_code)]
-    pub up_down: Option<(u64, u64)>,
+    pub up_down: (Option<u64>, Option<u64>),
     pub fingerprint: Option<String>,
     pub ca: Option<PathBuf>,
     pub udp_mtu: Option<u32>,
@@ -283,7 +283,10 @@ impl Handler {
         tracing::trace!("hysteria2 QUIC connection established");
         // Hysteria2 bandwidth negotiation: config up/down are Mbps
         // (mihomo semantics); the protocol speaks bytes/sec.
-        let (up_mbps, down_mbps) = self.opts.up_down.unwrap_or((0, 0));
+        let (up_mbps, down_mbps) = (
+            self.opts.up_down.0.unwrap_or(0),
+            self.opts.up_down.1.unwrap_or(0),
+        );
         let up_bps = up_mbps * 125_000;
         let down_bps = down_mbps * 125_000;
         let (guard, cc_rx, udp) =
@@ -313,20 +316,19 @@ impl Handler {
             Ok(any) => {
                 if tx_bps > 0 {
                     tracing::info!(
-                        "hysteria2 {}: brutal tx {} B/s (cc_rx={:?}, up={} Mbps, down={} Mbps)",
+                        "hysteria2 {}: brutal tx {} B/s (cc_rx={:?}, up={} Mbps, \
+                         down={} Mbps)",
                         self.opts.name,
                         tx_bps,
                         cc_rx,
                         up_mbps,
                         down_mbps
                     );
-                    any.set_controller(Box::new(Burtal::new(
-                        tx_bps,
-                        session.clone(),
-                    )));
+                    any.set_controller(Box::new(Burtal::new(tx_bps)));
                 } else {
                     tracing::info!(
-                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} Mbps, down={} Mbps)",
+                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} Mbps, \
+                         down={} Mbps)",
                         self.opts.name,
                         cc_rx,
                         up_mbps,
@@ -336,7 +338,8 @@ impl Handler {
             }
             Err(_) => {
                 tracing::warn!(
-                    "hysteria2 {}: congestion controller is not DynController; cannot set brutal",
+                    "hysteria2 {}: congestion controller is not DynController; \
+                     cannot set brutal",
                     self.opts.name
                 );
             }
@@ -846,7 +849,7 @@ mod tests {
             ports: ports_gen,
             hop_interval: None,
             obfs,
-            up_down: Some((100, 100)),
+            up_down: (Some(100), Some(100)),
             ca_str: None,
             cwnd: None,
             udp_mtu: None,
@@ -882,7 +885,7 @@ mod resolve_tests {
             skip_cert_verify: true,
             alpn: vec![],
             hop_interval: None,
-            up_down: None,
+            up_down: (None, None),
             fingerprint: None,
             ca: None,
             udp_mtu: None,
