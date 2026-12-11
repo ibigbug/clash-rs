@@ -275,6 +275,7 @@ mod tests {
     #[test]
     fn rejected_packet_releases_permit() {
         let (tx, mut rx) = mpsc::channel(1);
+        let probe = tx.clone();
         let mut sink = ChannelDatagram::with_codec(
             tx,
             mpsc::channel::<()>(1).1,
@@ -289,8 +290,10 @@ mod tests {
         );
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
+        assert_eq!(probe.capacity(), 0, "permit is reserved");
         let err = sink.start_send_unpin(UdpPacket::default()).unwrap_err();
         assert!(!is_sink_closed(&err), "a rejected packet is not final");
+        assert_eq!(probe.capacity(), 1, "rejected packet releases the permit");
         assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
         sink.start_send_unpin(UdpPacket {
             data: vec![1],
