@@ -1,7 +1,7 @@
 use crate::app::net::SocketMark;
 mod udp;
 
-use super::{channel_datagram::ChannelDatagram, inbound::InboundHandlerTrait};
+use super::{datagram::ChannelDatagram, inbound::InboundHandlerTrait};
 use crate::{
     app::dispatcher::Dispatcher,
     common::errors::new_io_error,

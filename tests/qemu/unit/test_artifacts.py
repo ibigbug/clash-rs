@@ -37,9 +37,9 @@ def test_cargo_executable_uses_the_selected_artifact():
 def test_use_an_explicit_artifact(tmp_path):
     binary = tmp_path / "tunnel-test"
     with pytest.raises(FileNotFoundError):
-        artifact(binary, "macos-x64", reload=True)
+        artifact(binary, "macos-x64", name="tun_reload")
     binary.touch()
-    assert artifact(binary, "macos-x64", reload=True) == binary
+    assert artifact(binary, "macos-x64", name="tun_reload") == binary
 
 
 def test_probe_and_clashrs_lock_the_same_tun_rs_release():

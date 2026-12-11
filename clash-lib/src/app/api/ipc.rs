@@ -25,6 +25,7 @@ pub async fn serve_ipc(
         path: path.to_string(),
         sddl,
         first_instance: true,
+        next: None,
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -183,26 +184,30 @@ struct NamedPipeListener {
     path: String,
     sddl: std::ffi::CString,
     first_instance: bool,
+    /// Instance already listening for the next client.
+    next: Option<NamedPipeServer>,
 }
 
 #[cfg(windows)]
-impl axum::serve::Listener for NamedPipeListener {
-    type Addr = ();
-    type Io = NamedPipeServer;
+impl NamedPipeListener {
+    fn try_create(&mut self) -> crate::Result<NamedPipeServer> {
+        let server = create_named_pipe_with_security(
+            &self.path,
+            self.first_instance,
+            &self.sddl,
+        )?;
+        self.first_instance = false;
+        Ok(server)
+    }
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    async fn create(&mut self) -> NamedPipeServer {
         use tokio::time::{Duration, sleep};
-        use tracing::{error, info, warn};
+        use tracing::{error, warn};
 
         let mut retry_count = 0u32;
-
-        let server = loop {
-            match create_named_pipe_with_security(
-                &self.path,
-                self.first_instance,
-                &self.sddl,
-            ) {
-                Ok(server) => break server,
+        loop {
+            match self.try_create() {
+                Ok(server) => return server,
                 Err(e) => {
                     retry_count += 1;
                     // Use exponential backoff capped at 30 seconds
@@ -226,19 +231,43 @@ impl axum::serve::Listener for NamedPipeListener {
                     sleep(delay).await;
                 }
             }
-        };
+        }
+    }
+}
 
-        self.first_instance = false;
+#[cfg(windows)]
+impl axum::serve::Listener for NamedPipeListener {
+    type Addr = ();
+    type Io = NamedPipeServer;
 
-        // Wait for client connection with indefinite retry
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        use tokio::time::{Duration, sleep};
+        use tracing::{info, warn};
+
         loop {
+            let server = match self.next.take() {
+                Some(server) => server,
+                None => self.create().await,
+            };
             match server.connect().await {
                 Ok(()) => {
                     info!("Client connected to NamedPipe {}", self.path);
+                    // Keep an instance listening while this client is served;
+                    // otherwise clients connecting meanwhile find no pipe.
+                    match self.try_create() {
+                        Ok(next) => self.next = Some(next),
+                        Err(e) => warn!("Failed to create next named pipe: {e}"),
+                    }
                     return (server, ());
                 }
                 Err(e) => {
                     warn!("Failed to connect named pipe: {}. Retrying...", e);
+                    // Replace the instance before dropping it so the pipe never
+                    // has zero instances.
+                    if let Ok(next) = self.try_create() {
+                        self.next = Some(next);
+                    }
+                    drop(server);
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -253,9 +282,65 @@ impl axum::serve::Listener for NamedPipeListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use axum::{Json, Router, routing::get};
     use serde::{Deserialize, Serialize};
     use tracing_test::traced_test;
+
+    /// A pipe name unique to this test process.
+    #[cfg(windows)]
+    fn test_pipe_path(name: &str) -> &'static str {
+        let path = format!(r"\\.\pipe\{name}_{}", std::process::id());
+        Box::leak(path.into_boxed_str())
+    }
+
+    /// Opens a pipe client, retrying while every server instance is busy.
+    #[cfg(windows)]
+    async fn open_pipe(
+        path: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use std::time::Duration;
+        use tokio::{net::windows::named_pipe::ClientOptions, time::Instant};
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match ClientOptions::new().open(path) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Waits until the server has created the pipe, then disconnects.
+    #[cfg(windows)]
+    async fn wait_for_pipe(path: &str) -> std::io::Result<()> {
+        use std::time::Duration;
+        use tokio::{net::windows::named_pipe::ClientOptions, time::Instant};
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match ClientOptions::new().open(path) {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                    ) && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 
     fn test_router() -> Router {
         Router::new().route(
@@ -333,7 +418,7 @@ mod tests {
     async fn test_serve_ipc_windows_rejects_invalid_sddl() {
         use tokio::time::{Duration, timeout};
 
-        let path = r"\\.\pipe\test_named_pipe_invalid_sddl";
+        let path = test_pipe_path("test_named_pipe_invalid_sddl");
         for sddl in ["D:(A;;GRGW;;;BU", "D:\0"] {
             let result = timeout(
                 Duration::from_secs(1),
@@ -346,18 +431,46 @@ mod tests {
     }
 
     #[tokio::test]
-    #[traced_test]
     #[cfg(windows)]
-    async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
-        use hyper::client::conn;
-        use hyper_util::rt::TokioIo;
+    async fn test_named_pipe_listener_keeps_instance_after_accept()
+    -> anyhow::Result<()> {
+        use axum::serve::Listener;
         use tokio::{
             net::windows::named_pipe::ClientOptions,
             time::{Duration, timeout},
         };
 
+        let path = test_pipe_path("test_named_pipe_listener_next");
+        let mut listener = NamedPipeListener {
+            path: path.to_string(),
+            sddl: std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?,
+            first_instance: true,
+            next: None,
+        };
+        listener.next = Some(listener.try_create()?);
+
+        let client1 = ClientOptions::new().open(path)?;
+        let (server1, ()) =
+            timeout(Duration::from_secs(5), listener.accept()).await?;
+        drop(server1);
+        drop(client1);
+
+        // No retry: an instance must already be listening.
+        let _client2 = ClientOptions::new().open(path)?;
+        let _ = timeout(Duration::from_secs(5), listener.accept()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(windows)]
+    async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
+        use hyper::client::conn;
+        use hyper_util::rt::TokioIo;
+        use tokio::time::{Duration, timeout};
+
         let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_client";
+        let path = test_pipe_path("test_named_pipe_win_client");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -366,7 +479,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_pipe(path).await?;
 
         let client_result = timeout(Duration::from_secs(5), async {
             use anyhow::Context;
@@ -374,8 +487,8 @@ mod tests {
             use futures::StreamExt;
             use http_body_util::{BodyExt, Empty};
 
-            let client = ClientOptions::new()
-                .open(path)
+            let client = open_pipe(path)
+                .await
                 .context("Failed to connect to named pipe")?;
 
             let io = TokioIo::new(client);
@@ -418,7 +531,7 @@ mod tests {
         server_handle.abort();
         let _ = server_handle.await;
 
-        assert!(client_result.is_ok(), "Client test timed out or failed");
+        client_result.map_err(|_| anyhow::anyhow!("client test timed out"))??;
         Ok(())
     }
 
@@ -497,7 +610,7 @@ mod tests {
         server_handle.abort();
         let _ = server_handle.await;
 
-        assert!(client_result.is_ok(), "Client test timed out or failed");
+        client_result.map_err(|_| anyhow::anyhow!("client test timed out"))??;
         Ok(())
     }
 
@@ -597,13 +710,10 @@ mod tests {
     async fn test_serve_ipc_windows_multiple_clients() -> anyhow::Result<()> {
         use hyper::client::conn;
         use hyper_util::rt::TokioIo;
-        use tokio::{
-            net::windows::named_pipe::ClientOptions,
-            time::{Duration, timeout},
-        };
+        use tokio::time::{Duration, timeout};
 
         let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_multi_client";
+        let path = test_pipe_path("test_named_pipe_win_multi_client");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -612,7 +722,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_pipe(path).await?;
 
         let mut handles = vec![];
         for i in 0..3 {
@@ -622,9 +732,8 @@ mod tests {
                     use bytes::Bytes;
                     use futures::StreamExt;
                     use http_body_util::{BodyExt, Empty};
-                    tokio::time::sleep(Duration::from_millis(100 * i)).await;
-                    let client = ClientOptions::new()
-                        .open(path)
+                    let client = open_pipe(path)
+                        .await
                         .context("Failed to connect to named pipe")?;
 
                     let io = TokioIo::new(client);
@@ -669,14 +778,14 @@ mod tests {
             }));
         }
 
+        let mut results = vec![];
         for handle in handles {
-            let result = handle.await.unwrap();
-            assert!(result.is_ok());
+            results.push(handle.await.unwrap());
         }
 
         server_handle.abort();
         let _ = server_handle.await;
-        Ok(())
+        results.into_iter().collect()
     }
 
     #[tokio::test]
@@ -684,13 +793,12 @@ mod tests {
     #[cfg(windows)]
     async fn test_serve_ipc_windows_websocket() -> anyhow::Result<()> {
         use futures::SinkExt;
-        use tokio::{net::windows::named_pipe::ClientOptions, time::Duration};
         use tokio_tungstenite::tungstenite::{
             client::IntoClientRequest, protocol::Message,
         };
 
         let router = test_router_with_websocket();
-        let path = r"\\.\pipe\test_named_pipe_ws";
+        let path = test_pipe_path("test_named_pipe_ws");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -699,16 +807,14 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_pipe(path).await?;
 
-        // Try to connect, skip test if pipe creation failed
-        let client = match ClientOptions::new().open(path) {
+        let client = match open_pipe(path).await {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("Skipping test: Failed to connect to named pipe: {}", e);
                 server_handle.abort();
                 let _ = server_handle.await;
-                return Ok(());
+                return Err(e.into());
             }
         };
 

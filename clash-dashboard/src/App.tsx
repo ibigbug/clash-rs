@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { HashRouter as BrowserRouter, Routes, Route } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Layout } from './components/Layout';
@@ -9,7 +10,11 @@ import { Rules } from './pages/Rules';
 import { Logs } from './pages/Logs';
 import { DNS } from './pages/DNS';
 import { Settings } from './pages/Settings';
+
 import { I18nProvider } from './i18n';
+
+// Loads the Anthropic SDK only when the assistant is opened.
+const Chat = lazy(() => import('./pages/Chat').then((m) => ({ default: m.Chat })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -35,6 +40,7 @@ export default function App() {
               <Route path="rules" element={<Rules />} />
               <Route path="logs" element={<Logs />} />
               <Route path="dns" element={<DNS />} />
+              <Route path="chat" element={<Suspense><Chat /></Suspense>} />
               <Route path="settings" element={<Settings />} />
             </Route>
           </Routes>

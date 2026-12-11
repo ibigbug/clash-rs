@@ -364,9 +364,11 @@ async fn patch_configs(
         components.dispatcher.set_mode(mode).await;
     }
 
-    if need_restart {
-        let _ = inbound_manager.restart().await;
-    }
+    let restart = if need_restart {
+        inbound_manager.restart().await
+    } else {
+        Ok(())
+    };
 
     if let Some(unified) = payload.unified_delay {
         components
@@ -378,6 +380,13 @@ async fn patch_configs(
         components.dns_resolver.set_ipv6(ipv6);
     }
 
+    if let Err(e) = restart {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::response::Json(json!({"message": e.to_string()})),
+        )
+            .into_response();
+    }
     (
         StatusCode::ACCEPTED,
         axum::response::Json(json!({"message": "configs updated"})),

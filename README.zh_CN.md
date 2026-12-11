@@ -30,6 +30,18 @@
 - [REST API 与外部控制](https://docs.watfaq.com/clash/zh/guides/api/) — HTTP/WebSocket 控制接口
 - [开发指南](https://docs.watfaq.com/clash/zh/development/) — Workspace 结构、并发规范、优雅关闭与错误处理
 
+## 🤖 MCP 与 AI 助手
+
+ClashRS 在外部控制器的 `/mcp` 提供 [Model Context Protocol](https://modelcontextprotocol.io/) 端点，让 AI 智能体解释路由、查看失败连接、推荐规则和切换节点。只要设置了 `external-controller` 就会开启，如需关闭：
+
+```yaml
+mcp:
+  enable: false
+```
+
+- **AI 智能体**：`claude mcp add --transport http clash-rs http://127.0.0.1:9090/mcp`。智能体只能从本机通过 OAuth 登录，每个都需要你在浏览器中批准，并选择读取、写入或管理权限。
+- **面板**：**AI 助手**页面可接入 Claude 或任意 OpenAI 兼容模型（OpenAI、DeepSeek、OpenRouter、Ollama 等），执行修改前会征求确认。已授权的智能体在「设置 → MCP」中管理。
+
 ## 📦 下载与客户端
 
 - **预编译二进制**：[GitHub Releases](https://github.com/Watfaq/clash-rs/releases)

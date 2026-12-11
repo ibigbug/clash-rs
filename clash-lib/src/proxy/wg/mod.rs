@@ -334,8 +334,11 @@ impl OutboundHandler for Handler {
             .await
             .map_err(map_io_error)?;
 
-        let mut socket = inner.device_manager.new_udp_socket().await;
-        socket.keep_alive(inner);
+        let socket = inner
+            .device_manager
+            .new_udp_socket()
+            .await
+            .with_guard(inner);
         let chained = InstrumentedDatagramWrapper::new(socket);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))

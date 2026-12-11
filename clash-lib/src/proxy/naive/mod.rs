@@ -411,7 +411,7 @@ impl OutboundHandler for Handler {
                         "Naive engine initialization timed out",
                     )
                 })??;
-        let datagram = InstrumentedDatagramWrapper::new(datagram::Datagram::new(
+        let datagram = InstrumentedDatagramWrapper::new(datagram::new_datagram(
             outbound,
             sess,
             deadline,

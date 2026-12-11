@@ -1,24 +1,23 @@
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures::ready;
-use h2::{RecvStream, SendStream};
+use futures::{Sink, Stream, ready};
+use h2::{RecvStream, SendStream, client::ResponseFuture};
 use http::{Request, Uri, Version};
 use prost::encoding::{decode_varint, encode_varint};
 use std::{
-    fmt::Debug,
+    future::Future,
     io,
     io::{Error, ErrorKind},
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
-};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::{Mutex, mpsc},
 };
 use tracing::warn;
 
-use super::{Transport, h2::poll_send_capacity};
+use super::{
+    Transport,
+    h2::H2Sink,
+    message_io::{Duplex, MessageIo},
+};
 use crate::{common::errors::map_io_error, proxy::AnyStream};
 
 #[derive(Clone)]
@@ -74,50 +73,23 @@ impl Transport for Client {
             }
         });
 
-        let (init_sender, init_ready) = mpsc::channel(1);
-        let recv_stream = Arc::new(Mutex::new(None));
-
-        {
-            let recv_stream = recv_stream.clone();
-            tokio::spawn(async move {
-                match resp.await {
-                    Ok(resp) => {
-                        match resp.status() {
-                            http::StatusCode::OK => {}
-                            _ => {
-                                warn!(
-                                    "grpc handshake resp err: {:?}",
-                                    resp.into_body().data().await
-                                );
-                                return;
-                            }
-                        }
-                        let stream = resp.into_body();
-                        recv_stream.lock().await.replace(stream);
-                    }
-                    Err(e) => {
-                        warn!("grpc resp err: {:?}", e);
-                    }
-                }
-                let _ = init_sender.send(()).await;
-            });
-        }
-
-        Ok(Box::new(GrpcStream::new(
-            init_ready,
-            recv_stream,
-            send_stream,
-        )))
+        Ok(Box::new(GrpcStream::new(resp, send_stream)))
     }
 }
 
-pub struct GrpcStream {
-    init_ready: mpsc::Receiver<()>,
-    recv: Arc<Mutex<Option<RecvStream>>>,
-    send: SendStream<Bytes>,
-    buffer: BytesMut,
-    msg: MessageState,
-    write_closed: bool,
+pub type GrpcStream = MessageIo<Duplex<GrpcRecv, GrpcSink>>;
+
+impl GrpcStream {
+    pub fn new(resp: ResponseFuture, send: SendStream<Bytes>) -> Self {
+        MessageIo::wrap(Duplex {
+            read: GrpcRecv {
+                state: RecvState::Waiting(resp),
+                buffer: BytesMut::with_capacity(1024 * 4),
+                msg: MessageState::default(),
+            },
+            write: GrpcSink(H2Sink::new(send)),
+        })
+    }
 }
 
 /// Where the reader is inside the current gRPC message.
@@ -130,54 +102,154 @@ struct MessageState {
     skip: usize,
 }
 
-impl Debug for GrpcStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GrpcStream")
-            .field("send", &self.send)
-            .field("buffer", &self.buffer)
-            .field("msg", &self.msg)
-            .finish()
-    }
+#[derive(Debug)]
+enum RecvState {
+    Waiting(ResponseFuture),
+    Open(RecvStream),
+    Failed,
 }
 
-impl GrpcStream {
-    pub fn new(
-        init_ready: mpsc::Receiver<()>,
-        recv: Arc<Mutex<Option<RecvStream>>>,
-        send: SendStream<Bytes>,
-    ) -> Self {
-        Self {
-            init_ready,
-            recv,
-            send,
-            buffer: BytesMut::with_capacity(1024 * 4),
-            msg: MessageState::default(),
-            write_closed: false,
+/// Payload of the gRPC messages in the response body.
+#[derive(Debug)]
+pub struct GrpcRecv {
+    state: RecvState,
+    buffer: BytesMut,
+    msg: MessageState,
+}
+
+impl GrpcRecv {
+    fn poll_body(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<&mut RecvStream>> {
+        if let RecvState::Waiting(resp) = &mut self.state {
+            let res = ready!(Pin::new(resp).poll(cx));
+            self.state = RecvState::Failed;
+            let resp = res.map_err(|e| Error::new(ErrorKind::ConnectionReset, e))?;
+            if resp.status() != http::StatusCode::OK {
+                return Poll::Ready(Err(Error::new(
+                    ErrorKind::ConnectionRefused,
+                    format!("grpc handshake failed: {}", resp.status()),
+                )));
+            }
+            self.state = RecvState::Open(resp.into_body());
+        }
+        match &mut self.state {
+            RecvState::Open(recv) => Poll::Ready(Ok(recv)),
+            _ => Poll::Ready(Err(Error::new(
+                ErrorKind::ConnectionReset,
+                "grpc stream failed",
+            ))),
         }
     }
+}
 
-    // encode data to grpc + protobuf format
-    fn encode_buf(data: &[u8]) -> Bytes {
-        let mut protobuf_header = BytesMut::with_capacity(10 + 1);
-        protobuf_header.put_u8(0x0a);
-        encode_varint(data.len() as u64, &mut protobuf_header);
-        let mut grpc_header = [0u8; 5];
-        let grpc_payload_len = (protobuf_header.len() + data.len()) as u32;
-        grpc_header[1..5].copy_from_slice(&grpc_payload_len.to_be_bytes());
+impl Stream for GrpcRecv {
+    type Item = io::Result<Bytes>;
 
-        let mut buf = BytesMut::with_capacity(
-            grpc_header.len() + protobuf_header.len() + data.len(),
-        );
-        buf.put_slice(&grpc_header[..]);
-        buf.put_slice(&protobuf_header.freeze()[..]);
-        buf.put_slice(data);
-        buf.freeze()
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(chunk) =
+                next_payload(&mut this.buffer, &mut this.msg).transpose()
+            {
+                return Poll::Ready(Some(chunk));
+            }
+            let recv = match ready!(this.poll_body(cx)) {
+                Ok(recv) => recv,
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            };
+            match ready!(recv.poll_data(cx)) {
+                Some(Ok(b)) => {
+                    if let Err(e) = recv.flow_control().release_capacity(b.len()) {
+                        return Poll::Ready(Some(Err(Error::new(
+                            ErrorKind::ConnectionReset,
+                            e,
+                        ))));
+                    }
+                    this.buffer.extend_from_slice(&b);
+                }
+                Some(Err(e)) => {
+                    return Poll::Ready(Some(Err(Error::new(
+                        ErrorKind::ConnectionReset,
+                        e,
+                    ))));
+                }
+                // A clean EOF only on a message boundary.
+                None if this.msg.payload == 0
+                    && this.msg.skip == 0
+                    && this.buffer.is_empty() =>
+                {
+                    return Poll::Ready(None);
+                }
+                None => {
+                    return Poll::Ready(Some(Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "grpc stream ended mid-message",
+                    ))));
+                }
+            }
+        }
     }
 }
 
-/// Upper bound on the bytes `encode_buf` adds around the payload: the
-/// 5-byte gRPC prefix, the protobuf tag and a varint length.
-const MAX_ENCODE_OVERHEAD: usize = 5 + 1 + 10;
+/// Wraps each message in a gRPC frame and a protobuf `bytes data = 1` field.
+#[derive(Debug)]
+pub struct GrpcSink(H2Sink);
+
+impl Sink<Bytes> for GrpcSink {
+    type Error = io::Error;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> io::Result<()> {
+        if item.is_empty() {
+            return Ok(());
+        }
+        Pin::new(&mut self.0).start_send(encode_buf(&item))
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        // END_STREAM half-closes; a RST_STREAM would also abort the download.
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+/// Encode data to grpc + protobuf format.
+fn encode_buf(data: &[u8]) -> Bytes {
+    let mut protobuf_header = BytesMut::with_capacity(10 + 1);
+    protobuf_header.put_u8(0x0a);
+    encode_varint(data.len() as u64, &mut protobuf_header);
+    let mut grpc_header = [0u8; 5];
+    let grpc_payload_len = (protobuf_header.len() + data.len()) as u32;
+    grpc_header[1..5].copy_from_slice(&grpc_payload_len.to_be_bytes());
+
+    let mut buf = BytesMut::with_capacity(
+        grpc_header.len() + protobuf_header.len() + data.len(),
+    );
+    buf.put_slice(&grpc_header[..]);
+    buf.put_slice(&protobuf_header);
+    buf.put_slice(data);
+    buf.freeze()
+}
 
 /// A parsed message header at the start of the buffer.
 #[derive(Debug, PartialEq, Eq)]
@@ -249,44 +321,32 @@ fn parse_message_header(buf: &[u8]) -> io::Result<Option<MessageHeader>> {
     }))
 }
 
-/// Move buffered gRPC payload into `buf`, parsing message headers as
-/// needed.
-///
-/// Stops when `buf` is full or `buffer` no longer holds a complete header.
-/// Empty messages are skipped so that data queued behind them is still
-/// delivered. Once any payload is copied it stops before the next header,
-/// so a malformed later message can't make the caller drop bytes already
-/// in `buf`; the error surfaces on the next call.
-fn drain_grpc_buffer(
+/// Take the next run of payload from `buffer`, parsing message headers as
+/// needed. `None` until more bytes arrive; empty messages are skipped.
+fn next_payload(
     buffer: &mut BytesMut,
     msg: &mut MessageState,
-    buf: &mut tokio::io::ReadBuf<'_>,
-) -> io::Result<()> {
-    let filled_before = buf.filled().len();
+) -> io::Result<Option<Bytes>> {
     loop {
         if msg.payload > 0 {
-            let to_read = msg.payload.min(buf.remaining()).min(buffer.len());
-            if to_read == 0 {
-                return Ok(());
+            let n = msg.payload.min(buffer.len());
+            if n == 0 {
+                return Ok(None);
             }
-            buf.put_slice(&buffer.split_to(to_read));
-            msg.payload -= to_read;
-            continue;
+            msg.payload -= n;
+            return Ok(Some(buffer.split_to(n).freeze()));
         }
         if msg.skip > 0 {
             let n = msg.skip.min(buffer.len());
             if n == 0 {
-                return Ok(());
+                return Ok(None);
             }
             buffer.advance(n);
             msg.skip -= n;
             continue;
         }
-        if buf.filled().len() > filled_before {
-            return Ok(());
-        }
         let Some(header) = parse_message_header(buffer)? else {
-            return Ok(());
+            return Ok(None);
         };
         buffer.advance(header.header_len);
         msg.payload = header.payload;
@@ -294,166 +354,28 @@ fn drain_grpc_buffer(
     }
 }
 
-impl AsyncRead for GrpcStream {
-    #[inline]
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        ready!(self.init_ready.poll_recv(cx));
-
-        let recv = self.recv.clone();
-
-        // The init task fills `recv` before signalling `init_ready` and drops
-        // its guard right away, so the lock is never contended here.
-        let Ok(mut recv) = recv.try_lock() else {
-            return Poll::Ready(Err(Error::other("grpc recv stream is busy")));
-        };
-        let Some(recv) = recv.as_mut() else {
-            warn!("grpc initialization error");
-            return Poll::Ready(Err(Error::new(
-                ErrorKind::ConnectionReset,
-                "initialization error",
-            )));
-        };
-
-        let filled_before = buf.filled().len();
-        {
-            let this = &mut *self;
-            drain_grpc_buffer(&mut this.buffer, &mut this.msg, buf)?;
-        }
-        if buf.filled().len() > filled_before {
-            return Poll::Ready(Ok(()));
-        }
-
-        // Keep pulling DATA frames until we hand the caller at least one
-        // byte. Returning Ready(Ok) with nothing filled reads as EOF, which
-        // happens when a frame carries only a header, a few header bytes or
-        // an empty message.
-        loop {
-            match ready!(Pin::new(&mut *recv).poll_data(cx)) {
-                Some(Ok(b)) => {
-                    self.buffer.extend_from_slice(&b[..]);
-                    recv.flow_control()
-                        .release_capacity(b.len())
-                        .map_err(|e| Error::new(ErrorKind::ConnectionReset, e))?;
-
-                    {
-                        let this = &mut *self;
-                        drain_grpc_buffer(&mut this.buffer, &mut this.msg, buf)?;
-                    }
-                    if buf.filled().len() > filled_before {
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                Some(Err(e)) => {
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::ConnectionReset,
-                        e,
-                    )));
-                }
-                None => {
-                    // The peer ended the stream. That is a clean EOF only on
-                    // a message boundary; anything buffered or still owed
-                    // means the message was cut short.
-                    return Poll::Ready(
-                        if self.msg.payload == 0
-                            && self.msg.skip == 0
-                            && self.buffer.is_empty()
-                        {
-                            Ok(())
-                        } else {
-                            Err(Error::new(
-                                ErrorKind::UnexpectedEof,
-                                "grpc stream ended mid-message",
-                            ))
-                        },
-                    );
-                }
-            }
-        }
-    }
-}
-
-impl AsyncWrite for GrpcStream {
-    #[inline]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let cap = ready!(poll_send_capacity(
-            &mut self.send,
-            cx,
-            buf.len() + MAX_ENCODE_OVERHEAD
-        ))?;
-        // Send only what the window allows, so a fast writer can't queue
-        // unbounded data inside h2. A tiny window may be overshot by the
-        // header bytes; h2 holds those until the window opens.
-        let n = buf
-            .len()
-            .min(cap.saturating_sub(MAX_ENCODE_OVERHEAD).max(1));
-        self.send
-            .send_data(Self::encode_buf(&buf[..n]), false)
-            .map_err(|e| {
-                warn!("grpc write error: {}", e);
-                Error::new(ErrorKind::BrokenPipe, e)
-            })?;
-        Poll::Ready(Ok(n))
-    }
-
-    #[inline]
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    #[inline]
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Half-close with END_STREAM. A RST_STREAM would also abort the
-        // download direction and could drop the tail of the upload.
-        if !self.write_closed {
-            self.send
-                .send_data(Bytes::new(), true)
-                .map_err(|e| Error::new(ErrorKind::BrokenPipe, e))?;
-            self.write_closed = true;
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl crate::proxy::ProxyStream for GrpcStream {}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     fn drain(buffer: &mut BytesMut, msg: &mut MessageState) -> Vec<u8> {
-        let mut storage = [0u8; 64];
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        drain_grpc_buffer(buffer, msg, &mut buf).unwrap();
-        buf.filled().to_vec()
+        let mut out = Vec::new();
+        while let Some(chunk) = next_payload(buffer, msg).unwrap() {
+            out.extend_from_slice(&chunk);
+        }
+        out
     }
 
     #[test]
     fn drain_skips_empty_messages_and_waits_for_full_header() {
         // An empty message followed by "hello", as two encoded messages.
         let mut buffer = BytesMut::new();
-        buffer.extend_from_slice(&GrpcStream::encode_buf(&[]));
-        buffer.extend_from_slice(&GrpcStream::encode_buf(b"hello"));
+        buffer.extend_from_slice(&encode_buf(&[]));
+        buffer.extend_from_slice(&encode_buf(b"hello"));
         let mut msg = MessageState::default();
 
         assert_eq!(drain(&mut buffer, &mut msg), b"hello");
@@ -461,7 +383,7 @@ mod tests {
         assert_eq!(msg.payload, 0);
 
         // A partial header is left alone until more bytes arrive.
-        let mut partial = BytesMut::from(&GrpcStream::encode_buf(b"x")[..4]);
+        let mut partial = BytesMut::from(&encode_buf(b"x")[..4]);
         assert!(drain(&mut partial, &mut msg).is_empty());
         assert_eq!(partial.len(), 4);
     }
@@ -472,9 +394,9 @@ mod tests {
     fn drain_handles_headers_split_across_frames() {
         let big = vec![7u8; 200];
         let mut wire = Vec::new();
-        wire.extend_from_slice(&GrpcStream::encode_buf(b"ab"));
-        wire.extend_from_slice(&GrpcStream::encode_buf(&big));
-        wire.extend_from_slice(&GrpcStream::encode_buf(b"z"));
+        wire.extend_from_slice(&encode_buf(b"ab"));
+        wire.extend_from_slice(&encode_buf(&big));
+        wire.extend_from_slice(&encode_buf(b"z"));
 
         let mut buffer = BytesMut::new();
         let mut msg = MessageState::default();
@@ -498,10 +420,9 @@ mod tests {
         // msg_len = 1 tag + 1 varint + 3 data + 2 extra field bytes.
         buffer.extend_from_slice(&[0, 0, 0, 0, 7, 0x0a, 3, b'a', b'b', b'c']);
         buffer.extend_from_slice(&[0x10, 0x01]);
-        buffer.extend_from_slice(&GrpcStream::encode_buf(b"next"));
+        buffer.extend_from_slice(&encode_buf(b"next"));
         let mut msg = MessageState::default();
-        assert_eq!(drain(&mut buffer, &mut msg), b"abc");
-        assert_eq!(drain(&mut buffer, &mut msg), b"next");
+        assert_eq!(drain(&mut buffer, &mut msg), b"abcnext");
     }
 
     /// Payload already copied is returned before a later malformed message
@@ -509,13 +430,14 @@ mod tests {
     #[test]
     fn drain_returns_payload_before_a_bad_header() {
         let mut buffer = BytesMut::new();
-        buffer.extend_from_slice(&GrpcStream::encode_buf(b"hello"));
+        buffer.extend_from_slice(&encode_buf(b"hello"));
         buffer.extend_from_slice(&[0, 0, 0, 0, 2, 0x12, 0]);
         let mut msg = MessageState::default();
-        assert_eq!(drain(&mut buffer, &mut msg), b"hello");
-        let mut storage = [0u8; 8];
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        assert!(drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).is_err());
+        assert_eq!(
+            next_payload(&mut buffer, &mut msg).unwrap().unwrap(),
+            &b"hello"[..]
+        );
+        assert!(next_payload(&mut buffer, &mut msg).is_err());
     }
 
     #[test]
@@ -544,26 +466,142 @@ mod tests {
         // "ab", then a 200-byte message whose 2-byte varint is cut after
         // its first byte.
         let big = vec![7u8; 200];
-        let first = GrpcStream::encode_buf(b"ab");
-        let second = GrpcStream::encode_buf(&big);
+        let first = encode_buf(b"ab");
+        let second = encode_buf(&big);
         let mut buffer = BytesMut::new();
         buffer.extend_from_slice(&first);
         buffer.extend_from_slice(&second[..7]);
         let mut msg = MessageState::default();
-        let mut storage = [0u8; 256];
 
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
-        assert_eq!(buf.filled(), b"ab");
-
+        assert_eq!(drain(&mut buffer, &mut msg), b"ab");
         // Still incomplete: nothing more, and no error.
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
-        assert!(buf.filled().is_empty());
+        assert!(drain(&mut buffer, &mut msg).is_empty());
 
         buffer.extend_from_slice(&second[7..]);
-        let mut buf = tokio::io::ReadBuf::new(&mut storage);
-        drain_grpc_buffer(&mut buffer, &mut msg, &mut buf).unwrap();
-        assert_eq!(buf.filled(), &big[..]);
+        assert_eq!(drain(&mut buffer, &mut msg), &big[..]);
+    }
+
+    /// A client gRPC stream talking to an in-memory h2 server. Returns the
+    /// stream and the server's request body and response sender.
+    async fn pair() -> (AnyStream, RecvStream, SendStream<Bytes>) {
+        pair_with_status(http::StatusCode::OK).await
+    }
+
+    async fn pair_with_status(
+        status: http::StatusCode,
+    ) -> (AnyStream, RecvStream, SendStream<Bytes>) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut response = http::Response::new(());
+            *response.status_mut() = status;
+            let send = respond.send_response(response, false).unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            (req.into_body(), send)
+        });
+        let stream = Client::new("example.com".into(), "/x".parse().unwrap())
+            .proxy_stream(Box::new(client_io))
+            .await
+            .unwrap();
+        let (body, send) = server.await.unwrap();
+        (stream, body, send)
+    }
+
+    async fn read_body(body: &mut RecvStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            got.extend_from_slice(&chunk);
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn round_trip_and_half_close() {
+        let (mut stream, mut body, mut send) = pair().await;
+        let up = vec![3u8; 200 * 1024];
+        let down = tokio::spawn(async move {
+            let mut wire = BytesMut::new();
+            wire.extend_from_slice(&encode_buf(b"he"));
+            wire.extend_from_slice(&encode_buf(b""));
+            wire.extend_from_slice(&encode_buf(b"llo"));
+            // Split mid-header to exercise reassembly.
+            let tail = wire.split_off(3);
+            send.send_data(wire.freeze(), false).unwrap();
+            let got = read_body(&mut body).await;
+            // The download goes on after the client's half-close.
+            send.send_data(tail.freeze(), true).unwrap();
+            (got, send)
+        });
+
+        let (mut r, mut w) = tokio::io::split(&mut stream);
+        let (_, read) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    w.write_all(&up).await.unwrap();
+                    w.shutdown().await.unwrap();
+                },
+                async {
+                    let mut got = Vec::new();
+                    r.read_to_end(&mut got).await.unwrap();
+                    got
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, b"hello");
+
+        let (wire, _send) = down.await.unwrap();
+        let mut wire = BytesMut::from(&wire[..]);
+        let mut msg = MessageState::default();
+        assert_eq!(drain(&mut wire, &mut msg), up);
+        assert!(wire.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_ok_status_is_an_error() {
+        let (mut stream, _body, _send) =
+            pair_with_status(http::StatusCode::NOT_FOUND).await;
+        let mut buf = [0u8; 1];
+        let err =
+            tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn end_mid_message_is_an_error() {
+        let (mut stream, _body, mut send) = pair().await;
+        send.send_data(encode_buf(b"hello").slice(..8), true)
+            .unwrap();
+        let mut got = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            stream.read_to_end(&mut got),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn reset_is_an_error_not_eof() {
+        let (mut stream, _body, mut send) = pair().await;
+        send.send_reset(h2::Reason::INTERNAL_ERROR);
+        let mut got = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            stream.read_to_end(&mut got),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
     }
 }

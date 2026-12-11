@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, OnceLock, Weak, atomic::Ordering},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use memory_stats::memory_stats;
 use portable_atomic::AtomicU64;
 use serde::Serialize;
@@ -14,7 +14,10 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
+use crate::{
+    app::{dns::ThreadSafeDNSResolver, router::RuleMatcher},
+    session::Session,
+};
 
 use super::tracked::Tracked;
 
@@ -202,8 +205,25 @@ enum TickerState {
     Stopped,
 }
 
+/// One failed outbound connect, kept for rule suggestions.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DialFailure {
+    pub time: DateTime<Utc>,
+    pub network: String,
+    pub host: String,
+    pub port: u16,
+    pub outbound: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub error: String,
+}
+
+const DIAL_FAILURES_CAP: usize = 512;
+
 pub struct Manager {
     connections: Arc<Mutex<ConnectionMap>>,
+    dial_failures: std::sync::Mutex<VecDeque<DialFailure>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` and `ProxyChain` after close.
@@ -317,6 +337,7 @@ impl Manager {
 
         let manager = Arc::new(Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
+            dial_failures: Default::default(),
             closed_flows: Arc::new(Mutex::new(VecDeque::new())),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
@@ -467,6 +488,35 @@ impl Manager {
             .values()
             .map(|(tracked, _)| tracked.tracker_info())
             .collect()
+    }
+
+    pub fn record_dial_failure(
+        &self,
+        sess: &Session,
+        outbound: &str,
+        rule: Option<&dyn RuleMatcher>,
+        error: &dyn std::fmt::Display,
+    ) {
+        let entry = DialFailure {
+            time: Utc::now(),
+            network: sess.network.to_string(),
+            host: sess.destination.host(),
+            port: sess.destination.port(),
+            outbound: outbound.to_owned(),
+            rule: rule.map(|r| r.type_name().to_owned()).unwrap_or_default(),
+            rule_payload: rule.map(|r| r.payload()).unwrap_or_default(),
+            error: error.to_string(),
+        };
+        let mut ring = self.dial_failures.lock().unwrap();
+        if ring.len() >= DIAL_FAILURES_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+
+    /// Recent failed outbound connects, oldest first.
+    pub fn dial_failures(&self) -> Vec<DialFailure> {
+        self.dial_failures.lock().unwrap().iter().cloned().collect()
     }
 
     /// Return a snapshot of recently closed connections.
