@@ -42,6 +42,9 @@ pub(crate) trait PacketIo: Unpin {
 
 /// Skipped receive errors per `poll_next` before yielding to the executor.
 const MAX_SKIPS_PER_POLL: usize = 32;
+/// Back-to-back receive errors, with the socket never empty or delivering in
+/// between, after which the error is taken as persistent and the stream ends.
+const MAX_CONSECUTIVE_RECV_ERRORS: usize = 1024;
 
 /// Whether a receive error means the transport is gone. Anything else (an
 /// ICMP error surfacing as a reset, a packet that fails to decode) is
@@ -84,15 +87,21 @@ pub(crate) fn check_sent(n: usize, len: usize) -> io::Result<()> {
 /// [`PacketIo`].
 ///
 /// A failed send drops its packet: it never stays in the slot to be retried
-/// ahead of later packets. Non-fatal receive errors skip the packet.
+/// ahead of later packets. Non-fatal receive errors skip the packet, unless
+/// they keep coming without the socket ever draining.
 pub(crate) struct PacketDatagram<P: PacketIo> {
     pub(crate) io: P,
     slot: Option<P::Outgoing>,
+    recv_errors: usize,
 }
 
 impl<P: PacketIo> PacketDatagram<P> {
     pub(crate) fn new(io: P) -> Self {
-        Self { io, slot: None }
+        Self {
+            io,
+            slot: None,
+            recv_errors: 0,
+        }
     }
 }
 
@@ -157,8 +166,18 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
     ) -> Poll<Option<UdpPacket>> {
         let this = self.get_mut();
         for _ in 0..MAX_SKIPS_PER_POLL {
-            match ready!(this.io.poll_recv(cx)) {
-                Ok(pkt) => return Poll::Ready(Some(pkt)),
+            let res = match this.io.poll_recv(cx) {
+                Poll::Ready(res) => res,
+                Poll::Pending => {
+                    this.recv_errors = 0;
+                    return Poll::Pending;
+                }
+            };
+            match res {
+                Ok(pkt) => {
+                    this.recv_errors = 0;
+                    return Poll::Ready(Some(pkt));
+                }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     debug!("udp transport closed: {e}");
                     return Poll::Ready(None);
@@ -167,8 +186,20 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
                     warn!("udp receive failed, closing: {e}");
                     return Poll::Ready(None);
                 }
-                // Poll again so an empty socket registers the waker.
-                Err(e) => debug!("skipping udp packet after receive error: {e}"),
+                // A packet that failed to decode was consumed; not a socket
+                // fault.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    debug!("skipping undecodable udp packet: {e}");
+                }
+                Err(e) => {
+                    this.recv_errors += 1;
+                    if this.recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                        warn!("udp receive keeps failing, closing: {e}");
+                        return Poll::Ready(None);
+                    }
+                    // Poll again so an empty socket registers the waker.
+                    debug!("skipping udp packet after receive error: {e}");
+                }
             }
         }
         cx.waker().wake_by_ref();
@@ -386,6 +417,84 @@ mod tests {
         match d.poll_next_unpin(&mut cx) {
             Poll::Ready(Some(p)) => assert_eq!(p.data, b"ok"),
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Stands in for a socket that fails every recv with the same error.
+    struct FailingIo(io::ErrorKind);
+
+    impl PacketIo for FailingIo {
+        type Outgoing = ();
+
+        fn prepare(&mut self, _: UdpPacket) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut (),
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(&mut self, _: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
+            Poll::Ready(Err(self.0.into()))
+        }
+    }
+
+    #[test]
+    fn persistent_non_fatal_error_ends_stream() {
+        let mut d = PacketDatagram::new(FailingIo(io::ErrorKind::Other));
+        let count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut polls = 0;
+        while d.poll_next_unpin(&mut cx).is_pending() {
+            polls += 1;
+            assert!(polls <= MAX_CONSECUTIVE_RECV_ERRORS, "stream never ended");
+        }
+        assert_eq!(polls, MAX_CONSECUTIVE_RECV_ERRORS / MAX_SKIPS_PER_POLL - 1);
+        // Each yield rescheduled the task rather than parking it.
+        assert_eq!(count.0.load(Ordering::SeqCst), polls);
+        assert!(matches!(d.poll_next_unpin(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn undecodable_packets_never_end_stream() {
+        let mut d = PacketDatagram::new(FailingIo(io::ErrorKind::InvalidData));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS {
+            assert!(d.poll_next_unpin(&mut cx).is_pending());
+        }
+    }
+
+    #[test]
+    fn drained_socket_resets_error_count() {
+        let mut io = MockIo::default();
+        for round in 0..3 {
+            for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS - 1 {
+                io.recv.push_back(Poll::Ready(Err(
+                    io::ErrorKind::ConnectionReset.into()
+                )));
+            }
+            if round < 2 {
+                io.recv.push_back(Poll::Pending);
+            }
+        }
+        io.recv.push_back(Poll::Ready(Ok(pkt(b"ok"))));
+        let mut d = PacketDatagram::new(io);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        loop {
+            match d.poll_next_unpin(&mut cx) {
+                Poll::Pending => {}
+                Poll::Ready(Some(p)) => break assert_eq!(p.data, b"ok"),
+                Poll::Ready(None) => panic!("ended on transient errors"),
+            }
         }
     }
 }
