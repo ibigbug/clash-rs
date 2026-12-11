@@ -71,7 +71,10 @@ impl LoadedPlugin {
         let component = Component::from_file(&ENGINE, path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let mut linker = Linker::new(&ENGINE);
+        // Rust std targets WASI 0.2, componentize-py 0.3.
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        wasmtime_wasi::p3::add_to_linker(&mut linker)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         host::add_to_linker::<_, PluginHost>(&mut linker, |s| s)
             .map_err(|e| anyhow::anyhow!("{e}"))?;

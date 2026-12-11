@@ -204,7 +204,7 @@ rustls-jls = { version = "1.3", optional = true, default-features = false }
 # experimental
 tailscale = { version = "0.7.1", optional = true }
 wasmtime = { version = "51", optional = true, default-features = false, features = ["runtime", "std", "cranelift", "parallel-compilation", "async", "component-model", "component-model-async"] }
-wasmtime-wasi = { version = "51", optional = true, default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "51", optional = true, default-features = false, features = ["p2", "p3"] }
 
 # Native AEAD for VMess; the TLS/QUIC stack already pulls in aws-lc-rs.
 aws-lc-rs = { version = "1", default-features = false }

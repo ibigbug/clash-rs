@@ -64,6 +64,12 @@ pub fn install(defs: &HashMap<String, PluginDef>, cwd: &Path) -> Result<(), Erro
         info!("loaded plugin `{name}` from {}", path.display());
         loaded.push((name.clone(), Arc::new(plugin)));
     }
+    // Compiling a large component (e.g. a Python one) leaves hundreds of MB
+    // of freed heap that glibc keeps otherwise.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !loaded.is_empty() {
+        unsafe { libc::malloc_trim(0) };
+    }
     REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner())
