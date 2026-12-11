@@ -39,7 +39,7 @@ use crate::{
 // is no need to plumb a per-socket option through every outbound connector.
 //
 // `net.fibs` may only be raised at runtime (never lowered) and is capped at
-// 65536. We raise it to `bypass_fib + 1` if it is not already large enough.
+// 65535. We raise it to `bypass_fib + 1` if it is not already large enough.
 // Production deployments that want a small number of FIBs should pick a small
 // `route_table` value and/or pre-set `net.fibs` in `/boot/loader.conf`.
 
@@ -99,11 +99,13 @@ impl FibState {
                 tun_name: field("tun")?,
                 fib: field("fib")?.parse().ok()?,
                 gw4: parse_hop(&field("gw4")?).filter(|(ip, _)| ip.is_ipv4())?,
-                // One that is there but unreadable could not be restored.
-                gw6: match field("gw6") {
-                    Some(g) => Some(parse_hop(&g).filter(|(ip, _)| ip.is_ipv6())?),
-                    None => None,
-                },
+                gw6: field("gw6").and_then(|g| {
+                    let hop = parse_hop(&g).filter(|(ip, _)| ip.is_ipv6());
+                    if hop.is_none() {
+                        warn!("freebsd tun: saved IPv6 gateway {g} is unusable");
+                    }
+                    hop
+                }),
                 route_all: field("route_all").as_deref() == Some("true"),
                 route_all_v6: field("route_all_v6").as_deref() == Some("true"),
             })
@@ -212,14 +214,6 @@ fn route_socket(fib: u32) -> io::Result<OwnedFd> {
     // SAFETY: `fd` was just opened and is owned by nothing else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     set(&fd, libc::SO_SETFIB, fib as c_int)?;
-    set(
-        &fd,
-        libc::SO_RCVTIMEO,
-        libc::timeval {
-            tv_sec: ANSWER_TIMEOUT.as_secs() as libc::time_t,
-            tv_usec: 0,
-        },
-    )?;
     Ok(fd)
 }
 
@@ -272,8 +266,23 @@ fn route_request(
     let deadline = Instant::now() + ANSWER_TIMEOUT;
     let mut buf = vec![0u8; 4096];
     loop {
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is one live pollfd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as c_int) };
+        if ready == 0 {
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        if ready < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
         }
         // SAFETY: `buf` is a live buffer of the length passed.
         let n = retry_interrupted(|| unsafe {
@@ -555,31 +564,41 @@ pub fn ensure_tun_device(name: &str) -> io::Result<()> {
     }
     // SAFETY: `fd` was just opened and is owned by nothing else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: SIOCIFCREATE2 reads and writes one ifreq, which `ifr` is.
-    let mut create =
-        || unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFCREATE2, &mut ifr) };
-    let mut created = create() == 0;
-    if !created && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+    let mut create = || {
+        // SAFETY: SIOCIFCREATE2 reads and writes one ifreq, which `ifr` is.
+        match unsafe { libc::ioctl(fd.as_raw_fd(), SIOCIFCREATE2, &mut ifr) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut created = create();
+    if created
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL))
+    {
         // No such cloner: load the driver, as `ifconfig create` does.
         // SAFETY: kldload(2) with a NUL-terminated name.
-        if unsafe { kldload(c"if_tuntap".as_ptr()) } >= 0 {
-            created = create() == 0;
+        let loaded = unsafe { kldload(c"if_tuntap".as_ptr()) } >= 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST);
+        if loaded {
+            created = create();
         }
     }
-    if created {
-        info!("freebsd: created tun interface {name} (dev node materialised)");
-        return Ok(());
+    match created {
+        Ok(()) => {
+            info!("freebsd: created tun interface {name} (dev node materialised)");
+            Ok(())
+        }
+        // Someone else created it.
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            info!("freebsd: tun interface {name} already exists");
+            Ok(())
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("creating tun interface {name} failed: {e}"),
+        )),
     }
-    let e = io::Error::last_os_error();
-    // Someone else created it.
-    if e.raw_os_error() == Some(libc::EEXIST) {
-        info!("freebsd: tun interface {name} already exists");
-        return Ok(());
-    }
-    Err(io::Error::new(
-        e.kind(),
-        format!("creating tun interface {name} failed: {e}"),
-    ))
 }
 
 /// Per-destination route used when `route_all` is disabled (the same role as
@@ -645,18 +664,23 @@ struct Bypass {
     v6: Option<(NextHop, u32)>,
 }
 
+/// FreeBSD has at most 65535 FIBs; checked before changing any route.
+pub fn check_route_table(cfg: &TunConfig) -> io::Result<()> {
+    if cfg.route_table >= 65535 {
+        return Err(new_io_error(format!(
+            "route-table {} is not a FreeBSD FIB (0-65534)",
+            cfg.route_table
+        )));
+    }
+    Ok(())
+}
+
 /// What both setups do first: restore what a killed run left, read the
 /// gateways, and make room for the bypass FIB. With `strict_v6`, an IPv6
 /// default that cannot be looked up is an error: route_all would replace it
 /// without being able to restore it.
 fn prepare_bypass(cfg: &TunConfig, strict_v6: bool) -> io::Result<Bypass> {
-    // FreeBSD has at most 65536 FIBs; check before changing anything.
-    if cfg.route_table >= 65536 {
-        return Err(new_io_error(format!(
-            "route-table {} is not a FreeBSD FIB (0-65535)",
-            cfg.route_table
-        )));
-    }
+    check_route_table(cfg)?;
     // A previous run that was killed did not clean up: FIB 0's default may
     // still point at its TUN.
     if let Some(prev) = FibState::load() {
@@ -823,9 +847,18 @@ pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     //! Run as root in a disposable FreeBSD VM with an IPv4 default route.
-    use std::process::Command;
+    use std::{
+        process::Command,
+        sync::{Mutex, MutexGuard},
+    };
 
     use super::*;
+
+    /// The tests share FIB 0, the bypass FIB and the state file.
+    fn serial() -> MutexGuard<'static, ()> {
+        static ROUTES: Mutex<()> = Mutex::new(());
+        ROUTES.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn sh(cmd: &str) -> String {
         let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
@@ -867,6 +900,7 @@ mod tests {
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
     fn creates_tun_devices() {
+        let _serial = serial();
         ensure_tun_device("tun91").unwrap();
         assert_ne!(interface_index("tun91"), 0);
         // Again: it exists.
@@ -877,6 +911,7 @@ mod tests {
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
     fn reads_the_default_route() {
+        let _serial = serial();
         let (gateway, iface) = route_get(0, "-4", "default");
         let ((ip, scope), index) =
             default_gateway_and_iface(false).unwrap().unwrap();
@@ -894,6 +929,7 @@ mod tests {
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
     fn adds_partial_routes() {
+        let _serial = serial();
         let via = tun("tun92");
         for (dst, family, probe) in [
             ("192.0.2.0/24", "-4", "192.0.2.7"),
@@ -915,6 +951,7 @@ mod tests {
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
     fn policy_routing_moves_and_restores_the_default() {
+        let _serial = serial();
         let before = route_get(0, "-4", "default");
         let via = tun("tun93");
         let cfg = config(3, false);
@@ -934,6 +971,7 @@ mod tests {
     #[test]
     #[ignore = "requires root in a disposable FreeBSD VM"]
     fn setup_restores_what_a_killed_run_left() {
+        let _serial = serial();
         let before = route_get(0, "-4", "default");
         let via = tun("tun94");
         let cfg = config(3, false);
@@ -955,6 +993,7 @@ mod tests {
     #[ignore = "requires root in a disposable FreeBSD VM with a link-local IPv6 \
                 default route"]
     fn link_local_ipv6_gateways_survive_the_bypass() {
+        let _serial = serial();
         let before = route_get(0, "-6", "default");
         assert!(
             before.0.as_deref().is_some_and(|g| g.starts_with("fe80:")),

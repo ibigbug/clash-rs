@@ -147,6 +147,8 @@ fn add_routes(
     if cfg.route_all {
         return platform::setup_policy_routing(cfg, tun_iface);
     }
+    #[cfg(target_os = "freebsd")]
+    freebsd::check_route_table(cfg)?;
     for r in &distinct(cfg.routes.clone()) {
         add_route(tun_iface, r)?;
     }
