@@ -279,10 +279,10 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                                 {proxyName}
                               </div>
                             </div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               {proxy?.type && (
                                 <span
-                                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0"
+                                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0 max-w-full truncate"
                                   style={isSelected ? { background: 'rgba(255,255,255,0.18)', color: 'white' } : getProxyTypeBadgeStyle(proxy.type)}
                                 >
                                   {proxy.type}

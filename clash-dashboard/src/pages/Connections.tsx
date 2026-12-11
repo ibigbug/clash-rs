@@ -34,7 +34,7 @@ function sortValue(conn: Connection, key: SortKey): string | number {
     case 'chain': return (conn.chains?.join(' → ') || '').toLowerCase();
     case 'upload': return conn.upload;
     case 'download': return conn.download;
-    case 'duration': return Date.now() - new Date(conn.start).getTime();
+    case 'duration': return -new Date(conn.start).getTime();
   }
 }
 
