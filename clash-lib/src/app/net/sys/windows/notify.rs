@@ -31,7 +31,7 @@ type InterfaceState = (bool, u32);
 pub struct NotifySource {
     changes: mpsc::UnboundedReceiver<Change>,
     interfaces: HashMap<InterfaceKey, InterfaceState>,
-    registrations: Vec<Registration>,
+    registrations: Vec<HANDLE>,
     /// Read by the callbacks until the registrations are cancelled.
     sender: NonNull<Sender>,
 }
@@ -43,21 +43,21 @@ unsafe impl Send for NotifySource {}
 impl Drop for NotifySource {
     fn drop(&mut self) {
         // Cancelling waits for callbacks in progress.
-        self.registrations.clear();
-        // SAFETY: from `Box::into_raw` in `open`; no callback runs any
-        // more.
-        drop(unsafe { Box::from_raw(self.sender.as_ptr()) });
-    }
-}
-
-struct Registration(HANDLE);
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        // SAFETY: the handle comes from a successful Notify* call and is
-        // cancelled once.
-        if let Err(e) = unsafe { CancelMibChangeNotify2(self.0) }.ok() {
-            tracing::warn!("failed to cancel a network change notification: {e}");
+        let mut cancelled = true;
+        for handle in self.registrations.drain(..) {
+            // SAFETY: the handle comes from a successful Notify* call and is
+            // cancelled once.
+            if let Err(e) = unsafe { CancelMibChangeNotify2(handle) }.ok() {
+                tracing::warn!(
+                    "failed to cancel a network change notification: {e}"
+                );
+                cancelled = false;
+            }
+        }
+        // A callback still registered may read the sender: leak it then.
+        if cancelled {
+            // SAFETY: from `Box::leak` in `open`; no callback runs any more.
+            drop(unsafe { Box::from_raw(self.sender.as_ptr()) });
         }
     }
 }
@@ -182,7 +182,7 @@ impl NotifySource {
                 &mut handle,
             )
             .ok()?;
-            source.registrations.push(Registration(handle));
+            source.registrations.push(handle);
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
                 Some(interface_changed),
@@ -191,7 +191,7 @@ impl NotifySource {
                 &mut handle,
             )
             .ok()?;
-            source.registrations.push(Registration(handle));
+            source.registrations.push(handle);
             NotifyUnicastIpAddressChange(
                 AF_UNSPEC,
                 Some(address_changed),
@@ -200,7 +200,7 @@ impl NotifySource {
                 &mut handle,
             )
             .ok()?;
-            source.registrations.push(Registration(handle));
+            source.registrations.push(handle);
         }
         Ok(source)
     }

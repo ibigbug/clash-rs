@@ -2,12 +2,11 @@ use socket2::{Domain, Socket, Type};
 use std::{io, os::windows::io::AsRawSocket};
 use windows::Win32::Networking::WinSock::{
     IP_MULTICAST_IF, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_MULTICAST_IF,
-    IPV6_UNICAST_IF, SOCKET, setsockopt,
+    IPV6_UNICAST_IF, SOCKET, WSAGetLastError, setsockopt,
 };
 
-use crate::{app::net::OutboundInterface, common::errors::new_io_error};
+use crate::app::net::OutboundInterface;
 use tracing::error;
-use windows::Win32::Foundation::GetLastError;
 
 pub(crate) fn must_bind_socket_on_interface(
     socket: &Socket,
@@ -49,9 +48,9 @@ fn bind_family(socket: &Socket, family: Domain, idx: u32) -> io::Result<()> {
     let bind = |option| {
         let rc = unsafe { setsockopt(handle, level.0, option, Some(&index)) };
         if rc != 0 {
-            let err = unsafe { GetLastError().to_hresult().message() };
-            error!("bind socket to interface failed: {err}, errno: {rc}");
-            return Err(new_io_error(err));
+            let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0);
+            error!("bind socket to interface failed: {err}");
+            return Err(err);
         }
         Ok(())
     };

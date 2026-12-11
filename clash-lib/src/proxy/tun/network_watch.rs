@@ -12,7 +12,9 @@
 //! - otherwise nothing happens.
 //!
 //! Events that may have been lost, because reading them failed, are treated
-//! as a change of the outbound interface.
+//! as a change of the outbound interface. While no interface can be chosen,
+//! the network is inspected again with backoff, as the event that brings one
+//! back may have come before the inspection.
 //!
 //! Event sources come from `app::net::sys`; macOS, Windows and Linux have
 //! them so far. None needs routes of its own to be repaired: sockets bind to
@@ -27,7 +29,8 @@ use tracing::{info, warn};
 use crate::app::{
     dns::ThreadSafeDNSResolver,
     net::{
-        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, SharedOutboundInterface,
+        DEFAULT_OUTBOUND_INTERFACE, InterfaceSelection, OutboundInterface,
+        SharedOutboundInterface,
         sys::{self, LinkEvent},
     },
 };
@@ -39,6 +42,9 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// Delays between attempts to open the event source again.
 const REOPEN_FIRST: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
+/// Delays between inspections while no outbound interface is available.
+const MISSING_FIRST: Duration = Duration::from_secs(1);
+const MISSING_MAX: Duration = Duration::from_secs(30);
 
 pub(crate) trait LinkEvents: Send {
     fn next(&mut self) -> impl Future<Output = io::Result<LinkEvent>> + Send;
@@ -52,6 +58,8 @@ impl LinkEvents for sys::EventSource {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
+    /// No outbound interface is available; the current one is kept.
+    Missing,
     Unchanged,
     Reset,
     Rebound,
@@ -65,6 +73,9 @@ pub(crate) struct NetworkWatch {
     resolver: ThreadSafeDNSResolver,
     /// The latest DNS reset, which runs beside the watch.
     dns_reset: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Tests: how many more times no interface is found.
+    #[cfg(test)]
+    unresolved: std::sync::atomic::AtomicUsize,
 }
 
 impl NetworkWatch {
@@ -79,7 +90,25 @@ impl NetworkWatch {
             selection,
             resolver,
             dns_reset: Mutex::new(None),
+            #[cfg(test)]
+            unresolved: Default::default(),
         }
+    }
+
+    fn resolve(&self) -> Option<OutboundInterface> {
+        #[cfg(test)]
+        if self
+            .unresolved
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return None;
+        }
+        self.selection.resolve()
     }
 
     /// Whether `event` concerns the interface outbound traffic uses.
@@ -95,36 +124,62 @@ impl NetworkWatch {
     }
 
     /// Waits for network changes and handles them, until the outbound
-    /// interface was replaced.
+    /// interface was replaced. With `inspect_now`, the network is inspected
+    /// first, as though the outbound interface changed.
     pub(crate) async fn until_rebound(
         &self,
         events: &mut impl LinkEvents,
+        inspect_now: bool,
     ) -> io::Result<()> {
+        let mut retry = inspect_now.then_some(Duration::ZERO);
         loop {
-            let mut affected = self.affects_outbound(events.next().await?).await;
-            let limit = Instant::now() + SETTLE_LIMIT;
-            let mut quiet = Instant::now() + QUIET;
-            loop {
-                tokio::select! {
-                    event = events.next() => {
-                        affected |= self.affects_outbound(event?).await;
-                        quiet = Instant::now() + QUIET;
+            let event = match retry {
+                Some(delay) => tokio::select! {
+                    event = events.next() => Some(event?),
+                    () = sleep(delay) => None,
+                },
+                None => Some(events.next().await?),
+            };
+            let mut affected = match event {
+                Some(event) => self.affects_outbound(event).await,
+                None => true,
+            };
+            if event.is_some() {
+                let limit = Instant::now() + SETTLE_LIMIT;
+                let mut quiet = Instant::now() + QUIET;
+                loop {
+                    tokio::select! {
+                        event = events.next() => {
+                            affected |= self.affects_outbound(event?).await;
+                            quiet = Instant::now() + QUIET;
+                        }
+                        () = sleep_until(quiet.min(limit)) => break,
                     }
-                    () = sleep_until(quiet.min(limit)) => break,
                 }
             }
-            if self.refresh(affected).await == Outcome::Rebound {
-                return Ok(());
-            }
+            retry = match self.refresh(affected).await {
+                Outcome::Rebound => return Ok(()),
+                Outcome::Missing if affected => {
+                    if retry.is_none_or(|d| d.is_zero()) {
+                        warn!(
+                            "no outbound interface available, keeping the current \
+                             one until there is"
+                        );
+                    }
+                    Some(retry.map_or(MISSING_FIRST, |d| {
+                        (d * 2).clamp(MISSING_FIRST, MISSING_MAX)
+                    }))
+                }
+                // Events of other interfaces don't end the wait.
+                Outcome::Missing => retry,
+                Outcome::Unchanged | Outcome::Reset => None,
+            };
         }
     }
 
     async fn refresh(&self, affected: bool) -> Outcome {
-        let Some(next) = self.selection.resolve() else {
-            if affected {
-                warn!("no outbound interface available, keeping the current one");
-            }
-            return Outcome::Unchanged;
+        let Some(next) = self.resolve() else {
+            return Outcome::Missing;
         };
         let rebound = !self
             .iface
@@ -170,8 +225,9 @@ impl NetworkWatch {
         source: &mut S,
         open: impl Fn() -> io::Result<S>,
     ) {
+        let mut inspect_now = false;
         loop {
-            let Err(e) = self.until_rebound(source).await else {
+            let Err(e) = self.until_rebound(source, inspect_now).await else {
                 return;
             };
             warn!("network change events lost: {e}; listening again");
@@ -186,9 +242,7 @@ impl NetworkWatch {
                     }
                 }
             };
-            if self.refresh(true).await == Outcome::Rebound {
-                return;
-            }
+            inspect_now = true;
         }
     }
 }
@@ -236,7 +290,7 @@ mod tests {
     use super::*;
     use crate::app::{
         dns::MockClashResolver,
-        net::{Interface, OutboundInterface, sys::LinkEventKind},
+        net::{Interface, sys::LinkEventKind},
     };
 
     struct Channel(mpsc::UnboundedReceiver<LinkEvent>);
@@ -331,7 +385,7 @@ mod tests {
             tx.send(event(local.index)).unwrap();
         }
         let started = Instant::now();
-        watch.until_rebound(&mut events).await.unwrap();
+        watch.until_rebound(&mut events, false).await.unwrap();
         dns_reset_done(&watch).await;
         assert!(started.elapsed() >= QUIET);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
@@ -354,7 +408,7 @@ mod tests {
             }
         });
         let started = Instant::now();
-        watch.until_rebound(&mut events).await.unwrap();
+        watch.until_rebound(&mut events, false).await.unwrap();
         dns_reset_done(&watch).await;
         assert!(started.elapsed() <= SETTLE_LIMIT + QUIET);
         sender.abort();
@@ -383,6 +437,49 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(started.elapsed() >= REOPEN_FIRST * 3);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_interface_is_looked_for_again_without_events() {
+        let local = local_interface();
+        let (watch, iface) = watch(&local, stale(&local), 1);
+        watch
+            .unresolved
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+        tx.send(event(local.index)).unwrap();
+        let started = Instant::now();
+        // Found on the third retry, with no further event.
+        watch.until_rebound(&mut events, false).await.unwrap();
+        dns_reset_done(&watch).await;
+        let waited = started.elapsed();
+        assert!(waited >= QUIET + MISSING_FIRST * 7, "{waited:?}");
+        assert!(waited < QUIET + MISSING_FIRST * 8, "{waited:?}");
+        assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_interfaces_do_not_start_the_search() {
+        let local = local_interface();
+        let (watch, _) = watch(&local, local.clone(), 0);
+        watch
+            .unresolved
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = Channel(rx);
+        tx.send(event(local.index + 1)).unwrap();
+        tokio::select! {
+            r = watch.until_rebound(&mut events, false) => panic!("{r:?}"),
+            () = sleep(MISSING_MAX * 2) => {}
+        }
+        // Looked for once; a second lookup would have reset DNS.
+        assert_eq!(
+            watch.unresolved.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        drop(tx);
     }
 
     #[tokio::test(start_paused = true)]

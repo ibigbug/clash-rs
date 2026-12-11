@@ -9,7 +9,39 @@
 use std::sync::Arc;
 use url::Url;
 
-use crate::{Error, config::config::TunConfig};
+use crate::{Error, app::net::ReceivingTun, config::config::TunConfig};
+
+/// An open TUN device.
+pub(super) struct Opened {
+    pub device: Arc<tun_rs::AsyncDevice>,
+    /// Created by this process, so closing it removes it.
+    pub created: bool,
+    /// Registered before any route leads into it.
+    pub receiving: Option<ReceivingTun>,
+}
+
+impl Opened {
+    fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
+        let receiving = register(&device);
+        Self {
+            device,
+            created,
+            receiving,
+        }
+    }
+}
+
+/// Registers the device as one of our TUNs, if it can tell its index (a
+/// device handed over as a file descriptor may not).
+fn register(device: &tun_rs::AsyncDevice) -> Option<ReceivingTun> {
+    device
+        .if_index()
+        .inspect_err(|e| {
+            tracing::warn!("cannot tell the TUN's interface index: {e}")
+        })
+        .ok()
+        .map(ReceivingTun::register)
+}
 
 /// Where the TUN device comes from, parsed from `tun.device-id`.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,32 +123,32 @@ pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
-/// Open (or create and set up) the TUN device configured in `cfg`. The flag
-/// is set when the device was created here, so closing it removes it.
+/// Open (or create and set up) the TUN device configured in `cfg`.
 pub(super) async fn open_device(
     cfg: &TunConfig,
     #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
     #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
-) -> Result<(Arc<tun_rs::AsyncDevice>, bool), Error> {
+) -> Result<Opened, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
             if let Some(device) = retained_fd.get() {
-                return Ok((device.clone(), false));
+                return Ok(Opened::new(device.clone(), false));
             }
             let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
             {
                 Some(device) => device.clone(),
                 None => Arc::new(open_fd(fd)?),
             };
-            Ok((retained_fd.get_or_init(|| device).clone(), false))
+            Ok(Opened::new(
+                retained_fd.get_or_init(|| device).clone(),
+                false,
+            ))
         }
         #[cfg(not(unix))]
-        DeviceSource::Fd(fd) => open_fd(fd).map(|d| (Arc::new(d), false)),
-        DeviceSource::Named(dev) => open_named(cfg, &dev)
-            .await
-            .map(|(d, created)| (Arc::new(d), created)),
+        DeviceSource::Fd(fd) => open_fd(fd).map(|d| Opened::new(Arc::new(d), false)),
+        DeviceSource::Named(dev) => open_named(cfg, &dev).await,
     }
 }
 
@@ -171,10 +203,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
 }
 
 #[cfg(any(target_os = "ios", target_os = "tvos", target_os = "android"))]
-async fn open_named(
-    _cfg: &TunConfig,
-    _dev: &NamedDevice,
-) -> Result<(tun_rs::AsyncDevice, bool), Error> {
+async fn open_named(_cfg: &TunConfig, _dev: &NamedDevice) -> Result<Opened, Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -185,13 +214,13 @@ use desktop::open_named;
 
 #[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android")))]
 mod desktop {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
     use tracing::{debug, info};
     use tun_rs::DeviceBuilder;
 
-    use super::NamedDevice;
+    use super::{NamedDevice, Opened};
     use crate::{
         Error, config::config::TunConfig, proxy::tun::routes::maybe_add_routes,
     };
@@ -201,7 +230,7 @@ mod desktop {
     pub(super) async fn open_named(
         cfg: &TunConfig,
         dev: &NamedDevice,
-    ) -> Result<(tun_rs::AsyncDevice, bool), Error> {
+    ) -> Result<Opened, Error> {
         let name = dev.name.as_str();
 
         if interface_exists(name).unwrap_or_default() {
@@ -213,7 +242,7 @@ mod desktop {
                     #[cfg(windows)]
                     crate::proxy::tun::routes::configure_existing_dns(cfg, name)?;
                     info!("skipping route setup for existing tun {}", name);
-                    return Ok((device, false));
+                    return Ok(Opened::new(Arc::new(device), false));
                 }
                 // It may be the adapter of a previous process, which Wintun
                 // is still removing: create a new one once it is gone.
@@ -242,8 +271,9 @@ mod desktop {
         // Declared before the device so that, on an error below, the device
         // is closed first and the interface destroyed after it.
         let created = CreatedInterface::create(name)?;
-        let device = build_new(cfg, dev)?;
+        let device = Arc::new(build_new(cfg, dev)?);
         wait_until_visible(name).await?;
+        let opened = Opened::new(device, true);
         info!("setting up routes for tun {}", name);
         if let Err(e) = maybe_add_routes(cfg, name) {
             // Linux and FreeBSD undo a partial setup themselves; elsewhere
@@ -251,7 +281,7 @@ mod desktop {
             return Err(e.into());
         }
         created.keep();
-        Ok((device, true))
+        Ok(opened)
     }
 
     /// Linux: create the interface with TUN offload (IFF_VNET_HDR,

@@ -32,30 +32,24 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
     }
 
     let output = cmd.output()?;
-
-    if !output.status.success() {
-        Err(new_io_error("add route failed"))
-    } else {
-        Ok(())
+    if output.status.success() || already_through(via, dest) {
+        return Ok(());
     }
+    Err(new_io_error(format!(
+        "add route {dest} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
 }
 
-/// Sends all traffic to the TUN, leaving out 0.0.0.0/8 and ::/8.
-///
-/// Sockets bound to the outbound interface need no route of ours: with
-/// nothing scoped to that interface, XNU falls back to the default route,
-/// which it finds by looking up the unspecified address. Under 0.0.0.0/1
-/// that lookup would find the TUN route instead.
-pub fn setup_route_all(
-    _: &TunConfig,
-    tun_iface: &OutboundInterface,
-) -> std::io::Result<()> {
-    for r in super::spare_unspecified(&super::all_traffic_routes(
-        tun_iface.addr_v6.is_some(),
-    )) {
-        add_route(tun_iface, &r)?;
-    }
-    Ok(())
+/// The system may route the TUN's own subnet through it already. A route of
+/// another interface, such as another VPN's, is not ours to keep.
+fn already_through(via: &OutboundInterface, dest: &IpNet) -> bool {
+    crate::app::net::sys::route_interface(
+        (dest.network(), 0).into(),
+        socket2::Protocol::UDP,
+        None,
+    )
+    .is_ok_and(|index| index == via.index)
 }
 
 /// The routes through the TUN interface go away with it.

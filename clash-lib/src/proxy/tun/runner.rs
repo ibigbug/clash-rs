@@ -52,6 +52,8 @@ struct ForwardingTask {
     cancel: CancellationToken,
     /// The device was created by this process, so closing it removes it.
     created: bool,
+    /// Kept until its routes are gone.
+    receiving: Option<crate::app::net::ReceivingTun>,
     task: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
@@ -71,7 +73,14 @@ impl TunState {
             }
             state => state,
         };
-        if let Self::Stopping(ForwardingTask { task, created, .. }) = self {
+        if let Self::Stopping(ForwardingTask {
+            task,
+            created,
+            receiving,
+            ..
+        }) = self
+        {
+            let receiving = receiving.take();
             #[cfg(windows)]
             let created = *created;
             #[cfg(not(windows))]
@@ -96,6 +105,7 @@ impl TunState {
             if let Err(e) = cleanup.await {
                 error!("failed to clean up routes: {e}");
             }
+            drop(receiving);
         }
     }
 }
@@ -155,7 +165,7 @@ impl TunRunner {
             }
             TunState::Stopped => {}
         }
-        let (device, created) = open_device(
+        let opened = open_device(
             &self.cfg,
             #[cfg(unix)]
             &self.retained_fd,
@@ -175,14 +185,8 @@ impl TunRunner {
             self.selection.clone(),
             self.resolver.clone(),
         ));
-        // A device handed over as a file descriptor may not tell.
-        let receiving_tun = device
-            .if_index()
-            .inspect_err(|e| warn!("cannot tell the TUN's interface index: {e}"))
-            .ok()
-            .map(crate::app::net::ReceivingTun::register);
         let runner = run(
-            device,
+            opened.device,
             self.cfg.clone(),
             self.default_interface.clone(),
             network,
@@ -190,14 +194,11 @@ impl TunRunner {
             self.resolver.clone(),
             cancel.clone(),
         );
-        let runner = async move {
-            let _receiving_tun = receiving_tun;
-            runner.await
-        };
         let task = tokio::spawn(runner);
         *state = TunState::Forwarding(ForwardingTask {
             cancel,
-            created,
+            created: opened.created,
+            receiving: opened.receiving,
             task,
         });
         Ok(())
@@ -561,6 +562,7 @@ async fn finished_tun_task_is_reopened() {
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: CancellationToken::new(),
         created: false,
+        receiving: None,
         task,
     });
     assert!(
@@ -583,6 +585,7 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
     *runner.state.lock().await = TunState::Forwarding(ForwardingTask {
         cancel: cancel.clone(),
         created: false,
+        receiving: None,
         task,
     });
 
