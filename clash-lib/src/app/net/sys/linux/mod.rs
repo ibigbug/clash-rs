@@ -96,6 +96,11 @@ mod imp {
         let mut buf = [0u8; 4096];
         loop {
             let n = recv(&fd, &mut buf)?;
+            // A datagram without a whole message (truncated or empty) would
+            // leave us waiting for an answer already sent.
+            if msg::messages(&buf[..n]).next().is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             for (typ, payload) in msg::messages(&buf[..n]) {
                 if typ == msg::NLMSG_ERROR {
                     let e = nlmsg_error(payload);
@@ -121,6 +126,9 @@ mod imp {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = recv(&fd, &mut buf)?;
+            if n < 16 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let mut rest = &buf[..n];
             while rest.len() >= 16 {
                 let len = u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize;
@@ -130,11 +138,19 @@ mod imp {
                 let message = NetlinkMessage::<
                     netlink_packet_route::RouteNetlinkMessage,
                 >::deserialize(&rest[..len]);
+                let typ = u16::from_ne_bytes([rest[4], rest[5]]);
                 rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
                 // One message the crate cannot decode (such as a rule with a
-                // `tun_id`) must not hide the others.
+                // `tun_id`) must not hide the others. A control message
+                // (`NLMSG_DONE`, `NLMSG_ERROR`) ends the dump, decoded or not.
                 let message = match message {
                     Ok(message) => message,
+                    Err(e) if typ < 16 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        ));
+                    }
                     Err(e) => {
                         tracing::debug!("skipping undecodable netlink message: {e}");
                         continue;
@@ -148,7 +164,14 @@ mod imp {
                         ));
                     }
                     NetlinkPayload::Done(_) => return Ok(out),
-                    NetlinkPayload::Error(e) => return Err(e.to_io()),
+                    NetlinkPayload::Error(e) => {
+                        return Err(match e.code {
+                            Some(code) => io::Error::from_raw_os_error(
+                                code.get().wrapping_neg(),
+                            ),
+                            None => io::ErrorKind::InvalidData.into(),
+                        });
+                    }
                     NetlinkPayload::InnerMessage(inner) => out.push(inner),
                     _ => {}
                 }
