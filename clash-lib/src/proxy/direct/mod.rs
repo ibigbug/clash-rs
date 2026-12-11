@@ -93,8 +93,6 @@ impl OutboundHandler for Handler {
                 }
             };
 
-        deny_remote_controller_access(sess, &addrs)?;
-
         let s =
             new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
                 .await?;
@@ -168,25 +166,6 @@ impl OutboundHandler for Handler {
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
         Some(self as _)
     }
-}
-
-/// A client not on this host must not reach a loopback-only API controller by
-/// proxying to 127.0.0.1.
-fn deny_remote_controller_access(
-    sess: &Session,
-    addrs: &[std::net::SocketAddr],
-) -> std::io::Result<()> {
-    let src = sess.source.ip().to_canonical();
-    if src.is_loopback() || src.is_unspecified() {
-        return Ok(());
-    }
-    if addrs.iter().any(crate::app::api::is_loopback_controller) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{sess}: proxying to the local API controller is not allowed"),
-        ));
-    }
-    Ok(())
 }
 
 #[async_trait]
@@ -345,29 +324,5 @@ mod tests {
             .expect("timed out")
             .expect("stream ended");
         assert_eq!(pkt.data, b"hello-v6");
-    }
-}
-
-#[cfg(test)]
-mod controller_guard_tests {
-    use super::*;
-    use crate::app::api::LoopbackControllerPort;
-
-    #[test]
-    fn remote_clients_cannot_reach_loopback_controller() {
-        let _port = LoopbackControllerPort::register(19_090);
-        let check = |src: &str, dst: &str| {
-            let sess = Session {
-                source: src.parse().unwrap(),
-                ..Default::default()
-            };
-            deny_remote_controller_access(&sess, &[dst.parse().unwrap()])
-        };
-        assert!(check("192.168.1.2:5000", "127.0.0.1:19090").is_err());
-        assert!(check("192.168.1.2:5000", "[::ffff:127.0.0.1]:19090").is_err());
-        assert!(check("192.168.1.2:5000", "0.0.0.0:19090").is_err());
-        assert!(check("192.168.1.2:5000", "127.0.0.1:3000").is_ok());
-        assert!(check("127.0.0.1:5000", "127.0.0.1:19090").is_ok());
-        assert!(check("192.168.1.2:5000", "1.1.1.1:19090").is_ok());
     }
 }

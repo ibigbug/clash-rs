@@ -1402,7 +1402,8 @@ async fn test_update_proxy_selector() {
     let req = hyper::Request::builder()
         .uri(&url)
         .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
+        // metacubexd sends this body as text/plain.
+        .header(hyper::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
         .method(http::method::Method::PUT)
         .body(body)
         .expect("Failed to build request");

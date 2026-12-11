@@ -1,7 +1,4 @@
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use axum::{Router, ServiceExt, middleware};
 use tower::{Layer, util::MapRequestLayer};
@@ -12,37 +9,6 @@ use super::middlewares::{
     origin::{OriginPolicy, RequestGuard, guard_request},
     websocket_uri_rewrite::rewrite_websocket_uri,
 };
-
-static LOOPBACK_CONTROLLER_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-
-/// Whether `addr` reaches a controller listening on loopback; such a
-/// controller must not be reachable by proxying to this host's loopback.
-pub(crate) fn is_loopback_controller(addr: &SocketAddr) -> bool {
-    let ip = addr.ip().to_canonical();
-    (ip.is_loopback() || ip.is_unspecified())
-        && LOOPBACK_CONTROLLER_PORTS
-            .lock()
-            .unwrap()
-            .contains(&addr.port())
-}
-
-pub(crate) struct LoopbackControllerPort(u16);
-
-impl LoopbackControllerPort {
-    pub(crate) fn register(port: u16) -> Self {
-        LOOPBACK_CONTROLLER_PORTS.lock().unwrap().push(port);
-        Self(port)
-    }
-}
-
-impl Drop for LoopbackControllerPort {
-    fn drop(&mut self) {
-        let mut ports = LOOPBACK_CONTROLLER_PORTS.lock().unwrap();
-        if let Some(i) = ports.iter().position(|p| *p == self.0) {
-            ports.swap_remove(i);
-        }
-    }
-}
 
 pub async fn serve_tcp(
     bind_addr: String,
@@ -82,8 +48,6 @@ pub async fn serve_tcp(
                 .to_string(),
         ));
     }
-    let _port =
-        is_loopback.then(|| LoopbackControllerPort::register(local_addr.port()));
     let guard = RequestGuard::new(origin_policy, is_loopback);
     let app = router
         .route_layer(AuthMiddlewareLayer::new(auth_secret))

@@ -3,7 +3,8 @@ use axum::{
 };
 
 pub(crate) async fn fix_content_type(mut req: Request, next: Next) -> Response {
-    // Only fetch()'s default for string bodies; form types stay rejected.
+    // metacubexd sends JSON string bodies without a Content-Type, so fetch()
+    // labels them text/plain.
     if let Some(content_type) = req.headers().get("content-type")
         && content_type
             .to_str()
