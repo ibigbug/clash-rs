@@ -31,22 +31,17 @@ impl Stream for ReceiverStream {
     }
 }
 
+/// Events that carry data or need a forced poll; plain readiness goes
+/// through [`crate::kick::StackKick`].
 pub(crate) enum IfaceEvent<'a> {
     Icmp, // ICMP packet received
     TcpStream(Box<(smoltcp::socket::tcp::Socket<'a>, Arc<TcpStreamHandle>)>), /* new TCP stream created */
-    TcpSocketReady, // at least one TCP socket is ready to read/write
-    TcpSocketClosed, /* TCP socket closed by the application, e.g. the TcpStream
-                     * is dropped */
-    DeviceReady, // Device generated some packets
 }
 impl std::fmt::Debug for IfaceEvent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IfaceEvent::Icmp => write!(f, "IfaceEvent::Icmp"),
             IfaceEvent::TcpStream(_) => write!(f, "IfaceEvent::TcpStream"),
-            IfaceEvent::TcpSocketReady => write!(f, "IfaceEvent::TcpSocketReady"),
-            IfaceEvent::TcpSocketClosed => write!(f, "IfaceEvent::TcpSocketClosed"),
-            IfaceEvent::DeviceReady => write!(f, "IfaceEvent::DeviceReady"),
         }
     }
 }
@@ -173,13 +168,10 @@ impl futures::Sink<Packet> for StackSplitSink {
 
     fn poll_ready(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        if self.packet_container.is_none() {
-            std::task::Poll::Ready(Ok(()))
-        } else {
-            std::task::Poll::Pending
-        }
+        // Both inbound channels are unbounded, so flushing never waits.
+        self.poll_flush(cx)
     }
 
     fn start_send(
@@ -221,13 +213,12 @@ impl futures::Sink<Packet> for StackSplitSink {
         };
 
         match proto {
-            IpProtocol::Udp => match self.udp_inbound.send(item) {
-                Ok(()) => {}
-                Err(e) => {
+            IpProtocol::Udp => {
+                // The UDP socket is gone for good; drop the packet.
+                if let Err(e) = self.udp_inbound.send(item) {
                     debug!("Failed to send UDP packet: {e}");
-                    self.packet_container = Some((e.0, proto));
                 }
-            },
+            }
             IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6 => {
                 self.tcp_inbound.send(item).map_err(|e| {
                     debug!("Failed to send TCP packet: {e}");

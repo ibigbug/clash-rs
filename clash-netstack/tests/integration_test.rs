@@ -1,4 +1,4 @@
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use watfaq_netstack::{NetStack, Packet};
 
 mod common;
@@ -390,6 +390,45 @@ async fn test_new_connection_during_active_transfer() {
     assert_eq!(relay1_res.unwrap(), CONN1_BYTES, "relay1 bytes mismatch");
     assert_eq!(client1_res.unwrap(), CONN1_BYTES, "client1 bytes mismatch");
     client2_res.unwrap(); // panics if client2 saw RST or timed out
+}
+
+/// Accept must end, not hang, once the stack's inbound side is dropped.
+#[tokio::test]
+async fn test_listener_ends_when_stack_drops() {
+    init();
+
+    let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
+    let (stack_sink, _stack_stream) = stack.split();
+
+    let accept = tokio::spawn(async move { tcp_listener.next().await.is_none() });
+    tokio::task::yield_now().await;
+    drop(stack_sink);
+
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), accept)
+        .await
+        .expect("accept hung after the stack exited")
+        .unwrap();
+    assert!(ended, "listener should report end-of-stream");
+}
+
+/// A sink with a packet still buffered becomes ready again by flushing it.
+#[tokio::test]
+async fn test_sink_poll_ready_flushes_pending_packet() {
+    init();
+
+    let (stack, _tcp_listener, _udp_socket) = NetStack::new();
+    let (mut stack_sink, _stack_stream) = stack.split();
+
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    std::pin::Pin::new(&mut stack_sink)
+        .start_send(Packet::new(build_tcp_syn_packet()))
+        .unwrap();
+    assert!(
+        std::pin::Pin::new(&mut stack_sink)
+            .poll_ready(&mut cx)
+            .is_ready()
+    );
 }
 
 #[tokio::test]
