@@ -192,3 +192,47 @@ impl PacketIo for TunnelUdpIo {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn rejected_reply_does_not_block_later_replies() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let target: SocksAddr = "1.2.3.4:53".parse::<SocketAddr>().unwrap().into();
+        let mut session =
+            PacketDatagram::new(TunnelUdpIo::new(listener, target.clone()));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        client.send_to(b"req", listen_addr).await.unwrap();
+        let req = tokio::time::timeout(Duration::from_secs(2), session.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.data, b"req");
+        assert_eq!(req.src_addr, SocksAddr::Ip(client_addr));
+        assert_eq!(req.dst_addr, target);
+
+        let bad = UdpPacket::new(
+            b"bad".to_vec(),
+            target.clone(),
+            SocksAddr::Domain("example.com".into(), 53),
+        );
+        assert!(session.send(bad).await.is_err());
+        let good = UdpPacket::new(b"resp".to_vec(), target, client_addr.into());
+        session.send(good).await.unwrap();
+
+        let mut buf = [0u8; 16];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buf[..n], b"resp");
+    }
+}

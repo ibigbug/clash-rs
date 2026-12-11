@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures::{Sink, Stream};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::datagram::UdpPacket;
 
@@ -30,27 +30,28 @@ pub(crate) trait PacketIo: Unpin {
         pkt: &mut Self::Outgoing,
     ) -> Poll<io::Result<()>>;
 
-    /// Receive one packet. Errors that only concern one packet should use a
-    /// kind [`is_fatal_recv_error`] skips, e.g. `InvalidData` for bad input.
+    /// Receive one packet. An empty socket must register the waker and
+    /// return `Pending`, never `Ready(Err(WouldBlock))`.
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>>;
+
+    /// A permanent send error, once this socket can never send again.
+    fn check_open(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-/// Whether a receive error means the socket is unusable. Per-packet errors
-/// (an ICMP unreachable surfacing as a reset, a packet that fails to decode)
-/// are skipped so one bad packet can't end the session.
+/// Skipped receive errors per `poll_next` before yielding to the executor.
+const MAX_SKIPS_PER_POLL: usize = 32;
+
+/// Whether a receive error means the transport is gone. Anything else (an
+/// ICMP error surfacing as a reset, a packet that fails to decode) is
+/// treated as per-packet and skipped.
 pub(crate) fn is_fatal_recv_error(e: &io::Error) -> bool {
-    !matches!(
+    matches!(
         e.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::NetworkDown
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::InvalidData
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
     )
 }
 
@@ -102,7 +103,9 @@ impl<P: PacketIo> Sink<UdpPacket> for PacketDatagram<P> {
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
         let this = self.get_mut();
-        debug_assert!(this.slot.is_none(), "start_send without poll_ready");
+        if this.slot.is_some() {
+            return Err(io::Error::other("start_send without poll_ready"));
+        }
         this.slot = Some(this.io.prepare(item)?);
         Ok(())
     }
@@ -113,7 +116,7 @@ impl<P: PacketIo> Sink<UdpPacket> for PacketDatagram<P> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let Some(pkt) = this.slot.as_mut() else {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(this.io.check_open());
         };
         let res = ready!(this.io.poll_send(cx, pkt));
         this.slot = None;
@@ -139,17 +142,19 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<UdpPacket>> {
         let this = self.get_mut();
-        loop {
+        for _ in 0..MAX_SKIPS_PER_POLL {
             match ready!(this.io.poll_recv(cx)) {
                 Ok(pkt) => return Poll::Ready(Some(pkt)),
                 Err(e) if is_fatal_recv_error(&e) => {
-                    debug!("udp receive failed, closing: {e}");
+                    warn!("udp receive failed, closing: {e}");
                     return Poll::Ready(None);
                 }
                 // Poll again so an empty socket registers the waker.
                 Err(e) => debug!("skipping udp packet after receive error: {e}"),
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -181,6 +186,9 @@ mod tests {
         type Outgoing = Vec<u8>;
 
         fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Vec<u8>> {
+            if pkt.data == b"reject" {
+                return Err(io::Error::other("rejected"));
+            }
             Ok(pkt.data)
         }
 
@@ -293,5 +301,52 @@ mod tests {
         assert!(d.poll_next_unpin(&mut cx).is_pending());
         d.io.recv_waker.take().expect("waker registered").wake();
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_packet_leaves_slot_empty() {
+        let mut d = PacketDatagram::new(MockIo::default());
+
+        assert!(d.send(pkt(b"reject")).await.is_err());
+        d.send(pkt(b"good")).await.unwrap();
+
+        assert_eq!(d.io.sent, vec![b"good".to_vec()]);
+    }
+
+    #[test]
+    fn start_send_on_busy_slot_is_refused() {
+        let mut io = MockIo::default();
+        io.send_results.push_back(Poll::Pending);
+        let mut d = PacketDatagram::new(io);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        d.start_send_unpin(pkt(b"first")).unwrap();
+        assert!(d.poll_flush_unpin(&mut cx).is_pending());
+        assert!(d.start_send_unpin(pkt(b"second")).is_err());
+        assert!(matches!(d.poll_flush_unpin(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(d.io.sent, vec![b"first".to_vec()]);
+    }
+
+    #[test]
+    fn error_flood_yields_instead_of_spinning() {
+        let mut io = MockIo::default();
+        for _ in 0..MAX_SKIPS_PER_POLL + 1 {
+            io.recv
+                .push_back(Poll::Ready(Err(io::Error::other("transient"))));
+        }
+        io.recv.push_back(Poll::Ready(Ok(pkt(b"ok"))));
+        let mut d = PacketDatagram::new(io);
+        let count = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(d.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(count.0.load(Ordering::SeqCst), 1, "woken to poll again");
+        assert!(d.io.recv_waker.is_none());
+        match d.poll_next_unpin(&mut cx) {
+            Poll::Ready(Some(p)) => assert_eq!(p.data, b"ok"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

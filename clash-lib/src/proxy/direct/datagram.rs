@@ -40,6 +40,14 @@ pub(crate) enum DirectOutgoing {
     },
 }
 
+impl Drop for DirectOutgoing {
+    fn drop(&mut self) {
+        if let Self::Resolving { task, .. } = self {
+            task.abort();
+        }
+    }
+}
+
 /// Plain UDP socket for the DIRECT outbound.
 pub(crate) struct DirectUdpIo {
     socket: UdpSocket,

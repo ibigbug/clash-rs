@@ -279,6 +279,46 @@ mod tests {
         assert_eq!(addr, Address::SocketAddress(target));
     }
 
+    /// Undecryptable input from anyone must not end the shared listener.
+    #[tokio::test]
+    async fn invalid_packet_is_skipped() {
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_udp.local_addr().unwrap();
+        let cfg =
+            ServerConfig::new(server_addr, "password", CipherKind::AES_256_GCM)
+                .unwrap();
+        let server = ProxySocket::from_socket(
+            UdpSocketType::Server,
+            Context::new_shared(ServerType::Server),
+            &cfg,
+            shadowsocks::net::UdpSocket::from(server_udp),
+        );
+        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(server));
+
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp.send_to(&[0u8; 64], server_addr).await.unwrap();
+        let client = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            Context::new_shared(ServerType::Local),
+            &cfg,
+            shadowsocks::net::UdpSocket::from(client_udp),
+        );
+        client
+            .send_to(
+                server_addr,
+                &Address::SocketAddress("1.2.3.4:53".parse().unwrap()),
+                b"ping",
+            )
+            .await
+            .unwrap();
+
+        let req = tokio::time::timeout(Duration::from_secs(5), inbound.next())
+            .await
+            .unwrap()
+            .expect("stream must survive the invalid packet");
+        assert_eq!(req.data, b"ping");
+    }
+
     #[tokio::test]
     async fn idle_clients_are_evicted() {
         let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

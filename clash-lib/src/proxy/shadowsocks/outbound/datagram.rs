@@ -72,9 +72,6 @@ where
         cx: &mut Context<'_>,
         (addr, data): &mut Self::Outgoing,
     ) -> Poll<io::Result<()>> {
-        if self.exhausted {
-            return Poll::Ready(Err(packet_id_closed()));
-        }
         let res = ready!(self.inner.poll_send_to_with_ctrl(
             self.remote_addr,
             addr,
@@ -95,6 +92,14 @@ where
             n, self.remote_addr, addr
         );
         Poll::Ready(check_sent(n, data.len()))
+    }
+
+    fn check_open(&self) -> io::Result<()> {
+        if self.exhausted {
+            Err(packet_id_closed())
+        } else {
+            Ok(())
+        }
     }
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
@@ -399,6 +404,10 @@ mod tests {
         assert!(crate::proxy::datagram::is_sink_closed(&err));
         // Later sends fail before anything is encrypted or sent.
         let err = datagram.send(pkt()).await.unwrap_err();
+        assert!(crate::proxy::datagram::is_sink_closed(&err));
+        let err = futures::future::poll_fn(|cx| datagram.poll_ready_unpin(cx))
+            .await
+            .unwrap_err();
         assert!(crate::proxy::datagram::is_sink_closed(&err));
         assert_eq!(datagram.io.ss_control.packet_id, u64::MAX);
         assert_eq!(sent.lock().unwrap().len(), 1);
