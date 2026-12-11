@@ -340,7 +340,10 @@ impl ClashMcp {
         self.components.read().unwrap().clone()
     }
 
-    #[tool(description = "Version, run mode, traffic totals and connection count.")]
+    #[tool(
+        description = "Version, run mode, traffic totals and connection count.",
+        annotations(read_only_hint = true)
+    )]
     async fn get_status(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
         let snap = to_json(&c.statistics_manager.snapshot().await)?;
@@ -359,7 +362,8 @@ impl ClashMcp {
 
     #[tool(
         description = "List proxy groups with their current selection, or the \
-                       members of one group."
+                       members of one group.",
+        annotations(read_only_hint = true)
     )]
     async fn list_proxies(
         &self,
@@ -412,7 +416,10 @@ impl ClashMcp {
         ok(json!({ "groups": groups }))
     }
 
-    #[tool(description = "Measure latency through a proxy or group.")]
+    #[tool(
+        description = "Measure latency through a proxy or group.",
+        annotations(read_only_hint = true)
+    )]
     async fn test_delay(
         &self,
         Parameters(args): Parameters<DelayArgs>,
@@ -442,7 +449,10 @@ impl ClashMcp {
         }
     }
 
-    #[tool(description = "List routing rules in match order.")]
+    #[tool(
+        description = "List routing rules in match order.",
+        annotations(read_only_hint = true)
+    )]
     async fn list_rules(
         &self,
         Parameters(args): Parameters<ListRulesArgs>,
@@ -465,9 +475,12 @@ impl ClashMcp {
         ok(json!({ "total": rules.len(), "rules": page }))
     }
 
-    #[tool(description = "Explain how a destination would be routed: the run \
-                          mode, matching rule, target and the proxy chain each \
-                          group currently selects. Opens no connection.")]
+    #[tool(
+        description = "Explain how a destination would be routed: the run mode, \
+                       matching rule, target and the proxy chain each group \
+                       currently selects. Opens no connection.",
+        annotations(read_only_hint = true)
+    )]
     async fn explain_route(
         &self,
         Parameters(args): Parameters<ExplainRouteArgs>,
@@ -540,7 +553,10 @@ impl ClashMcp {
         }))
     }
 
-    #[tool(description = "List active connections with their rule and proxy chain.")]
+    #[tool(
+        description = "List active connections with their rule and proxy chain.",
+        annotations(read_only_hint = true)
+    )]
     async fn list_connections(
         &self,
         Parameters(args): Parameters<ListConnectionsArgs>,
@@ -562,7 +578,10 @@ impl ClashMcp {
         ok(json!({ "total": total, "connections": picked }))
     }
 
-    #[tool(description = "Resolve a domain with the ClashRS DNS resolver.")]
+    #[tool(
+        description = "Resolve a domain with the ClashRS DNS resolver.",
+        annotations(read_only_hint = true)
+    )]
     async fn dns_query(
         &self,
         Parameters(args): Parameters<DnsQueryArgs>,
@@ -589,7 +608,10 @@ impl ClashMcp {
         }
     }
 
-    #[tool(description = "Select a member of a selector group. Needs clash:write.")]
+    #[tool(
+        description = "Select a member of a selector group. Needs clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
     async fn select_proxy(
         &self,
         Parameters(args): Parameters<SelectProxyArgs>,
@@ -611,7 +633,8 @@ impl ClashMcp {
     }
 
     #[tool(
-        description = "Set the run mode: rule, global or direct. Needs clash:write."
+        description = "Set the run mode: rule, global or direct. Needs clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn set_mode(
         &self,
@@ -625,8 +648,11 @@ impl ClashMcp {
         ok(json!({ "mode": mode.to_string() }))
     }
 
-    #[tool(description = "Close one connection by id, or all connections. Needs \
-                          clash:write.")]
+    #[tool(
+        description = "Close one connection by id, or all connections. Needs \
+                       clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
     async fn close_connections(
         &self,
         Parameters(args): Parameters<CloseConnectionsArgs>,
@@ -647,8 +673,11 @@ impl ClashMcp {
         }
     }
 
-    #[tool(description = "Clear the DNS cache, and optionally the fake-ip pool. \
-                          Needs clash:write.")]
+    #[tool(
+        description = "Clear the DNS cache, and optionally the fake-ip pool. Needs \
+                       clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
     async fn flush_dns_cache(
         &self,
         Parameters(args): Parameters<FlushDnsArgs>,
@@ -664,15 +693,19 @@ impl ClashMcp {
         ok(json!({ "dnsCache": "cleared", "fakeIp": fakeip }))
     }
 
-    #[tool(description = "Current general settings: ports, mode, log level, \
-                          allow-lan, ipv6 and more.")]
+    #[tool(
+        description = "Current general settings: ports, mode, log level, \
+                       allow-lan, ipv6 and more.",
+        annotations(read_only_hint = true)
+    )]
     async fn get_config(&self) -> Result<CallToolResult, ErrorData> {
         self.call_api(http::Method::GET, "/configs", None).await
     }
 
     #[tool(
         description = "Change general settings at runtime (not written to the \
-                       config file). Needs clash:write."
+                       config file). Needs clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn update_config(
         &self,
@@ -704,8 +737,11 @@ impl ClashMcp {
             .await
     }
 
-    #[tool(description = "Reload the config from a file or YAML text. Drops \
-                          runtime changes. Needs clash:admin.")]
+    #[tool(
+        description = "Reload the config from a file or YAML text. Drops runtime \
+                       changes. Needs clash:admin.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn reload_config(
         &self,
         Parameters(a): Parameters<ReloadConfigArgs>,
@@ -722,7 +758,10 @@ impl ClashMcp {
         .await
     }
 
-    #[tool(description = "Restart the ClashRS process. Needs clash:admin.")]
+    #[tool(
+        description = "Restart the ClashRS process. Needs clash:admin.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn restart(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -731,8 +770,11 @@ impl ClashMcp {
         self.call_api(http::Method::POST, "/restart", None).await
     }
 
-    #[tool(description = "Download fresh GeoIP/GeoSite/ASN databases. Needs \
-                          clash:admin.")]
+    #[tool(
+        description = "Download fresh GeoIP/GeoSite/ASN databases. Needs \
+                       clash:admin.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn update_geo_databases(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -744,7 +786,8 @@ impl ClashMcp {
 
     #[tool(
         description = "List proxy providers (subscriptions) with their update time \
-                       and proxy count."
+                       and proxy count.",
+        annotations(read_only_hint = true)
     )]
     async fn list_proxy_providers(&self) -> Result<CallToolResult, ErrorData> {
         let res = self
@@ -771,8 +814,11 @@ impl ClashMcp {
         ok(json!({ "providers": providers }))
     }
 
-    #[tool(description = "Fetch a proxy provider (subscription) again. Needs \
-                          clash:write.")]
+    #[tool(
+        description = "Fetch a proxy provider (subscription) again. Needs \
+                       clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
     async fn update_proxy_provider(
         &self,
         Parameters(a): Parameters<NameArgs>,
@@ -783,7 +829,10 @@ impl ClashMcp {
         self.call_api(http::Method::PUT, &uri, None).await
     }
 
-    #[tool(description = "Health-check every proxy of a proxy provider.")]
+    #[tool(
+        description = "Health-check every proxy of a proxy provider.",
+        annotations(read_only_hint = true)
+    )]
     async fn healthcheck_proxy_provider(
         &self,
         Parameters(a): Parameters<NameArgs>,
@@ -794,14 +843,18 @@ impl ClashMcp {
 
     #[tool(
         description = "List rule providers with their behavior, rule count and \
-                       update time."
+                       update time.",
+        annotations(read_only_hint = true)
     )]
     async fn list_rule_providers(&self) -> Result<CallToolResult, ErrorData> {
         self.call_api(http::Method::GET, "/providers/rules", None)
             .await
     }
 
-    #[tool(description = "Fetch a rule provider again. Needs clash:write.")]
+    #[tool(
+        description = "Fetch a rule provider again. Needs clash:write.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
     async fn update_rule_provider(
         &self,
         Parameters(a): Parameters<NameArgs>,
@@ -812,7 +865,10 @@ impl ClashMcp {
         self.call_api(http::Method::PUT, &uri, None).await
     }
 
-    #[tool(description = "Check whether a domain or IP is in a rule provider.")]
+    #[tool(
+        description = "Check whether a domain or IP is in a rule provider.",
+        annotations(read_only_hint = true)
+    )]
     async fn match_rule_provider(
         &self,
         Parameters(a): Parameters<RuleProviderMatchArgs>,
@@ -830,8 +886,11 @@ impl ClashMcp {
         self.call_api(http::Method::GET, &uri, None).await
     }
 
-    #[tool(description = "Measure latency of every member of a group, to pick a \
-                          good node.")]
+    #[tool(
+        description = "Measure latency of every member of a group, to pick a good \
+                       node.",
+        annotations(read_only_hint = true)
+    )]
     async fn test_group_members(
         &self,
         Parameters(a): Parameters<GroupMembersArgs>,
@@ -865,7 +924,8 @@ impl ClashMcp {
 
     #[tool(
         description = "Top destinations by traffic, aggregated from active and \
-                       recently closed connections."
+                       recently closed connections.",
+        annotations(read_only_hint = true)
     )]
     async fn get_flows(
         &self,
@@ -879,7 +939,10 @@ impl ClashMcp {
         self.call_api(http::Method::GET, &uri, None).await
     }
 
-    #[tool(description = "Recent log lines kept in memory (up to 1000).")]
+    #[tool(
+        description = "Recent log lines kept in memory (up to 1000).",
+        annotations(read_only_hint = true)
+    )]
     async fn get_recent_logs(
         &self,
         Parameters(a): Parameters<LogsArgs>,
@@ -900,8 +963,11 @@ impl ClashMcp {
         ok(json!({ "lines": to_json(&lines)? }))
     }
 
-    #[tool(description = "Recent failed outbound connects: destination, the \
-                          outbound and rule used, and the error.")]
+    #[tool(
+        description = "Recent failed outbound connects: destination, the outbound \
+                       and rule used, and the error.",
+        annotations(read_only_hint = true)
+    )]
     async fn list_connection_failures(
         &self,
         Parameters(a): Parameters<FailuresArgs>,
@@ -920,12 +986,14 @@ impl ClashMcp {
         ok(json!({ "total": total, "failures": to_json(&recent)? }))
     }
 
-    #[tool(description = "Suggest routing rules from recent failures: \
-                          destinations that fail or get no response through their \
-                          current outbound. Returns rule lines to add above the \
-                          rule that matched them. With verify, opens one test \
-                          connection through DIRECT and the target. Changes \
-                          nothing.")]
+    #[tool(
+        description = "Suggest routing rules from recent failures: destinations \
+                       that fail or get no response through their current \
+                       outbound. Returns rule lines to add above the rule that \
+                       matched them. With verify, opens one test connection \
+                       through DIRECT and the target. Changes nothing.",
+        annotations(read_only_hint = true)
+    )]
     async fn suggest_rules(
         &self,
         Parameters(a): Parameters<SuggestRulesArgs>,

@@ -10,6 +10,7 @@ import { flows } from './flows';
 import { rules } from './rules';
 import { logs } from './logs';
 import { dns } from './dns';
+import { chat } from './chat';
 
 const catalog = {
   common,
@@ -23,6 +24,7 @@ const catalog = {
   rules,
   logs,
   dns,
+  chat,
 };
 
 type Catalog = typeof catalog;
