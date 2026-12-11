@@ -3,12 +3,15 @@ import { useQuery } from '@tanstack/react-query';
 import Anthropic from '@anthropic-ai/sdk';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ArrowUp, Check, ChevronRight, KeyRound, Plus, Sparkles, Square, Wrench, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronRight, Plus, Settings2, Sparkles, Square, Wrench, X } from 'lucide-react';
 import { listTools, McpError } from '../lib/mcp';
 import {
-  MODELS, getAnthropicKey, getChatModel, runTurn, setAnthropicKey, setChatModel,
-  withUserText, type ChatMessage, type ModelId,
-} from '../lib/chat';
+  ANTHROPIC_MODELS, ProviderError, getChatConfig, isReady, setChatConfig,
+  type ChatConfig, type ChatHooks, type Provider, type TurnEnd,
+} from '../lib/chat/common';
+import { runAnthropicTurn, withUserText, type AnthropicMessage } from '../lib/chat/anthropic';
+import { runOpenAITurn, type OpenAIMessage } from '../lib/chat/openai';
+import { ChatSettings } from '../components/ChatSettings';
 import { getApiUrl, getSecret } from '../lib/settings';
 import { useI18n, type MessageKey } from '../i18n';
 
@@ -20,7 +23,17 @@ type Item =
   | { kind: 'notice'; text: string; error?: boolean };
 
 // Survives navigating to other pages.
-const session: { history: ChatMessage[]; items: Item[] } = { history: [], items: [] };
+const session: { provider: Provider; anthropic: AnthropicMessage[]; openai: OpenAIMessage[]; items: Item[] } = {
+  provider: getChatConfig().provider,
+  anthropic: [],
+  openai: [],
+  items: [],
+};
+
+function modelLabel(config: ChatConfig): string {
+  const model = config[config.provider].model;
+  return ANTHROPIC_MODELS.find((m) => m.id === model)?.label ?? model;
+}
 
 const TOOL_STATE: Record<ToolState, { label: MessageKey; color: string }> = {
   pending: { label: 'chat.needsApproval', color: '#ff9500' },
@@ -92,11 +105,9 @@ export function Chat() {
   const [items, setItemsState] = useState<Item[]>(session.items);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [apiKey, setApiKey] = useState(getAnthropicKey);
-  const [keyDraft, setKeyDraft] = useState('');
-  const [keyError, setKeyError] = useState(false);
-  const [editingKey, setEditingKey] = useState(() => !getAnthropicKey());
-  const [model, setModel] = useState<ModelId>(getChatModel);
+  const [config, setConfig] = useState(getChatConfig);
+  const [editing, setEditing] = useState(() => !isReady(getChatConfig()));
+  const configured = isReady(config);
   const abortRef = useRef<AbortController | null>(null);
   const approvals = useRef(new Map<string, (ok: boolean) => void>());
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -131,21 +142,13 @@ export function Chat() {
 
   async function send(text: string) {
     text = text.trim();
-    if (!text || busy || !apiKey || !tools.data) return;
+    if (!text || busy || !configured || !tools.data) return;
     setInput('');
     setBusy(true);
     const abort = new AbortController();
     abortRef.current = abort;
-    session.history = withUserText(session.history, text);
     setItems((prev) => [...prev, { kind: 'user', text }]);
-    try {
-      const end = await runTurn({
-        apiKey,
-        model,
-        history: session.history,
-        tools: tools.data,
-        signal: abort.signal,
-        hooks: {
+    const hooks: ChatHooks = {
           onText: (delta) => {
             setItems((prev) => {
               const last = prev[prev.length - 1];
@@ -166,18 +169,31 @@ export function Chat() {
               });
             }),
           onToolDone: (id, output, state) => patchTool(id, { output, state }),
-        },
-      });
+    };
+    const common = { tools: tools.data, signal: abort.signal, hooks };
+    try {
+      let end: TurnEnd;
+      if (config.provider === 'anthropic') {
+        session.anthropic = withUserText(session.anthropic, text);
+        end = await runAnthropicTurn({ ...common, config: config.anthropic, history: session.anthropic });
+      } else {
+        session.openai.push({ role: 'user', content: text });
+        end = await runOpenAITurn({ ...common, config: config.openai, history: session.openai });
+      }
       if (end === 'refusal') setItems((prev) => [...prev, { kind: 'notice', text: t('chat.refusal') }]);
       if (end === 'aborted') setItems((prev) => [...prev, { kind: 'notice', text: t('chat.stopped') }]);
     } catch (err) {
-      const text = err instanceof Anthropic.AuthenticationError
+      const status = err instanceof Anthropic.APIError || err instanceof ProviderError ? err.status : undefined;
+      const authFailed = status === 401 || status === 403;
+      const text = authFailed
         ? t('chat.errorAuth')
-        : err instanceof Anthropic.RateLimitError
+        : status === 429
           ? t('chat.errorRate')
-          : t('chat.errorOther', { error: err instanceof Error ? err.message : String(err) });
+          : err instanceof TypeError && config.provider === 'openai'
+            ? t('chat.errorNetwork', { error: err.message })
+            : t('chat.errorOther', { error: err instanceof Error ? err.message : String(err) });
       setItems((prev) => [...prev, { kind: 'notice', text, error: true }]);
-      if (err instanceof Anthropic.AuthenticationError) setEditingKey(true);
+      if (authFailed) setEditing(true);
     } finally {
       abortRef.current = null;
       setBusy(false);
@@ -186,22 +202,20 @@ export function Chat() {
 
   function newChat() {
     stop();
-    session.history = [];
+    session.anthropic = [];
+    session.openai = [];
     setItems(() => []);
   }
 
-  function saveKey() {
-    const key = keyDraft.trim();
-    if (!key) return;
-    if (!key.startsWith('sk-ant-')) {
-      setKeyError(true);
-      return;
+  function saveConfig(next: ChatConfig) {
+    setChatConfig(next);
+    setConfig(next);
+    setEditing(false);
+    // Each provider keeps its own message format; start over when it changes.
+    if (next.provider !== session.provider) {
+      session.provider = next.provider;
+      newChat();
     }
-    setKeyError(false);
-    setAnthropicKey(key);
-    setApiKey(key);
-    setKeyDraft('');
-    setEditingKey(false);
   }
 
   const toolError = tools.error instanceof McpError
@@ -213,7 +227,7 @@ export function Chat() {
     : tools.error
       ? t('chat.mcpUnreachable', { error: tools.error.message })
       : null;
-  const ready = !!apiKey && !!tools.data && !busy;
+  const ready = configured && !!tools.data && !busy;
   const examples: MessageKey[] = ['chat.example1', 'chat.example2', 'chat.example3'];
 
   return (
@@ -228,18 +242,18 @@ export function Chat() {
           </div>
         </div>
         <div className="ml-auto flex items-center gap-2">
-          <select
-            value={model}
-            onChange={(e) => { const m = e.target.value as ModelId; setModel(m); setChatModel(m); }}
-            aria-label={t('chat.model')}
-            className="liquid-glass-card rounded-lg px-2 py-1.5 text-[13px]"
-            style={{ color: 'var(--color-text-primary)', border: 'none' }}
+          <button
+            onClick={() => setEditing(!editing)}
+            title={t('chat.settings')}
+            className="liquid-glass-card rounded-lg px-3 py-1.5 flex items-center gap-1.5 text-[13px] font-medium max-w-[260px]"
+            style={{ color: 'var(--color-text-primary)' }}
           >
-            {MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-          </select>
-          <button onClick={() => setEditingKey(!editingKey)} title={t('chat.apiKey')} aria-label={t('chat.apiKey')}
-            className="liquid-glass-card rounded-lg p-2" style={{ color: 'var(--color-text-secondary)' }}>
-            <KeyRound size={15} />
+            <Settings2 size={14} style={{ flexShrink: 0 }} />
+            <span className="truncate">
+              {configured
+                ? `${config.provider === 'anthropic' ? 'Anthropic' : t('chat.openaiCompatible')} · ${modelLabel(config)}`
+                : t('chat.settings')}
+            </span>
           </button>
           <button onClick={newChat} className="liquid-glass-card rounded-lg px-3 py-1.5 flex items-center gap-1 text-[13px] font-medium" style={{ color: 'var(--color-text-primary)' }}>
             <Plus size={14} /> {t('chat.clear')}
@@ -247,29 +261,7 @@ export function Chat() {
         </div>
       </div>
 
-      {editingKey && (
-        <div className="liquid-glass-card rounded-xl px-4 py-3 space-y-2">
-          <div className="flex items-center gap-3">
-            <span className="text-[15px] flex-shrink-0" style={{ color: 'var(--color-text-primary)' }}>{t('chat.apiKey')}</span>
-            <input
-              type="password"
-              value={keyDraft}
-              onChange={(e) => { setKeyDraft(e.target.value); setKeyError(false); }}
-              onKeyDown={(e) => e.key === 'Enter' && saveKey()}
-              placeholder={apiKey ? '••••••••' : 'sk-ant-…'}
-              autoComplete="off"
-              className="flex-1 bg-transparent outline-none text-[15px] text-right"
-              style={{ color: 'var(--color-text-primary)', border: 'none' }}
-            />
-            <button onClick={saveKey} className="px-3 py-1.5 rounded-lg text-[13px] font-semibold text-white" style={{ background: '#0071e3' }}>
-              {t('chat.save')}
-            </button>
-          </div>
-          <div className="text-[12px]" style={{ color: keyError ? '#ff3b30' : 'var(--color-text-secondary)' }}>
-            {keyError ? t('chat.apiKeyInvalid') : t('chat.apiKeyHint')}
-          </div>
-        </div>
-      )}
+      {editing && <ChatSettings config={config} onSave={saveConfig} />}
 
       {toolError && (
         <div className="rounded-xl px-4 py-3 text-[13px]" style={{ background: 'rgba(255,59,48,0.08)', color: '#ff3b30' }}>{toolError}</div>
@@ -281,7 +273,7 @@ export function Chat() {
           <div className="h-full flex flex-col items-center justify-center gap-4">
             <Sparkles size={28} style={{ color: '#0071e3' }} />
             <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-              {apiKey ? '' : t('chat.needKey')}
+              {configured ? '' : t('chat.needKey')}
             </div>
             <div className="flex flex-wrap gap-2 justify-center max-w-2xl">
               {examples.map((key) => (
@@ -340,7 +332,7 @@ export function Chat() {
             }
           }}
           rows={1}
-          placeholder={apiKey ? t('chat.placeholder') : t('chat.needKey')}
+          placeholder={configured ? t('chat.placeholder') : t('chat.needKey')}
           className="flex-1 resize-none bg-transparent outline-none text-[14px] py-1.5 max-h-40"
           style={{ color: 'var(--color-text-primary)', border: 'none' }}
         />

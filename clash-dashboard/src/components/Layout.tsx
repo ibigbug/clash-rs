@@ -18,7 +18,6 @@ const navItems: { to: string; label: MessageKey; icon: typeof LayoutDashboard; e
   { to: '/rules', label: 'layout.navRules', icon: Filter },
   { to: '/dns', label: 'layout.navDns', icon: Server },
   { to: '/logs', label: 'layout.navLogs', icon: Terminal },
-  { to: '/chat', label: 'layout.navChat', icon: Sparkles },
   { to: '/settings', label: 'layout.navSettings', icon: SlidersHorizontal },
 ];
 
@@ -71,6 +70,18 @@ export function Layout() {
               );
             })}
           </nav>
+
+          <NavLink
+            to="/chat"
+            aria-label={t('layout.navChat')}
+            title={t('layout.navChat')}
+            className={({ isActive }) =>
+              `assistant-pill flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[13px] font-semibold whitespace-nowrap flex-shrink-0 text-white ${isActive ? 'is-active' : ''}`
+            }
+          >
+            <Sparkles size={14} />
+            <span>{t('layout.navChat')}</span>
+          </NavLink>
 
           <LanguageToggle />
           <ThemeToggle />
