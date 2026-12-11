@@ -131,6 +131,10 @@ mod imp {
                     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
                 })?;
                 match message.payload {
+                    // A dump can also end with an error code here.
+                    NetlinkPayload::Done(done) if done.code < 0 => {
+                        return Err(io::Error::from_raw_os_error(-done.code));
+                    }
                     NetlinkPayload::Done(_) => return Ok(out),
                     NetlinkPayload::Error(e) => return Err(e.to_io()),
                     NetlinkPayload::InnerMessage(inner) => out.push(inner),

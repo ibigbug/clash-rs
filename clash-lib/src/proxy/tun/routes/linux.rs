@@ -179,43 +179,39 @@ fn change_policy(
         &[false]
     };
 
+    // Each kind for both families, as `ip` was run: the default routes
+    // exist before any rule leads to them.
     let mut entries = Vec::new();
-    for &v6 in families {
-        if let Some(device) = device {
-            entries.push(PolicyEntry::route_of(v6, None, device.index, table));
-        }
-        if let Some(mark) = mark {
-            entries.push(PolicyEntry::rule(
-                v6,
-                table,
-                &format!("not fwmark {mark:#x}"),
-                |r| {
-                    r.header.flags |= RuleFlags::Invert;
-                    r.attributes.push(RuleAttribute::FwMark(mark));
-                },
-            ));
-        }
-        entries.push(PolicyEntry::rule(
-            v6,
-            MAIN_TABLE,
-            "suppress_prefixlength 0",
-            |r| r.attributes.push(RuleAttribute::SuppressPrefixLen(0)),
-        ));
-        // Only override the main table for port-53 traffic we can intercept.
-        if matches!(cfg.dns_interception, TunDnsHijack::Udp53) {
-            entries.push(PolicyEntry::rule(
-                v6,
-                table,
-                "ipproto udp dport 53",
-                |r| {
-                    r.attributes
-                        .push(RuleAttribute::IpProtocol(IpProtocol::Udp));
-                    dport_53(r);
-                },
-            ));
-        } else if dns_wildcard {
-            entries.push(PolicyEntry::rule(v6, table, "dport 53", dport_53));
-        }
+    let mut add = |entry: &dyn Fn(bool) -> PolicyEntry| {
+        entries.extend(families.iter().map(|&v6| entry(v6)));
+    };
+    if let Some(device) = device {
+        add(&|v6| PolicyEntry::route_of(v6, None, device.index, table));
+    }
+    if let Some(mark) = mark {
+        add(&|v6| {
+            PolicyEntry::rule(v6, table, &format!("not fwmark {mark:#x}"), |r| {
+                r.header.flags |= RuleFlags::Invert;
+                r.attributes.push(RuleAttribute::FwMark(mark));
+            })
+        });
+    }
+    add(&|v6| {
+        PolicyEntry::rule(v6, MAIN_TABLE, "suppress_prefixlength 0", |r| {
+            r.attributes.push(RuleAttribute::SuppressPrefixLen(0))
+        })
+    });
+    // Only override the main table for port-53 traffic we can intercept.
+    if matches!(cfg.dns_interception, TunDnsHijack::Udp53) {
+        add(&|v6| {
+            PolicyEntry::rule(v6, table, "ipproto udp dport 53", |r| {
+                r.attributes
+                    .push(RuleAttribute::IpProtocol(IpProtocol::Udp));
+                dport_53(r);
+            })
+        });
+    } else if dns_wildcard {
+        add(&|v6| PolicyEntry::rule(v6, table, "dport 53", dport_53));
     }
     for ip in &dns_addresses {
         entries.push(PolicyEntry::rule(
@@ -236,14 +232,11 @@ fn change_policy(
         || !dns_addresses.is_empty();
     // Mark 0 would match every unmarked packet.
     if let Some(mark) = mark.filter(|&m| m != 0 && intercepts_dns) {
-        for &v6 in families {
-            entries.push(PolicyEntry::rule(
-                v6,
-                MAIN_TABLE,
-                &format!("fwmark {mark:#x}"),
-                |r| r.attributes.push(RuleAttribute::FwMark(mark)),
-            ));
-        }
+        entries.extend(families.iter().map(|&v6| {
+            PolicyEntry::rule(v6, MAIN_TABLE, &format!("fwmark {mark:#x}"), |r| {
+                r.attributes.push(RuleAttribute::FwMark(mark))
+            })
+        }));
     }
 
     if device.is_some() {
@@ -270,9 +263,14 @@ fn change_policy(
     }
 }
 
-/// Whether `rule` is tagged as ours.
+/// Whether `rule` is a unicast rule tagged as ours. (Multicast routing has
+/// rules of its own families.)
 fn is_ours(rule: &RuleMessage) -> bool {
-    rule.attributes
+    matches!(
+        rule.header.family,
+        AddressFamily::Inet | AddressFamily::Inet6
+    ) && rule
+        .attributes
         .iter()
         .any(|a| *a == RuleAttribute::Protocol(RouteProtocol::from(RULE_PROTOCOL)))
 }
@@ -311,6 +309,9 @@ fn only_tagged_rules_are_ours() {
         unreachable!()
     };
     assert!(is_ours(&ours));
+    let mut multicast = ours.clone();
+    multicast.header.family = AddressFamily::Other(128);
+    assert!(!is_ours(&multicast));
     let mut other = ours;
     other
         .attributes
