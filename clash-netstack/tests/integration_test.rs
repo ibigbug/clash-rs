@@ -1,4 +1,4 @@
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use watfaq_netstack::{NetStack, Packet};
 
 mod common;
@@ -216,19 +216,20 @@ async fn test_speedtest_bulk_download() {
 /// Verifies that a new TCP connection gets a SYN-ACK (not RST) while another
 /// connection is actively bulk-transferring data.
 ///
-/// **Bug B root cause**: `poll_sockets` only drained `notifier_rx` in the
-/// `else` branch, which was skipped whenever `should_poll_now = true`.  During
-/// an active download `poll_delay` ≈ 0 keeps `should_poll_now = true`
-/// permanently, so new `IfaceEvent::TcpStream` events were never consumed
+/// **Bug B root cause**: `poll_sockets` only drained the new-socket channel in
+/// the `else` branch, which was skipped whenever `should_poll_now = true`.
+/// During an active download `poll_delay` ≈ 0 keeps `should_poll_now = true`
+/// permanently, so newly created sockets were never registered
 /// before `iface.poll()` ran.  smoltcp saw the incoming SYN with no matching
 /// socket in the `SocketSet` and replied with RST.
 ///
-/// **Fix**: drain `notifier_rx` with `try_recv()` before every `iface.poll()`
+/// **Fix**: drain `new_socket_rx` with `try_recv()` before every `iface.poll()`
 /// call, regardless of `should_poll_now`.
 ///
-/// **How to observe the failure**: remove the `loop { notifier_rx.try_recv() …
-/// }` block in `poll_sockets` (tcp_listener.rs ~line 327).  The test will then
-/// either panic with "Got RST" or time out at the 5-second SYN-ACK deadline.
+/// **How to observe the failure**: remove the `while let …
+/// new_socket_rx.try_recv()` }` block in `poll_sockets` (tcp_listener.rs ~line
+/// 327).  The test will then either panic with "Got RST" or time out at the
+/// 5-second SYN-ACK deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_new_connection_during_active_transfer() {
     init();
@@ -343,7 +344,7 @@ async fn test_new_connection_during_active_transfer() {
                 if is_rst(pkt.data()) {
                     panic!(
                         "connection 2 received RST — Bug B not fixed (drain \
-                         notifier_rx before iface.poll() is missing)"
+                         new_socket_rx before iface.poll() is missing)"
                     );
                 }
             }
@@ -390,6 +391,111 @@ async fn test_new_connection_during_active_transfer() {
     assert_eq!(relay1_res.unwrap(), CONN1_BYTES, "relay1 bytes mismatch");
     assert_eq!(client1_res.unwrap(), CONN1_BYTES, "client1 bytes mismatch");
     client2_res.unwrap(); // panics if client2 saw RST or timed out
+}
+
+/// Accept must end, not hang, once the stack's inbound side is dropped.
+#[tokio::test]
+async fn test_listener_ends_when_stack_drops() {
+    init();
+
+    let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
+    let (stack_sink, _stack_stream) = stack.split();
+
+    // Park accept first: a listener polled only after the drop always ended.
+    let mut accept = std::pin::pin!(tcp_listener.next());
+    assert!(futures::poll!(accept.as_mut()).is_pending());
+    drop(stack_sink);
+
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), accept)
+        .await
+        .expect("accept hung after the stack exited")
+        .is_none();
+    assert!(ended, "listener should report end-of-stream");
+}
+
+/// A buffered packet is flushed by `poll_ready`, and one for a dropped UDP
+/// socket is discarded instead of wedging the sink.
+#[tokio::test]
+async fn test_sink_poll_ready_flushes_pending_packet() {
+    init();
+
+    let (stack, mut tcp_listener, udp_socket) = NetStack::new();
+    let (mut stack_sink, _stack_stream) = stack.split();
+    drop(udp_socket);
+
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut sink = std::pin::Pin::new(&mut stack_sink);
+
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    sink.as_mut()
+        .start_send(Packet::new(build_udp_packet()))
+        .unwrap();
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+
+    sink.as_mut()
+        .start_send(Packet::new(build_tcp_syn_packet()))
+        .unwrap();
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+
+    let stream =
+        tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
+            .await
+            .expect("SYN flushed by poll_ready never reached the stack");
+    assert!(stream.is_some());
+}
+
+/// `close` flushes a packet buffered by `feed`.
+#[tokio::test]
+async fn test_sink_close_flushes_pending_packet() {
+    init();
+
+    let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
+    let (mut stack_sink, _stack_stream) = stack.split();
+
+    stack_sink
+        .feed(Packet::new(build_tcp_syn_packet()))
+        .await
+        .unwrap();
+    stack_sink.close().await.unwrap();
+
+    let stream =
+        tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
+            .await
+            .expect("SYN flushed by close never reached the stack");
+    assert!(stream.is_some());
+}
+
+/// A stray segment with no socket at all is answered with RST right away
+/// rather than left queued until the next SYN or ICMP packet.
+#[tokio::test]
+async fn test_stray_segment_without_sockets_gets_rst() {
+    init();
+
+    let (stack, _tcp_listener, _udp_socket) = NetStack::new();
+    let (mut stack_sink, mut stack_stream) = stack.split();
+
+    stack_sink
+        .send(Packet::new(build_tcp_ack(1000, 2000, 65535)))
+        .await
+        .unwrap();
+
+    let reply =
+        tokio::time::timeout(std::time::Duration::from_secs(5), stack_stream.next())
+            .await
+            .expect("no RST for a stray segment")
+            .expect("stack stream ended")
+            .expect("error receiving packet");
+    assert!(is_rst(reply.data()), "expected RST");
 }
 
 #[tokio::test]

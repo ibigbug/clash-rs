@@ -99,24 +99,8 @@ pub async fn new_tcp_stream(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
-    let (socket, family) = match endpoint {
-        SocketAddr::V4(_) => (
-            socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::STREAM,
-                None,
-            )?,
-            socket2::Domain::IPV4,
-        ),
-        SocketAddr::V6(_) => (
-            socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::STREAM,
-                None,
-            )?,
-            socket2::Domain::IPV6,
-        ),
-    };
+    let family = socket2::Domain::for_address(endpoint);
+    let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
     debug!("created tcp socket");
 
     if let Some(iface) =
@@ -306,16 +290,6 @@ pub async fn new_tcp_stream_happy_eyeballs(
         .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
-#[instrument(skip(so_mark))]
-pub fn new_std_udp_socket(
-    src: Option<SocketAddr>,
-    iface: Option<&OutboundInterface>,
-    so_mark: Option<SocketMark>,
-    family_hint: Option<std::net::SocketAddr>,
-) -> std::io::Result<std::net::UdpSocket> {
-    new_udp_socket_blocking(src, iface, so_mark, family_hint)
-}
-
 /// Synchronous core of [`new_udp_socket`], for callers that cannot await
 pub fn new_udp_socket_blocking(
     src: Option<SocketAddr>,
@@ -410,7 +384,7 @@ pub async fn new_udp_socket(
     // address or interface.
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<UdpSocket> {
-    let std_socket = new_std_udp_socket(src, iface, so_mark, family_hint)?;
+    let std_socket = new_udp_socket_blocking(src, iface, so_mark, family_hint)?;
     UdpSocket::from_std(std_socket)
 }
 
@@ -433,11 +407,7 @@ pub fn try_create_dualstack_socket(
     addr: SocketAddr,
     tcp_or_udp: socket2::Type,
 ) -> std::io::Result<(socket2::Socket, bool)> {
-    let domain = if addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
+    let domain = socket2::Domain::for_address(addr);
     let mut dualstack = false;
     let socket = socket2::Socket::new(domain, tcp_or_udp, None)?;
     if addr.is_ipv6() && addr.ip().is_unspecified() {
@@ -579,8 +549,8 @@ mod tests {
                         .await??;
                 assert_eq!(&buf[..n], b"ping");
                 assert_eq!(from, peer.local_addr()?);
-                let err =
-                    new_std_udp_socket(Some(local), iface, None, None).unwrap_err();
+                let err = new_udp_socket_blocking(Some(local), iface, None, None)
+                    .unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
             }
         }

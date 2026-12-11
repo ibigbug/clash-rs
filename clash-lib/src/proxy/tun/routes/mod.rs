@@ -9,7 +9,7 @@
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 #[cfg(any(target_os = "freebsd", test))]
-mod freebsd_route_get;
+mod freebsd_route_msg;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -145,6 +145,8 @@ fn add_routes(
     if cfg.route_all {
         return platform::setup_policy_routing(cfg, tun_iface);
     }
+    #[cfg(target_os = "freebsd")]
+    freebsd::check_route_table(cfg)?;
     for r in &distinct(cfg.routes.clone()) {
         add_route(tun_iface, r)?;
     }
@@ -193,9 +195,6 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
         || !cfg.routes.is_empty()
         || (cfg!(windows) && cfg.dns_mode.is_some())
     {
-        #[cfg(target_os = "linux")]
-        linux::check_ip_command_installed()?;
-
         let tun_iface = tun_interface(tun_name)?;
 
         if cfg.route_all {

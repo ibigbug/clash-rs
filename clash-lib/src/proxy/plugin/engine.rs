@@ -701,9 +701,9 @@ impl Instance {
     pub async fn connect_datagram(
         &self,
         dialer: DialerInner,
-    ) -> std::io::Result<crate::proxy::channel_datagram::ChannelDatagram> {
+    ) -> std::io::Result<crate::proxy::datagram::ChannelDatagram> {
         let (datagram, to_app, from_app) =
-            crate::proxy::channel_datagram::ChannelDatagram::channel(256);
+            crate::proxy::datagram::ChannelDatagram::channel(256);
         // The app dropping the datagram closes the connection.
         let (watch, closed) = (to_app.clone(), dialer.closed.clone());
         let open = OpenConn::new(&self.usage);

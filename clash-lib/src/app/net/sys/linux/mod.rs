@@ -7,6 +7,8 @@ mod netlink_msg;
 
 #[cfg(target_os = "linux")]
 pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) use imp::{dump_messages, transact};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -53,14 +55,7 @@ mod imp {
         protocol: socket2::Protocol,
         mark: Option<u32>,
     ) -> io::Result<u32> {
-        let fd = open(0)?;
-        let req = msg::route_request(dst, i32::from(protocol) as u8, mark);
-        // SAFETY: sending a buffer of the given length.
-        let sent =
-            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = request(&msg::route_request(dst, i32::from(protocol) as u8, mark))?;
         let mut buf = [0u8; 4096];
         let n = recv(&fd, &mut buf)?;
         for (typ, payload) in msg::messages(&buf[..n]) {
@@ -69,24 +64,155 @@ mod imp {
                     return msg::output_interface(payload)
                         .ok_or_else(|| io::ErrorKind::NotFound.into());
                 }
-                msg::NLMSG_ERROR => {
-                    let code = i32::from_ne_bytes(
-                        payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
-                    );
-                    return Err(io::Error::from_raw_os_error(-code));
-                }
+                msg::NLMSG_ERROR => return Err(nlmsg_error(payload)),
                 _ => {}
             }
         }
         Err(io::ErrorKind::InvalidData.into())
     }
 
-    fn open(groups: u32) -> io::Result<OwnedFd> {
+    #[cfg(feature = "tun")]
+    fn encode(
+        message: netlink_packet_route::RouteNetlinkMessage,
+        flags: u16,
+    ) -> Vec<u8> {
+        let mut message = netlink_packet_core::NetlinkMessage::from(message);
+        message.header.flags = netlink_packet_core::NLM_F_REQUEST | flags;
+        message.header.sequence_number = 1;
+        message.finalize();
+        let mut buf = vec![0; message.buffer_len()];
+        message.serialize(&mut buf);
+        buf
+    }
+
+    /// Sends `message` with `flags` and waits for the kernel to acknowledge
+    /// it.
+    #[cfg(feature = "tun")]
+    pub(crate) fn transact(
+        message: netlink_packet_route::RouteNetlinkMessage,
+        flags: u16,
+    ) -> io::Result<()> {
+        let fd = request(&encode(message, netlink_packet_core::NLM_F_ACK | flags))?;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = recv(&fd, &mut buf)?;
+            // A datagram without a whole message (truncated or empty) would
+            // leave us waiting for an answer already sent.
+            if msg::messages(&buf[..n]).next().is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            for (typ, payload) in msg::messages(&buf[..n]) {
+                if typ == msg::NLMSG_ERROR {
+                    let e = nlmsg_error(payload);
+                    return if e.raw_os_error() == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+    }
+
+    /// The kernel's answer to the dump request `message`.
+    #[cfg(feature = "tun")]
+    pub(crate) fn dump_messages(
+        message: netlink_packet_route::RouteNetlinkMessage,
+    ) -> io::Result<Vec<netlink_packet_route::RouteNetlinkMessage>> {
+        use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
+
+        let fd = request(&encode(message, netlink_packet_core::NLM_F_DUMP))?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = recv(&fd, &mut buf)?;
+            if n < 16 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut rest = &buf[..n];
+            while rest.len() >= 16 {
+                let len = u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize;
+                if len < 16 || len > rest.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let message = NetlinkMessage::<
+                    netlink_packet_route::RouteNetlinkMessage,
+                >::deserialize(&rest[..len]);
+                let typ = u16::from_ne_bytes([rest[4], rest[5]]);
+                rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
+                // One message the crate cannot decode (such as a rule with a
+                // `tun_id`) must not hide the others. A control message
+                // (`NLMSG_DONE`, `NLMSG_ERROR`) ends the dump, decoded or not.
+                let message = match message {
+                    Ok(message) => message,
+                    Err(e) if typ < 16 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::debug!("skipping undecodable netlink message: {e}");
+                        continue;
+                    }
+                };
+                match message.payload {
+                    // A dump can also end with an error code here.
+                    NetlinkPayload::Done(done) if done.code < 0 => {
+                        return Err(io::Error::from_raw_os_error(
+                            done.code.wrapping_neg(),
+                        ));
+                    }
+                    NetlinkPayload::Done(_) => return Ok(out),
+                    NetlinkPayload::Error(e) => {
+                        return Err(match e.code {
+                            Some(code) => io::Error::from_raw_os_error(
+                                code.get().wrapping_neg(),
+                            ),
+                            None => io::ErrorKind::InvalidData.into(),
+                        });
+                    }
+                    NetlinkPayload::InnerMessage(inner) => out.push(inner),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The error an `NLMSG_ERROR` payload carries.
+    fn nlmsg_error(payload: &[u8]) -> io::Error {
+        match payload.get(..4) {
+            Some(code) => io::Error::from_raw_os_error(
+                i32::from_ne_bytes(code.try_into().unwrap()).wrapping_neg(),
+            ),
+            None => io::ErrorKind::InvalidData.into(),
+        }
+    }
+
+    /// A netlink socket that `req` was sent on, for its answer.
+    fn request(req: &[u8]) -> io::Result<OwnedFd> {
+        let fd = open(0, 0)?;
+        loop {
+            // SAFETY: sending a buffer of the given length.
+            let sent = unsafe {
+                libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0)
+            };
+            if sent >= 0 {
+                return Ok(fd);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+
+    fn open(groups: u32, flags: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: plain socket(2) call; the result is checked below.
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags,
                 libc::NETLINK_ROUTE,
             )
         };
@@ -114,14 +240,18 @@ mod imp {
     }
 
     fn recv(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: receiving into a buffer of the given length.
-        let n = unsafe {
-            libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
-        };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        loop {
+            // SAFETY: receiving into a buffer of the given length.
+            let n = unsafe {
+                libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
         }
     }
 
@@ -131,7 +261,6 @@ mod imp {
         const NLM_F_REQUEST: u16 = 0x1;
         const NLM_F_DUMP: u16 = 0x300;
 
-        let fd = open(0)?;
         // `nlmsghdr`, then an `rtmsg` (12 bytes; `ifaddrmsg` needs 8) with
         // only the family set.
         let mut req = [0u8; 28];
@@ -140,12 +269,7 @@ mod imp {
         req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         req[8..12].copy_from_slice(&1u32.to_ne_bytes());
         req[16] = family as u8;
-        // SAFETY: sending a buffer of the given length.
-        let sent =
-            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = request(&req)?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -153,12 +277,7 @@ mod imp {
             for (typ, payload) in msg::messages(&buf[..n]) {
                 match typ {
                     msg::NLMSG_DONE => return Ok(out),
-                    msg::NLMSG_ERROR => {
-                        let code = i32::from_ne_bytes(
-                            payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
-                        );
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
+                    msg::NLMSG_ERROR => return Err(nlmsg_error(payload)),
                     _ => {}
                 }
             }
@@ -183,20 +302,8 @@ mod imp {
                     | RTMGRP_IPV4_ROUTE
                     | RTMGRP_IPV6_IFADDR
                     | RTMGRP_IPV6_ROUTE,
+                libc::SOCK_NONBLOCK,
             )?;
-            // SAFETY: fcntl on a valid descriptor.
-            let set = unsafe {
-                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-                flags >= 0
-                    && libc::fcntl(
-                        fd.as_raw_fd(),
-                        libc::F_SETFL,
-                        flags | libc::O_NONBLOCK,
-                    ) >= 0
-            };
-            if !set {
-                return Err(io::Error::last_os_error());
-            }
             // Subscribed first, so no address added meanwhile is missed.
             let mut addresses =
                 msg::messages(&dump(msg::RTM_GETADDR, libc::AF_UNSPEC)?)

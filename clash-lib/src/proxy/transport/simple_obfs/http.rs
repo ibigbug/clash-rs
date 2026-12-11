@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::proxy::{AnyStream, transport::Transport};
 
+const MAX_RESPONSE_HEADER: usize = 64 * 1024;
+
 pub struct Client {
     host: String,
     port: u16,
@@ -173,64 +175,41 @@ impl AsyncRead for HTTPObfs {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
 
-        // Deliver any leftover body bytes from a previous read first.
+        // Accumulate the response until the header terminator, then drop it.
+        while this.first_response {
+            let mut tmp = [0u8; 4096];
+            let mut tmp_buf = ReadBuf::new(&mut tmp);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf))?;
+            let filled = tmp_buf.filled();
+            if filled.is_empty() {
+                // peer closed before sending the header
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            // rescan only the tail that can complete a new match
+            let from = this.read_buf.len().saturating_sub(3);
+            this.read_buf.put_slice(filled);
+            if let Some(idx) = this.read_buf[from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                this.first_response = false;
+                let _ = this.read_buf.split_to(from + idx + 4);
+            } else if this.read_buf.len() > MAX_RESPONSE_HEADER {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "obfs http response header too large",
+                )));
+            }
+        }
+
+        // Body bytes that came with the header; with none, read on rather
+        // than returning an empty (EOF-looking) read.
         if !this.read_buf.is_empty() {
-            let to_read = std::cmp::min(buf.remaining(), this.read_buf.len());
-            // to_read > 0 because read_buf is non-empty and buf.remaining() > 0
-            // (the caller would not call poll_read with a full buffer).
-            let data = this.read_buf.split_to(to_read);
-            buf.put_slice(&data);
+            let n = buf.remaining().min(this.read_buf.len());
+            buf.put_slice(&this.read_buf.split_to(n));
             return Poll::Ready(Ok(()));
         }
-
-        if this.first_response {
-            // Accumulate response bytes in `this.read_buf` until the HTTP
-            // response header terminator (\r\n\r\n) is found.  A single read
-            // may not contain the full header, so we loop until we either find
-            // the delimiter, hit an error, or the inner stream returns Pending.
-            let needle = b"\r\n\r\n";
-            loop {
-                let mut tmp = [0u8; 4096];
-                let mut tmp_buf = ReadBuf::new(&mut tmp);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let filled = tmp_buf.filled();
-                        if filled.is_empty() {
-                            // Peer closed the connection before sending
-                            // headers.
-                            return Poll::Ready(Err(io::Error::from(
-                                io::ErrorKind::UnexpectedEof,
-                            )));
-                        }
-                        this.read_buf.put_slice(filled);
-
-                        let idx = this
-                            .read_buf
-                            .windows(needle.len())
-                            .position(|w| w == needle);
-
-                        if let Some(idx) = idx {
-                            this.first_response = false;
-                            // Discard everything up to and including \r\n\r\n.
-                            let _ = this.read_buf.split_to(idx + needle.len());
-                            // Deliver what remains of the body to the caller.
-                            let to_read =
-                                std::cmp::min(buf.remaining(), this.read_buf.len());
-                            if to_read > 0 {
-                                let data = this.read_buf.split_to(to_read);
-                                buf.put_slice(&data);
-                            }
-                            return Poll::Ready(Ok(()));
-                        }
-                        // Delimiter not yet seen — read more.
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-        } else {
-            Pin::new(&mut this.inner).poll_read(cx, buf)
-        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -258,3 +237,47 @@ impl From<HTTPObfs> for AnyStream {
 }
 
 impl crate::proxy::ProxyStream for HTTPObfs {}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn header_without_body_is_not_eof() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut obfs = HTTPObfs::new(Box::new(a), "example.com".into(), 80);
+        b.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            b.write_all(b"body").await.unwrap();
+            b
+        });
+        let mut mem = [0u8; 16];
+        let n = obfs.read(&mut mem).await.unwrap();
+        assert_eq!(&mem[..n], b"body");
+        drop(writer.await.unwrap());
+        assert_eq!(obfs.read(&mut mem).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn header_split_across_reads() {
+        use crate::common::io::chunked::tests::{Scripted, Step};
+
+        let wire = b"HTTP/1.1 101 OK\r\nA: b\r\n\r\ndata";
+        for cut in 1..wire.len() {
+            let inner = Scripted::new(vec![
+                Step::Data(wire[..cut].to_vec()),
+                Step::Pending,
+                Step::Data(wire[cut..].to_vec()),
+            ]);
+            let mut obfs = HTTPObfs::new(Box::new(inner), "example.com".into(), 80);
+            let mut out = Vec::new();
+            obfs.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"data", "cut at {cut}");
+        }
+    }
+}

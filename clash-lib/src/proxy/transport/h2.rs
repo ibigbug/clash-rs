@@ -1,18 +1,20 @@
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use futures::ready;
+use bytes::Bytes;
+use futures::{Sink, Stream, ready};
 use h2::{RecvStream, SendStream};
 use http::Request;
 use std::{
     collections::HashMap,
-    fmt::Debug,
     io,
+    pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::error;
 
-use super::Transport;
+use super::{
+    Transport,
+    message_io::{Duplex, MAX_WRITE, MessageIo},
+};
 use crate::{common::errors::map_io_error, proxy::AnyStream};
 
 pub struct Client {
@@ -83,159 +85,125 @@ impl Transport for Client {
     }
 }
 
-pub struct Http2Stream {
-    recv: RecvStream,
-    send: SendStream<Bytes>,
-    buffer: BytesMut,
-    write_closed: bool,
-}
-
-impl Debug for Http2Stream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Http2Stream")
-            .field("recv", &self.recv)
-            .field("send", &self.send)
-            .field("buffer", &self.buffer)
-            .finish()
-    }
-}
+pub type Http2Stream = MessageIo<Duplex<H2Recv, H2Sink>>;
 
 impl Http2Stream {
     pub fn new(recv: RecvStream, send: SendStream<Bytes>) -> Self {
-        Self {
-            recv,
-            send,
-            buffer: BytesMut::with_capacity(1024 * 4),
-            write_closed: false,
-        }
+        MessageIo::wrap(Duplex {
+            read: H2Recv(recv),
+            write: H2Sink::new(send),
+        })
     }
 }
 
-/// Wait until `send` may carry data, asking for `want` bytes of window.
-///
-/// Returns how many bytes can be sent now (at least one).
-pub(super) fn poll_send_capacity(
-    send: &mut SendStream<Bytes>,
-    cx: &mut Context<'_>,
-    want: usize,
-) -> Poll<io::Result<usize>> {
-    loop {
-        send.reserve_capacity(want);
-        let cap = send.capacity();
-        if cap > 0 {
-            return Poll::Ready(Ok(cap.min(want)));
-        }
-        // `poll_capacity` only reports increases, so re-check `capacity()`
-        // after each one instead of trusting the value it returns.
-        match ready!(send.poll_capacity(cx)) {
-            Some(Ok(_)) => {}
+/// DATA frames of an h2 body as a stream; a reset is an error, not EOF.
+#[derive(Debug)]
+pub struct H2Recv(pub RecvStream);
+
+impl Stream for H2Recv {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let recv = &mut self.0;
+        Poll::Ready(match ready!(recv.poll_data(cx)) {
+            Some(Ok(data)) => {
+                // Released on receipt so a slow reader doesn't stall the
+                // window.
+                Some(
+                    recv.flow_control()
+                        .release_capacity(data.len())
+                        .map(|_| data)
+                        .map_err(|e| {
+                            io::Error::new(io::ErrorKind::ConnectionReset, e)
+                        }),
+                )
+            }
             Some(Err(e)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    e,
-                )));
+                Some(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))
             }
-            None => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "h2 stream closed",
-                )));
-            }
+            None => None,
+        })
+    }
+}
+
+/// Sends messages on an h2 stream, at most one message ahead of the peer's
+/// flow-control window; closing sends END_STREAM.
+#[derive(Debug)]
+pub struct H2Sink {
+    send: SendStream<Bytes>,
+    closed: bool,
+}
+
+impl H2Sink {
+    pub fn new(send: SendStream<Bytes>) -> Self {
+        Self {
+            send,
+            closed: false,
         }
     }
 }
 
-impl AsyncRead for Http2Stream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+fn broken_pipe(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, e)
+}
+
+impl Sink<Bytes> for H2Sink {
+    type Error = io::Error;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Err(broken_pipe("h2 stream already closed")));
         }
-        if !self.buffer.is_empty() {
-            let to_read = std::cmp::min(self.buffer.len(), buf.remaining());
-            let data = self.buffer.split_to(to_read);
-            buf.put_slice(&data);
-            return Poll::Ready(Ok(()));
-        }
+        // `capacity()` excludes data h2 still buffers, so a positive value
+        // means everything sent so far fits the window.
         loop {
-            let data = match ready!(self.recv.poll_data(cx)) {
-                Some(Ok(data)) => data,
-                // A reset is not a clean end of stream.
-                Some(Err(e)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        e,
-                    )));
-                }
-                None => return Poll::Ready(Ok(())),
-            };
-            // Release capacity for the entire received frame, including
-            // bytes saved to self.buffer.  This keeps the H2 flow-control
-            // window open so the remote end can send the next frame
-            // immediately rather than stalling until the application reads
-            // the buffered bytes.
-            self.recv
-                .flow_control()
-                .release_capacity(data.len())
-                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
-            // An empty DATA frame carries nothing; returning it would read
-            // as EOF.
-            if data.is_empty() {
-                continue;
+            self.send.reserve_capacity(MAX_WRITE);
+            if self.send.capacity() > 0 {
+                return Poll::Ready(Ok(()));
             }
-            let to_read = std::cmp::min(data.len(), buf.remaining());
-            buf.put_slice(&data[..to_read]);
-            if to_read < data.len() {
-                self.buffer.extend_from_slice(&data[to_read..]);
+            match ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Poll::Ready(Err(broken_pipe(e))),
+                None => return Poll::Ready(Err(broken_pipe("h2 stream closed"))),
             }
-            return Poll::Ready(Ok(()));
         }
     }
-}
 
-impl AsyncWrite for Http2Stream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<Result<usize, std::io::Error>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
+    fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> io::Result<()> {
+        if item.is_empty() {
+            return Ok(());
         }
-        let n = ready!(poll_send_capacity(&mut self.send, cx, buf.len()))?;
-        self.send
-            .send_data(Bytes::copy_from_slice(&buf[..n]), false)
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-        Poll::Ready(Ok(n))
+        // h2 splits it into DATA frames as the window allows.
+        self.send.send_data(item, false).map_err(broken_pipe)
     }
 
     fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        // An empty DATA frame with END_STREAM needs no flow-control window.
-        // Waiting on `poll_capacity` for it never completed.
-        if !self.write_closed {
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        // An empty END_STREAM frame needs no window.
+        if !self.closed {
             self.send
                 .send_data(Bytes::new(), true)
-                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-            self.write_closed = true;
+                .map_err(broken_pipe)?;
+            self.closed = true;
         }
         Poll::Ready(Ok(()))
     }
 }
-
-impl crate::proxy::ProxyStream for Http2Stream {}
 
 #[cfg(test)]
 mod tests {
@@ -248,9 +216,19 @@ mod tests {
     /// A client `Http2Stream` talking to an in-memory h2 server. Returns the
     /// client stream and the server's request body and response sender.
     async fn pair() -> (Http2Stream, RecvStream, SendStream<Bytes>) {
+        pair_with_window(65_535).await
+    }
+
+    async fn pair_with_window(
+        window: u32,
+    ) -> (Http2Stream, RecvStream, SendStream<Bytes>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(window)
+                .handshake(server_io)
+                .await
+                .unwrap();
             let (req, mut respond) = conn.accept().await.unwrap().unwrap();
             let send = respond
                 .send_response(http::Response::new(()), false)
@@ -328,5 +306,79 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// Writes run at most one message ahead of the peer's window, and all of
+    /// it arrives once the peer reads.
+    #[tokio::test]
+    async fn large_write_follows_flow_control() {
+        let (mut stream, mut server_body, _server_send) =
+            pair_with_window(1024).await;
+        let data: Vec<u8> = (0..1024 * 1024).map(|i| i as u8).collect();
+
+        // Without a reader, writes stall after one message past the window.
+        let mut off = 0;
+        while let Ok(n) = tokio::time::timeout(
+            Duration::from_millis(200),
+            stream.write(&data[off..]),
+        )
+        .await
+        {
+            off += n.unwrap();
+            assert!(off <= 1024 + MAX_WRITE, "wrote {off} bytes past the window");
+        }
+        assert!(off > 0);
+
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(chunk) = server_body.data().await {
+                let chunk = chunk.unwrap();
+                server_body
+                    .flow_control()
+                    .release_capacity(chunk.len())
+                    .unwrap();
+                got.extend_from_slice(&chunk);
+            }
+            got
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&data[off..]).await.unwrap();
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(reader.await.unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn write_after_reset_is_an_error() {
+        let (mut stream, _server_body, mut server_send) = pair().await;
+        server_send.send_reset(h2::Reason::CANCEL);
+        let err = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Err(e) = stream.write_all(b"x").await {
+                    return e;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_reset_keeps_failing() {
+        let (mut stream, _server_body, mut server_send) = pair().await;
+        server_send.send_reset(h2::Reason::CANCEL);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stream.write_all(b"x").await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reset reaches the client");
+        assert!(stream.shutdown().await.is_err());
+        assert!(stream.shutdown().await.is_err(), "a retry is no success");
     }
 }

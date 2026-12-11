@@ -36,6 +36,12 @@ use self::other as platform;
 #[cfg(windows)]
 use self::windows as platform;
 
+/// rtnetlink requests, for the TUN's routes and rules.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) mod netlink {
+    pub(crate) use super::linux::{dump_messages, transact};
+}
+
 pub use platform::{
     EventSource, carries_outbound, default_interface, route_interface,
 };

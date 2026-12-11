@@ -1,161 +1,140 @@
-use std::{fmt::Debug, pin::Pin, task::Poll};
+use std::{
+    fmt::Debug,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Error as WsError, Message},
+};
 
 use crate::{
     common::errors::{map_io_error, new_io_error},
-    proxy::AnyStream,
+    proxy::{AnyStream, transport::message_io::MessageIo},
 };
 
-pub struct WebsocketConn {
+pub type WebsocketConn = MessageIo<WsMessages>;
+
+impl WebsocketConn {
+    pub fn from_websocket(stream: WebSocketStream<AnyStream>) -> Self {
+        MessageIo::wrap(WsMessages {
+            inner: stream,
+            closing: false,
+        })
+    }
+}
+
+/// Binary messages of a WebSocket as `Stream + Sink` of bytes.
+pub struct WsMessages {
     inner: WebSocketStream<AnyStream>,
-    read_buffer: BytesMut,
     /// The peer sent Close; its reply must be flushed before reporting EOF.
     closing: bool,
 }
 
-/// Keep socket errors (e.g. `ConnectionReset`) intact; only protocol
-/// errors need wrapping.
-fn ws_io_error(e: tokio_tungstenite::tungstenite::Error) -> std::io::Error {
-    match e {
-        tokio_tungstenite::tungstenite::Error::Io(e) => e,
-        e => map_io_error(e),
-    }
-}
-
-impl Debug for WebsocketConn {
+impl Debug for WsMessages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebsocketConn")
-            .field("read_buffer", &self.read_buffer)
+        f.debug_struct("WsMessages")
+            .field("closing", &self.closing)
             .finish()
     }
 }
 
-impl WebsocketConn {
-    pub fn from_websocket(stream: WebSocketStream<AnyStream>) -> Self {
-        Self {
-            inner: stream,
-            read_buffer: BytesMut::new(),
-            closing: false,
-        }
+/// Keep socket errors (e.g. `ConnectionReset`) intact; only protocol
+/// errors need wrapping.
+fn ws_io_error(e: WsError) -> io::Error {
+    match e {
+        WsError::Io(e) => e,
+        e => map_io_error(e),
     }
 }
 
-impl AsyncRead for WebsocketConn {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        if !self.read_buffer.is_empty() {
-            let to_read = std::cmp::min(buf.remaining(), self.read_buffer.len());
-            let for_read = self.read_buffer.split_to(to_read);
-            buf.put_slice(&for_read);
-            return Poll::Ready(Ok(()));
-        }
+impl Stream for WsMessages {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
         loop {
             if self.closing {
                 // Send tungstenite's queued Close reply so the peer isn't
-                // left waiting. Errors saying the handshake already finished
-                // are still a clean EOF; real I/O failures are reported.
-                use tokio_tungstenite::tungstenite::Error as WsError;
+                // left waiting; "already closed" errors are still a clean EOF.
                 return Poll::Ready(
                     match ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
                         Ok(())
                         | Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
-                            Ok(())
+                            None
                         }
-                        Err(e) => Err(ws_io_error(e)),
+                        Err(e) => Some(Err(ws_io_error(e))),
                     },
                 );
             }
             let msg = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(msg)) => msg,
-                Some(Err(e)) => return Poll::Ready(Err(ws_io_error(e))),
-                // The connection is closed: EOF.
-                None => return Poll::Ready(Ok(())),
+                Some(Err(e)) => return Poll::Ready(Some(Err(ws_io_error(e)))),
+                None => return Poll::Ready(None),
             };
             match msg {
-                // Returning an empty read would look like EOF, so skip
-                // empty frames.
-                Message::Binary(data) if data.is_empty() => {}
-                Message::Binary(data) => {
-                    let to_read = std::cmp::min(buf.remaining(), data.len());
-                    buf.put_slice(&data[..to_read]);
-                    if to_read < data.len() {
-                        self.read_buffer.extend_from_slice(&data[to_read..]);
-                    }
-                    return Poll::Ready(Ok(()));
-                }
+                Message::Binary(data) => return Poll::Ready(Some(Ok(data))),
                 Message::Close(_) => self.closing = true,
-                // Control frames are handled by tungstenite (it queues the
-                // Pong reply itself); they carry no stream data.
+                // tungstenite answers Pings itself; control frames carry no
+                // data.
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 Message::Text(_) => {
-                    return Poll::Ready(Err(new_io_error(
+                    return Poll::Ready(Some(Err(new_io_error(
                         "ws invalid message type",
-                    )));
+                    ))));
                 }
             }
         }
     }
 }
 
-impl AsyncWrite for WebsocketConn {
-    fn poll_write(
+impl Sink<Bytes> for WsMessages {
+    type Error = io::Error;
+
+    fn poll_ready(
         mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<Result<usize, std::io::Error>> {
-        // poll_ready flushes any previously queued frame before accepting a
-        // new one.  Once it returns Ready the sink is empty and we can safely
-        // queue the next frame with start_send.
-        //
-        // We intentionally do NOT call poll_flush here.  Per the AsyncWrite
-        // contract poll_write should only buffer data; the caller is
-        // responsible for calling poll_flush when it needs the data on the
-        // wire.  Flushing inside poll_write caused a data-duplication bug:
-        // if poll_flush returned Poll::Pending, poll_write returned Pending
-        // without updating the caller's position counter, so the next
-        // poll_write call would re-queue the same frame and send it twice.
-        // An empty Binary frame would read as EOF on the other side.
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(ws_io_error)?;
-        let message = Message::Binary(Bytes::copy_from_slice(buf));
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner)
-            .start_send(message)
-            .map_err(ws_io_error)?;
-        std::task::Poll::Ready(Ok(buf.len()))
+            .poll_ready(cx)
+            .map_err(ws_io_error)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> io::Result<()> {
+        // An empty Binary frame would read as EOF on some peers.
+        if item.is_empty() {
+            return Ok(());
+        }
+        Pin::new(&mut self.inner)
+            .start_send(Message::Binary(item))
+            .map_err(ws_io_error)
     }
 
     fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        let Self { inner, .. } = self.get_mut();
-        Pin::new(inner).poll_flush(cx).map_err(ws_io_error)
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner)
+            .poll_flush(cx)
+            .map_err(ws_io_error)
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        // `poll_close` sends the Close frame itself, once, and then waits
-        // for it to be flushed.
-        let Self { inner, .. } = self.get_mut();
-        Pin::new(inner).poll_close(cx).map_err(ws_io_error)
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        // Sends the Close frame once, then waits for it to be flushed.
+        Pin::new(&mut self.inner)
+            .poll_close(cx)
+            .map_err(ws_io_error)
     }
 }
-
-impl crate::proxy::ProxyStream for WebsocketConn {}
 
 #[cfg(test)]
 mod tests {
@@ -242,5 +221,35 @@ mod tests {
         conn.flush().await.unwrap();
         let msg = server.next().await.unwrap().unwrap();
         assert_eq!(msg, Message::Binary(Bytes::from_static(b"data")));
+    }
+
+    #[tokio::test]
+    async fn large_write_and_shutdown_send_data_then_close() {
+        let (mut conn, mut server) = pair().await;
+        let data: Vec<u8> = (0..300 * 1024).map(|i| i as u8).collect();
+        let writer = async {
+            conn.write_all(&data).await.unwrap();
+            conn.shutdown().await.unwrap();
+        };
+        let reader = async {
+            let mut got = Vec::new();
+            let mut closed = false;
+            while let Some(msg) = server.next().await {
+                match msg.unwrap() {
+                    Message::Binary(b) => got.extend_from_slice(&b),
+                    Message::Close(_) => closed = true,
+                    m => panic!("unexpected {m:?}"),
+                }
+            }
+            (got, closed)
+        };
+        let (_, (got, closed)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(writer, reader)
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, data);
+        assert!(closed);
     }
 }

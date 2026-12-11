@@ -62,7 +62,7 @@ impl Builder {
 
     pub async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
         let idx = utils::rand_range(0..self.user.len());
-        let stream = stream::VmessStream::new(
+        let stream = stream::connect(
             stream,
             &self.user[idx],
             &self.dst,

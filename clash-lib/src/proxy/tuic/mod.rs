@@ -40,10 +40,7 @@ use crate::{
 
 use tokio::sync::Mutex;
 
-use self::{
-    datagram::TuicDatagramOutbound,
-    types::{CongestionControl, UdpRelayMode},
-};
+use self::types::{CongestionControl, UdpRelayMode};
 
 use super::{
     ConnectorType, HandlerCommonOptions, OutboundHandler, OutboundType,
@@ -409,7 +406,7 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> Result<BoxedInstrumentedDatagram> {
         let (outbound, ctx) = self.get_outbound(sess, &resolver).await?;
-        let quic_udp = TuicDatagramOutbound::new(outbound, ctx, sess);
+        let quic_udp = datagram::new_datagram(outbound, ctx, sess);
         let s = InstrumentedDatagramWrapper::new(quic_udp);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))

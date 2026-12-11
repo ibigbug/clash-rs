@@ -9,7 +9,7 @@ use network_interface::{
 };
 use std::{
     fmt::Display,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, LazyLock},
 };
 
@@ -43,31 +43,9 @@ impl InterfaceSelection {
         }
     }
 }
-pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
-    LazyLock::new(Default::default);
-
-/// Detect the outbound interface and set the process defaults for standalone
-/// users.
-pub async fn init_net_config(tun_somark: Option<SocketMark>) {
-    set_net_config(
-        get_outbound_interface().map(OutboundInterface::detected),
-        tun_somark,
-    )
-    .await;
-}
-
-pub(crate) async fn set_net_config(
-    iface: Option<OutboundInterface>,
-    tun_somark: Option<SocketMark>,
-) {
-    trace!(
-        "default outbound interface: {:?}, tun somark: {:?}",
-        iface, tun_somark
-    );
-    let mut default_interface = DEFAULT_OUTBOUND_INTERFACE.write().await;
-    let mut mark = TUN_SOMARK.write().await;
-    *default_interface = iface;
-    *mark = tun_somark;
+pub(crate) async fn set_net_config(iface: Option<OutboundInterface>) {
+    trace!("default outbound interface: {:?}", iface);
+    *DEFAULT_OUTBOUND_INTERFACE.write().await = iface;
 }
 
 /// A parsed network interface.
@@ -413,27 +391,6 @@ impl Interface {
             Self::IpAddr(ip) => find_interface(|iface| {
                 iface.addr.iter().any(|addr| addr.ip() == *ip)
             }),
-        }
-    }
-
-    pub fn into_ip_addr(self) -> Option<IpAddr> {
-        match self {
-            Interface::IpAddr(ip) => Some(ip),
-            _ => None,
-        }
-    }
-
-    pub fn into_socket_addr(self) -> Option<SocketAddr> {
-        match self {
-            Interface::IpAddr(ip) => Some(SocketAddr::new(ip, 0)),
-            _ => None,
-        }
-    }
-
-    pub fn into_iface_name(self) -> Option<String> {
-        match self {
-            Interface::IpAddr(_) => None,
-            Interface::Name(name) => Some(name),
         }
     }
 }

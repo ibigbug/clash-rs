@@ -76,7 +76,7 @@ impl UdpHop {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
-        let std_socket = crate::proxy::utils::new_std_udp_socket(
+        let std_socket = crate::proxy::utils::new_udp_socket_blocking(
             Some(bind_addr),
             iface.as_ref(),
             so_mark,
@@ -149,7 +149,7 @@ impl UdpHop {
         } else {
             SocketAddr::from(([0, 0, 0, 0], 0))
         };
-        let std_socket = crate::proxy::utils::new_std_udp_socket(
+        let std_socket = crate::proxy::utils::new_udp_socket_blocking(
             Some(bind_addr),
             self.iface.as_ref(),
             self.so_mark,
