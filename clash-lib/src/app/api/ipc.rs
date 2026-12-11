@@ -262,6 +262,12 @@ impl axum::serve::Listener for NamedPipeListener {
                 }
                 Err(e) => {
                     warn!("Failed to connect named pipe: {}. Retrying...", e);
+                    // Replace the instance before dropping it so the pipe never
+                    // has zero instances.
+                    if let Ok(next) = self.try_create() {
+                        self.next = Some(next);
+                    }
+                    drop(server);
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -276,6 +282,17 @@ impl axum::serve::Listener for NamedPipeListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use axum::{Json, Router, routing::get};
+    use serde::{Deserialize, Serialize};
+    use tracing_test::traced_test;
+
+    /// A pipe name unique to this test process.
+    #[cfg(windows)]
+    fn test_pipe_path(name: &str) -> &'static str {
+        let path = format!(r"\\.\pipe\{name}_{}", std::process::id());
+        Box::leak(path.into_boxed_str())
+    }
 
     /// Opens a pipe client, retrying while every server instance is busy.
     #[cfg(windows)]
@@ -299,9 +316,6 @@ mod tests {
             }
         }
     }
-    use axum::{Json, Router, routing::get};
-    use serde::{Deserialize, Serialize};
-    use tracing_test::traced_test;
 
     fn test_router() -> Router {
         Router::new().route(
@@ -379,7 +393,7 @@ mod tests {
     async fn test_serve_ipc_windows_rejects_invalid_sddl() {
         use tokio::time::{Duration, timeout};
 
-        let path = r"\\.\pipe\test_named_pipe_invalid_sddl";
+        let path = test_pipe_path("test_named_pipe_invalid_sddl");
         for sddl in ["D:(A;;GRGW;;;BU", "D:\0"] {
             let result = timeout(
                 Duration::from_secs(1),
@@ -400,7 +414,7 @@ mod tests {
         use tokio::time::{Duration, timeout};
 
         let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_client";
+        let path = test_pipe_path("test_named_pipe_win_client");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -461,7 +475,7 @@ mod tests {
         server_handle.abort();
         let _ = server_handle.await;
 
-        assert!(client_result.is_ok(), "Client test timed out or failed");
+        client_result.map_err(|_| anyhow::anyhow!("client test timed out"))??;
         Ok(())
     }
 
@@ -540,7 +554,7 @@ mod tests {
         server_handle.abort();
         let _ = server_handle.await;
 
-        assert!(client_result.is_ok(), "Client test timed out or failed");
+        client_result.map_err(|_| anyhow::anyhow!("client test timed out"))??;
         Ok(())
     }
 
@@ -643,7 +657,7 @@ mod tests {
         use tokio::time::{Duration, timeout};
 
         let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_multi_client";
+        let path = test_pipe_path("test_named_pipe_win_multi_client");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -708,13 +722,14 @@ mod tests {
             }));
         }
 
+        let mut results = vec![];
         for handle in handles {
-            handle.await.unwrap()?;
+            results.push(handle.await.unwrap());
         }
 
         server_handle.abort();
         let _ = server_handle.await;
-        Ok(())
+        results.into_iter().collect()
     }
 
     #[tokio::test]
@@ -728,7 +743,7 @@ mod tests {
         };
 
         let router = test_router_with_websocket();
-        let path = r"\\.\pipe\test_named_pipe_ws";
+        let path = test_pipe_path("test_named_pipe_ws");
 
         let server_handle = tokio::spawn({
             let router = router.clone();
@@ -739,14 +754,12 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // Try to connect, skip test if pipe creation failed
         let client = match open_pipe(path).await {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("Skipping test: Failed to connect to named pipe: {}", e);
                 server_handle.abort();
                 let _ = server_handle.await;
-                return Ok(());
+                return Err(e.into());
             }
         };
 
