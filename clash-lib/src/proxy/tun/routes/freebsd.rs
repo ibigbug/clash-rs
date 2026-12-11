@@ -1007,7 +1007,7 @@ mod tests {
 
         maybe_routes_clean_up(&cfg).unwrap();
         assert_eq!(route_get(0, "-4", "default"), before);
-        assert!(route_get(3, "-4", "default").0.is_none());
+        assert_eq!(route_get(3, "-4", "default"), (None, None));
         assert!(FibState::load().is_none());
         sh("ifconfig tun93 destroy");
     }
@@ -1022,7 +1022,7 @@ mod tests {
         setup_policy_routing(&cfg, &via).unwrap();
         // Killed, and its TUN destroyed with it.
         sh("ifconfig tun94 destroy");
-        assert!(route_get(0, "-4", "default").0.is_none());
+        assert_eq!(route_get(0, "-4", "default"), (None, None));
 
         let via = tun("tun95");
         setup_policy_routing(&cfg, &via).unwrap();
@@ -1056,7 +1056,7 @@ mod tests {
 
         maybe_routes_clean_up(&cfg).unwrap();
         assert_eq!(route_get(0, "-6", "default"), before);
-        assert!(route_get(3, "-6", "default").0.is_none());
+        assert_eq!(route_get(3, "-6", "default"), (None, None));
         sh("ifconfig tun96 destroy");
     }
 }
