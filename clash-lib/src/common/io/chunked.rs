@@ -39,6 +39,10 @@ pub trait ChunkDecoder {
     fn read_reserve(&self) -> usize {
         16 * 1024
     }
+    /// Whether inner EOF at the current frame boundary is a clean EOF.
+    fn eof_ok(&self) -> bool {
+        true
+    }
 }
 
 /// Write half of a chunk codec.
@@ -219,6 +223,9 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
                 if produced {
                     return Poll::Ready(Ok(()));
                 }
+                if this.rbuf.capacity() > 0 {
+                    this.rbuf = BytesMut::new();
+                }
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
 
@@ -233,7 +240,7 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
             }
 
             if this.inner_eof {
-                if produced || this.rbuf.is_empty() {
+                if produced || (this.rbuf.is_empty() && this.codec.eof_ok()) {
                     return Poll::Ready(Ok(()));
                 }
                 return Poll::Ready(Err(io::Error::new(
@@ -297,7 +304,10 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         // written; whatever the inner stream doesn't take yet is drained by
         // the next write, flush or shutdown.
         let n = buf.len().min(this.codec.max_payload());
-        this.codec.encode(&buf[..n], &mut this.wbuf)?;
+        if let Err(e) = this.codec.encode(&buf[..n], &mut this.wbuf) {
+            this.wbuf.clear();
+            return Poll::Ready(Err(e));
+        }
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             this.write_err = Some(e);
         }
@@ -658,6 +668,8 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         s.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"framedraw1raw2");
+        // the drained frame buffer is released
+        assert_eq!(s.rbuf.capacity(), 0);
     }
 
     #[tokio::test]
@@ -704,6 +716,30 @@ pub(crate) mod tests {
         assert_eq!(s.write(b"abc").await.unwrap(), 3);
         let err = s.flush().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn failed_encode_leaves_nothing_to_send() {
+        struct Failing;
+        impl ChunkEncoder for Failing {
+            fn max_payload(&self) -> usize {
+                100
+            }
+
+            fn encode(
+                &mut self,
+                payload: &[u8],
+                dst: &mut BytesMut,
+            ) -> io::Result<()> {
+                dst.put_slice(payload);
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+        let mut s = ChunkedStream::new(Scripted::new(vec![]), Failing);
+        let err = s.write(b"secret").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        s.flush().await.unwrap();
+        assert!(s.get_mut().written.is_empty());
     }
 
     #[tokio::test]

@@ -180,6 +180,11 @@ impl ChunkDecoder for VmessCodec {
         // room for several chunks per inner read
         64 * 1024
     }
+
+    fn eof_ok(&self) -> bool {
+        // the response header is mandatory
+        matches!(self.phase, ReadPhase::Body)
+    }
 }
 
 impl ChunkEncoder for VmessCodec {
@@ -822,6 +827,15 @@ mod tests {
                 s.read_to_end(&mut out).await.unwrap();
                 assert_eq!(out, b"helloworld", "aead {aead} cut {cut}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_before_response_header_is_error() {
+        for aead in [true, false] {
+            let mut s = header_stream(Scripted::new(vec![]), aead);
+            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
 
