@@ -248,7 +248,9 @@ pub async fn require_token(
         }
         _ => false,
     };
-    if controller {
+    // IPC has no peer address and relies on OS permissions, like the REST API.
+    let ipc = req.extensions().get::<ConnectInfo<SocketAddr>>().is_none();
+    if controller || ipc {
         req.extensions_mut().insert(McpAuth::controller());
         return next.run(req).await;
     }

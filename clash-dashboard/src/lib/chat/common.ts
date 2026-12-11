@@ -108,7 +108,9 @@ export async function executeCall(
   hooks: ChatHooks,
   signal: AbortSignal,
 ): Promise<{ content: string; isError: boolean }> {
-  const needsApproval = tool?.annotations?.readOnlyHint !== true;
+  // A read-only probe with a caller-chosen URL still reaches out, so ask first.
+  const customUrl = typeof input === 'object' && input !== null && 'url' in input;
+  const needsApproval = tool?.annotations?.readOnlyHint !== true || customUrl;
   hooks.onToolStart(id, name, input, needsApproval);
   if (signal.aborted) {
     hooks.onToolDone(id, 'stopped', 'denied');
