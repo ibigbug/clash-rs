@@ -175,6 +175,11 @@ impl ChunkDecoder for VmessCodec {
         // a UDP chunk is one datagram
         self.is_udp
     }
+
+    fn read_reserve(&self) -> usize {
+        // room for several chunks per inner read
+        64 * 1024
+    }
 }
 
 impl ChunkEncoder for VmessCodec {
@@ -198,10 +203,6 @@ impl ChunkEncoder for VmessCodec {
             cipher.encrypt_inplace(&mut dst[start..])?;
         }
         Ok(())
-    }
-
-    fn chunk_per_write(&self) -> bool {
-        self.is_udp
     }
 }
 
@@ -754,6 +755,83 @@ mod tests {
             let mut out = Vec::new();
             r.read_to_end(&mut out).await.unwrap();
             assert_eq!(out, data);
+        }
+    }
+
+    const RESP_KEY: [u8; 16] = [3u8; 16];
+    const RESP_IV: [u8; 16] = [4u8; 16];
+
+    fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
+        let plain = [resp_v, 0, 0, 0];
+        if !aead {
+            let mut h = plain.to_vec();
+            crypto::aes_cfb_encrypt(&RESP_KEY, &RESP_IV, &mut h).unwrap();
+            return h;
+        }
+        let k = |salt| kdf::vmess_kdf_1_one_shot(&RESP_KEY, salt);
+        let iv = |salt| kdf::vmess_kdf_1_one_shot(&RESP_IV, salt);
+        let mut out = crypto::aes_gcm_encrypt(
+            &k(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY)[..16],
+            &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV)[..12],
+            &(plain.len() as u16).to_be_bytes(),
+            None,
+        )
+        .unwrap();
+        out.extend(
+            crypto::aes_gcm_encrypt(
+                &k(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY)[..16],
+                &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV)[..12],
+                &plain,
+                None,
+            )
+            .unwrap(),
+        );
+        out
+    }
+
+    fn header_stream(inner: Scripted, aead: bool) -> VmessStream<Scripted> {
+        let codec = VmessCodec {
+            read_cipher: cipher(Sec::Aes),
+            write_cipher: None,
+            phase: if aead {
+                ReadPhase::AeadHeader
+            } else {
+                ReadPhase::LegacyHeader
+            },
+            resp_body_key: RESP_KEY.to_vec(),
+            resp_body_iv: RESP_IV.to_vec(),
+            resp_v: 42,
+            is_udp: false,
+        };
+        ChunkedStream::new(inner, codec)
+    }
+
+    #[tokio::test]
+    async fn response_header_then_body_split_anywhere() {
+        for aead in [true, false] {
+            let mut wire = resp_header(aead, 42);
+            wire.extend(encode(Sec::Aes, &[b"hello", b"world"]));
+            for cut in 1..wire.len() {
+                let inner = Scripted::new(vec![
+                    Step::Data(wire[..cut].to_vec()),
+                    Step::Pending,
+                    Step::Data(wire[cut..].to_vec()),
+                ]);
+                let mut s = header_stream(inner, aead);
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                assert_eq!(out, b"helloworld", "aead {aead} cut {cut}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_header_mismatch_is_rejected() {
+        for aead in [true, false] {
+            let wire = resp_header(aead, 7);
+            let mut s = header_stream(Scripted::new(vec![Step::Data(wire)]), aead);
+            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         }
     }
 }

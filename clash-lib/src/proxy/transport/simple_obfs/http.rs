@@ -265,24 +265,19 @@ mod tests {
 
     #[tokio::test]
     async fn header_split_across_reads() {
-        let (a, mut b) = tokio::io::duplex(4096);
-        let mut obfs = HTTPObfs::new(Box::new(a), "example.com".into(), 80);
-        let writer = tokio::spawn(async move {
-            for part in [&b"HTTP/1.1 101 OK\r\n\r"[..], b"\nda", b"ta"] {
-                b.write_all(part).await.unwrap();
-                tokio::task::yield_now().await;
-            }
-        });
-        let mut out = Vec::new();
-        let mut mem = [0u8; 16];
-        writer.await.unwrap();
-        loop {
-            let n = obfs.read(&mut mem).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&mem[..n]);
+        use crate::common::io::chunked::tests::{Scripted, Step};
+
+        let wire = b"HTTP/1.1 101 OK\r\nA: b\r\n\r\ndata";
+        for cut in 1..wire.len() {
+            let inner = Scripted::new(vec![
+                Step::Data(wire[..cut].to_vec()),
+                Step::Pending,
+                Step::Data(wire[cut..].to_vec()),
+            ]);
+            let mut obfs = HTTPObfs::new(Box::new(inner), "example.com".into(), 80);
+            let mut out = Vec::new();
+            obfs.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"data", "cut at {cut}");
         }
-        assert_eq!(out, b"data");
     }
 }

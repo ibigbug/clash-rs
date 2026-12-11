@@ -12,12 +12,6 @@ use std::{
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Spare room made in the read buffer before each inner read, so one read
-/// can pick up many frames.
-const READ_RESERVE: usize = 64 * 1024;
-/// A single `poll_write` encodes chunks until this much output is pending.
-const WRITE_BATCH: usize = 64 * 1024;
-
 /// What a decoded frame yields to the reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -41,6 +35,10 @@ pub trait ChunkDecoder {
     fn frame_per_read(&self) -> bool {
         false
     }
+    /// Spare room made in the read buffer before each inner read.
+    fn read_reserve(&self) -> usize {
+        16 * 1024
+    }
 }
 
 /// Write half of a chunk codec.
@@ -49,10 +47,6 @@ pub trait ChunkEncoder {
     fn max_payload(&self) -> usize;
     /// Append one chunk carrying all of `payload` to `dst`.
     fn encode(&mut self, payload: &[u8], dst: &mut BytesMut) -> io::Result<()>;
-    /// Writes are messages: one `poll_write` produces at most one chunk.
-    fn chunk_per_write(&self) -> bool {
-        false
-    }
 }
 
 pub struct ChunkedStream<S, C> {
@@ -75,6 +69,8 @@ pub struct ChunkedStream<S, C> {
 
     /// Encoded chunks accepted from the caller but not yet written.
     wbuf: BytesMut,
+    /// Write error deferred because the failing write had accepted data.
+    write_err: Option<io::Error>,
 }
 
 impl<S, C> ChunkedStream<S, C> {
@@ -96,6 +92,7 @@ impl<S, C> ChunkedStream<S, C> {
             inner_eof: false,
             read_err: None,
             wbuf: BytesMut::new(),
+            write_err: None,
         }
     }
 
@@ -245,7 +242,7 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
                 )));
             }
 
-            this.rbuf.reserve(READ_RESERVE);
+            this.rbuf.reserve(this.codec.read_reserve());
             match tokio_util::io::poll_read_buf(
                 Pin::new(&mut this.inner),
                 cx,
@@ -263,6 +260,9 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
 
 impl<S: AsyncWrite + Unpin, C> ChunkedStream<S, C> {
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(e) = self.write_err.take() {
+            return Poll::Ready(Err(e));
+        }
         while !self.wbuf.is_empty() {
             let n = ready!(tokio_util::io::poll_write_buf(
                 Pin::new(&mut self.inner),
@@ -293,23 +293,13 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
             return Poll::Ready(Ok(0));
         }
 
-        // From here the encoded bytes are owned by `wbuf` and reported as
+        // From here the encoded chunk is owned by `wbuf` and reported as
         // written; whatever the inner stream doesn't take yet is drained by
         // the next write, flush or shutdown.
-        let mut n = 0;
-        loop {
-            let take = (buf.len() - n).min(this.codec.max_payload());
-            this.codec.encode(&buf[n..n + take], &mut this.wbuf)?;
-            n += take;
-            if n == buf.len()
-                || this.codec.chunk_per_write()
-                || this.wbuf.len() >= WRITE_BATCH
-            {
-                break;
-            }
-        }
+        let n = buf.len().min(this.codec.max_payload());
+        this.codec.encode(&buf[..n], &mut this.wbuf)?;
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
-            return Poll::Ready(Err(e));
+            this.write_err = Some(e);
         }
         Poll::Ready(Ok(n))
     }
@@ -449,6 +439,8 @@ pub(crate) mod tests {
         }
     }
 
+    impl crate::proxy::ProxyStream for Scripted {}
+
     /// `[len: u8][payload]`; a zero length frame is EOF, `0xff` ends
     /// framing, and payloads starting with `!` are dropped.
     #[derive(Default)]
@@ -493,10 +485,6 @@ pub(crate) mod tests {
             dst.put_u8(payload.len() as u8);
             dst.put_slice(payload);
             Ok(())
-        }
-
-        fn chunk_per_write(&self) -> bool {
-            self.messages
         }
     }
 
@@ -681,15 +669,41 @@ pub(crate) mod tests {
         let chunks: Vec<&[u8]> = data.chunks(100).collect();
         assert_eq!(s.get_mut().written, wire(&chunks));
 
-        // a message codec writes one chunk per call
-        let mut s = ChunkedStream::new(
-            Scripted::new(vec![]),
-            Toy {
-                max: 100,
-                messages: true,
-            },
-        );
+        // one chunk per call
+        let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
         assert_eq!(s.write(&data).await.unwrap(), 100);
+    }
+
+    #[tokio::test]
+    async fn write_error_after_accepting_is_deferred() {
+        struct Broken;
+        impl AsyncWrite for Broken {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut s = ChunkedStream::new(Broken, toy());
+        assert_eq!(s.write(b"abc").await.unwrap(), 3);
+        let err = s.flush().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

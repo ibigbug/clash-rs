@@ -564,4 +564,28 @@ mod tests {
         expected.extend_from_slice(part2);
         assert_eq!(out, expected);
     }
+
+    #[tokio::test]
+    async fn test_read_frames_split_anywhere() {
+        use crate::common::io::chunked::tests::{Scripted, Step};
+
+        let mut wire =
+            server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, b"one", 3);
+        wire.extend(server_frame(CMD_PADDING_CONTINUE, b"two"));
+        wire.extend(server_frame(CMD_PADDING_DIRECT, b"three"));
+        wire.extend_from_slice(b"raw");
+        for cut in 1..wire.len() {
+            let inner = Scripted::new(vec![
+                Step::Data(wire[..cut].to_vec()),
+                Step::Pending,
+                Step::Data(wire[cut..].to_vec()),
+            ]);
+            let mut vs =
+                new_vision_stream(Box::new(inner), TEST_UUID_STR.to_owned(), None)
+                    .unwrap();
+            let mut out = Vec::new();
+            vs.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"onetwothreeraw", "cut {cut}");
+        }
+    }
 }

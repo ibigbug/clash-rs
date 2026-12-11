@@ -356,4 +356,82 @@ mod tests {
         assert_eq!(u16::from_be_bytes([out[3], out[4]]) as usize, plain.len());
         assert_eq!(&out[TLS_HEADER_SIZE..], plain);
     }
+
+    /// A ServerHello record, then one record signed by the shadow-tls server.
+    fn handshake_wire(server_random: [u8; TLS_RANDOM_SIZE]) -> Vec<u8> {
+        let mut hello = vec![SERVER_HELLO, 0, 0, 0, 3, 3];
+        hello.extend_from_slice(&server_random);
+        hello.extend_from_slice(&[0u8; 8]);
+        let mut wire = vec![HANDSHAKE, TLS_MAJOR, TLS_MINOR.0];
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&hello);
+
+        let mut body = b"finished".to_vec();
+        xor_slice(&mut body, &kdf("password", &server_random));
+        let mut hmac = Hmac::new("password", (&server_random, &[]));
+        hmac.update(&body);
+        wire.extend_from_slice(&[APPLICATION_DATA, TLS_MAJOR, TLS_MINOR.0]);
+        wire.extend_from_slice(&((body.len() + HMAC_SIZE) as u16).to_be_bytes());
+        wire.extend_from_slice(&hmac.finalize());
+        wire.extend_from_slice(&body);
+        wire
+    }
+
+    #[tokio::test]
+    async fn bytes_read_past_handshake_reach_verified_stream() {
+        use crate::common::io::chunked::tests::{Scripted, Step};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server_random = [5u8; TLS_RANDOM_SIZE];
+        let mut wire = handshake_wire(server_random);
+        // data records the server sent right after the handshake
+        let mut enc = verified_stream(
+            Scripted::new(vec![]),
+            BytesMut::new(),
+            cert(),
+            cert(),
+            None,
+        );
+        enc.write_all(b"first").await.unwrap();
+        enc.write_all(b"second").await.unwrap();
+        enc.flush().await.unwrap();
+        wire.extend_from_slice(&enc.get_mut().written);
+
+        let mut hs =
+            ProxyTlsStream::new(Scripted::new(vec![Step::Data(wire)]), "password");
+        let mut mem = [0u8; 1024];
+        let n = hs.read(&mut mem).await.unwrap();
+        assert_eq!(mem[0], HANDSHAKE);
+        assert!(hs.state().is_some());
+        let n2 = hs.read(&mut mem[n..]).await.unwrap();
+        assert!(hs.authorized());
+        assert_eq!(&mem[n + TLS_HEADER_SIZE..n + n2], b"finished");
+
+        let (raw, leftover) = hs.into_parts();
+        let mut data = verified_stream(raw, leftover, cert(), cert(), None);
+        let mut out = Vec::new();
+        data.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"firstsecond");
+    }
+
+    #[tokio::test]
+    async fn fake_request_returns_buffered_bytes_raw() {
+        use crate::common::io::chunked::tests::{Scripted, Step};
+        use tokio::io::AsyncReadExt;
+
+        let server_random = [5u8; TLS_RANDOM_SIZE];
+        let wire = handshake_wire(server_random);
+        let hello_len =
+            TLS_HEADER_SIZE + u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        let mut hs = ProxyTlsStream::new(
+            Scripted::new(vec![Step::Data(wire.clone())]),
+            "password",
+        );
+        let mut mem = [0u8; 1024];
+        assert_eq!(hs.read(&mut mem).await.unwrap(), hello_len);
+        hs.set_fake_request();
+        let mut out = Vec::new();
+        hs.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, &wire[hello_len..]);
+    }
 }
