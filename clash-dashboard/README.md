@@ -11,6 +11,15 @@ A web dashboard for [clash-rs](https://github.com/watfaq/clash-rs) proxy softwar
 - **TanStack Query v5** for REST data fetching
 - **uPlot** for real-time traffic charts
 - **lucide-react** for icons
+- **@anthropic-ai/sdk** and plain `fetch` for the AI Assistant; **react-markdown** + **remark-gfm** for its replies
+
+## AI Assistant
+
+The Assistant page (`src/pages/Chat.tsx`) chats with a model from the browser and runs tools through the core's MCP endpoint (`/mcp`, on by default), authenticated with the controller secret. Tools that are not read-only wait for the user to allow them.
+
+- Providers: Anthropic (`src/lib/chat/anthropic.ts`) and any OpenAI-compatible Chat Completions endpoint (`src/lib/chat/openai.ts`). Shared config, approval and tool execution live in `src/lib/chat/common.ts`.
+- Keys and provider settings are kept in `localStorage['clash-chat-config']` and sent only to the configured endpoint, which must allow browser CORS.
+- Settings → MCP (`src/components/McpSettings.tsx`) shows the endpoint for AI agents and lists or revokes authorized agents.
 
 ## Development
 

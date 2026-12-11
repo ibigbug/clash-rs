@@ -1,11 +1,8 @@
 //! Connection-handling logic for the AnyTLS inbound listener.
 
-use super::{
-    datagram::InboundDatagramAnytls,
-    framing::{
-        CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_WASTE,
-        UDP_OVER_TCP_V2_MAGIC_HOST, read_frame, write_frame,
-    },
+use super::framing::{
+    CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_WASTE,
+    UDP_OVER_TCP_V2_MAGIC_HOST, read_frame, write_frame,
 };
 use crate::{
     Dispatcher,
@@ -284,7 +281,7 @@ pub(super) async fn handle_connection(
 /// and datagrams) in CMD_PSH frames via its relay layer. So this function
 /// must set up the same CMD_PSH relay as `handle_tcp_relay`, then read the
 /// UoT connect header (`u8(isConnect=1) | SocksAddr`) from the unwrapped
-/// application stream, and pass that stream to `InboundDatagramAnytls` for
+/// application stream, and pass that stream to `FramedDatagram` for
 /// `u16(len) | payload` datagram exchange.
 async fn handle_udp_session(
     tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
@@ -303,7 +300,7 @@ async fn handle_udp_session(
     let cancel_b = cancel.clone();
     let cancel_c = cancel;
 
-    // Task A: relay_read (writes from InboundDatagramAnytls) → CMD_PSH → TLS
+    // Task A: relay_read (writes from the datagram) → CMD_PSH → TLS
     tokio::spawn(async move {
         let mut buf = vec![0u8; relay_buffer_size()];
         loop {
@@ -332,7 +329,7 @@ async fn handle_udp_session(
     });
 
     // Task B: TLS → CMD_PSH frames → relay_write (reads by
-    // InboundDatagramAnytls)
+    // the datagram)
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -399,7 +396,7 @@ async fn handle_udp_session(
     );
 
     let inner: AnyStream = Box::new(app_stream);
-    let datagram = InboundDatagramAnytls::new(inner, real_dest.clone());
+    let datagram = crate::proxy::anytls::new_datagram(inner, real_dest.clone());
 
     let sess = Session {
         network: Network::Udp,

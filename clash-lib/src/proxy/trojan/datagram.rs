@@ -1,93 +1,75 @@
-use std::{io, pin::Pin, task::Poll};
+use std::io;
 
 use bytes::{Buf, BufMut, BytesMut};
-use futures::{Sink, Stream, ready};
-use tracing::{debug, trace};
+use tokio_util::codec::{Decoder, Encoder};
+use tracing::debug;
 
 use crate::{
-    proxy::{
-        AnyStream,
-        datagram::{StreamSendState, UdpPacket},
-    },
+    proxy::datagram::UdpPacket,
     session::{SocksAddr, SocksAddrType},
 };
 
-pub struct OutboundDatagramTrojan {
-    inner: AnyStream,
+/// Trojan UDP frame: `addr | u16 len | CRLF | payload`.
+pub(crate) struct TrojanUdpCodec {
     remote_addr: SocksAddr,
-
-    /// Bytes read from the stream that don't yet make up a whole frame.
-    read_buf: BytesMut,
-
-    send: StreamSendState,
 }
 
-impl OutboundDatagramTrojan {
-    pub fn new(inner: AnyStream, remote_addr: SocksAddr) -> Self {
-        Self {
-            inner,
-            remote_addr,
-
-            read_buf: BytesMut::new(),
-
-            send: StreamSendState::Idle,
-        }
+impl TrojanUdpCodec {
+    pub(crate) fn new(remote_addr: SocksAddr) -> Self {
+        Self { remote_addr }
     }
 }
 
-impl Sink<UdpPacket> for OutboundDatagramTrojan {
-    type Error = std::io::Error;
+impl Encoder<UdpPacket> for TrojanUdpCodec {
+    type Error = io::Error;
 
-    fn poll_ready(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.send.poll_send(Pin::new(&mut this.inner), cx)
-    }
-
-    fn start_send(
-        self: std::pin::Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        // The length field is a u16; a bigger payload would be framed with a
-        // wrapped length and desync the stream for every later packet.
+    fn encode(&mut self, item: UdpPacket, dst: &mut BytesMut) -> io::Result<()> {
         let Ok(data_len) = u16::try_from(item.data.len()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("trojan udp payload too large: {}", item.data.len()),
-            ));
+            debug!(
+                "dropping oversized trojan udp packet: {} bytes",
+                item.data.len()
+            );
+            return Ok(());
         };
-        // Trojan UDP frame: addr | u16 len | CRLF | payload
-        let mut payload = BytesMut::new();
-        item.dst_addr.write_buf(&mut payload);
-        payload.put_u16(data_len);
-        payload.put_slice(b"\r\n");
-        payload.put_slice(&item.data);
-        trace!(
-            "queued trojan udp packet, frame len {}, data len {}",
-            payload.len(),
-            item.data.len()
-        );
-        self.get_mut().send.start(payload)
+        dst.reserve(item.dst_addr.size() + 4 + item.data.len());
+        item.dst_addr.write_buf(dst);
+        dst.put_u16(data_len);
+        dst.put_slice(b"\r\n");
+        dst.put_slice(&item.data);
+        Ok(())
     }
+}
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.send.poll_send(Pin::new(&mut this.inner), cx)
-    }
+impl Decoder for TrojanUdpCodec {
+    type Error = io::Error;
+    type Item = UdpPacket;
 
-    fn poll_close(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        // The sink owns the stream: shut it down so the server sees the
-        // association end instead of an idle connection.
-        let this = self.get_mut();
-        this.send.poll_close(Pin::new(&mut this.inner), cx)
+    fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
+        match parse_frame(src) {
+            Ok(Some(frame)) => {
+                let frame_len = frame.header_len + frame.data_len;
+                if src.len() < frame_len {
+                    src.reserve(frame_len - src.len());
+                    return Ok(None);
+                }
+                src.advance(frame.header_len);
+                let data = src[..frame.data_len].to_vec();
+                src.advance(frame.data_len);
+                Ok(Some(UdpPacket {
+                    data,
+                    src_addr: self.remote_addr.clone(),
+                    dst_addr: frame.addr,
+                    inbound_user: None,
+                }))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                // The stream is out of sync; drop what's buffered so it can't
+                // be re-decoded.
+                src.clear();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -99,10 +81,10 @@ struct FrameHeader {
     data_len: usize,
 }
 
-/// Parse the frame at the start of `buf`.
+/// Parse the frame header at the start of `buf`; the payload may be partial.
 ///
-/// Returns `Ok(None)` until the whole frame, payload included, is buffered,
-/// and an error if the bytes can't be a valid frame.
+/// Returns `Ok(None)` until the header is buffered, and an error if the bytes
+/// can't be a valid frame.
 fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
     let Some(&atyp) = buf.first() else {
         return Ok(None);
@@ -136,72 +118,12 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
             "invalid trojan udp frame: missing CRLF",
         ));
     }
-    if buf.len() < header_len + data_len {
-        return Ok(None);
-    }
 
     Ok(Some(FrameHeader {
         addr,
         header_len,
         data_len,
     }))
-}
-
-impl Stream for OutboundDatagramTrojan {
-    type Item = UdpPacket;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-
-        // Bytes are buffered across polls, so a frame split over several
-        // reads (or interrupted by Pending) is reassembled, not lost.
-        loop {
-            match parse_frame(&this.read_buf) {
-                Ok(Some(frame)) => {
-                    this.read_buf.advance(frame.header_len);
-                    let data = this.read_buf.split_to(frame.data_len);
-                    return Poll::Ready(Some(UdpPacket {
-                        data: data.to_vec(),
-                        src_addr: this.remote_addr.clone(),
-                        dst_addr: frame.addr,
-                        inbound_user: None,
-                    }));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    // The stream is out of sync; nothing after this can be
-                    // trusted.
-                    debug!("invalid trojan udp frame: {}", err);
-                    return Poll::Ready(None);
-                }
-            }
-
-            this.read_buf.reserve(4096);
-            match ready!(tokio_util::io::poll_read_buf(
-                Pin::new(&mut this.inner),
-                cx,
-                &mut this.read_buf
-            )) {
-                Ok(0) => {
-                    if !this.read_buf.is_empty() {
-                        debug!(
-                            "trojan udp stream ended mid-frame, {} bytes left",
-                            this.read_buf.len()
-                        );
-                    }
-                    return Poll::Ready(None);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    debug!("failed to read from trojan udp stream: {}", err);
-                    return Poll::Ready(None);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -215,7 +137,19 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
+    use crate::proxy::{
+        AnyStream,
+        datagram::{FramedDatagram, SplitStream},
+    };
     use std::io;
+    use tokio::io::AsyncReadExt;
+
+    fn new_datagram(
+        io: AnyStream,
+        remote_addr: SocksAddr,
+    ) -> FramedDatagram<TrojanUdpCodec> {
+        FramedDatagram::new(io, TrojanUdpCodec::new(remote_addr), "trojan")
+    }
 
     struct ChunkedStream {
         buf: Vec<u8>,
@@ -267,7 +201,7 @@ mod tests {
             chunk_size: 3,
         });
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut sink = OutboundDatagramTrojan::new(stream, remote_addr.clone());
+        let mut sink = new_datagram(stream, remote_addr.clone());
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let payload = b"hello trojan udp payload with enough length";
@@ -280,59 +214,6 @@ mod tests {
 
         sink.send(packet).await.expect("send must succeed");
     }
-
-    /// Feeds a fixed byte string in tiny pieces, returning `Pending` (and
-    /// waking itself) between pieces, like a slow TCP stream.
-    struct TrickleStream {
-        data: Vec<u8>,
-        pos: usize,
-        pending: bool,
-    }
-
-    impl AsyncRead for TrickleStream {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            if self.pending {
-                self.pending = false;
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            self.pending = true;
-            let end = (self.pos + 1).min(self.data.len());
-            buf.put_slice(&self.data[self.pos..end]);
-            self.pos = end;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncWrite for TrickleStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl crate::proxy::ProxyStream for TrickleStream {}
 
     fn frame(addr: &SocksAddr, data: &[u8]) -> Vec<u8> {
         let mut buf = BytesMut::new();
@@ -355,12 +236,11 @@ mod tests {
         data.extend(frame(&domain, b"third packet"));
 
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut stream = OutboundDatagramTrojan::new(
-            Box::new(TrickleStream {
-                data,
-                pos: 0,
-                pending: false,
-            }),
+        let mut stream = new_datagram(
+            Box::new(SplitStream::new(
+                &data,
+                &(1..data.len()).collect::<Vec<_>>(),
+            )),
             remote_addr,
         );
 
@@ -374,21 +254,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trojan_datagram_rejects_oversized_payload() {
-        let (client_io, _server_io) = tokio::io::duplex(4096);
+    async fn test_trojan_datagram_drops_oversized_payload() {
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 17);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client =
-            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
-        let err = client
-            .send(UdpPacket {
-                data: vec![0; u16::MAX as usize + 1],
-                src_addr: remote_addr,
-                dst_addr: "8.8.8.8:53".parse().unwrap(),
-                inbound_user: None,
-            })
+        let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        client
+            .send(UdpPacket::new(
+                vec![0; u16::MAX as usize + 1],
+                remote_addr.clone(),
+                dst.clone(),
+            ))
             .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            .expect("oversized packet is dropped, not an error");
+        client
+            .send(UdpPacket::new(b"next".to_vec(), remote_addr, dst.clone()))
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        let mut out = Vec::new();
+        server_io.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, frame(&dst, b"next"));
+    }
+
+    #[tokio::test]
+    async fn test_trojan_datagram_split_at_every_offset() {
+        let domain = SocksAddr::try_from(("example.com".to_owned(), 53)).unwrap();
+        let mut data = frame(&domain, b"first");
+        data.extend(frame(&domain, b"second"));
+        for split in 0..=data.len() {
+            let mut d = new_datagram(
+                Box::new(SplitStream::new(&data, &[split])),
+                "1.1.1.1:443".parse().unwrap(),
+            );
+            assert_eq!(d.next().await.unwrap().data, b"first", "split {split}");
+            assert_eq!(d.next().await.unwrap().data, b"second", "split {split}");
+            assert!(d.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_trojan_decode_error_ends_stream_without_spinning() {
+        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let mut data = frame(&addr, b"ok");
+        data.push(0xff); // invalid address type
+        data.extend(frame(&addr, b"never"));
+        let mut d = new_datagram(
+            Box::new(SplitStream::new(&data, &[])),
+            "1.1.1.1:443".parse().unwrap(),
+        );
+        assert_eq!(d.next().await.unwrap().data, b"ok");
+        for _ in 0..3 {
+            let next =
+                tokio::time::timeout(std::time::Duration::from_secs(1), d.next())
+                    .await
+                    .expect("must not hang");
+            assert!(next.is_none());
+        }
+
+        let mut codec = TrojanUdpCodec::new(addr);
+        let mut buf = BytesMut::from(&[0xffu8, 1, 2, 3][..]);
+        assert!(codec.decode(&mut buf).is_err());
+        assert!(buf.is_empty(), "bad bytes must be discarded");
     }
 
     #[test]
@@ -398,22 +325,65 @@ mod tests {
         let crlf = addr.size() + 2;
         data[crlf] = b'X';
         assert!(parse_frame(&data).is_err());
-        // A prefix of a valid frame is just incomplete.
+        // A prefix of a valid header is just incomplete.
         let ok = frame(&addr, b"xyz");
-        for end in 0..ok.len() {
+        let header_len = addr.size() + 4;
+        for end in 0..header_len {
             assert!(parse_frame(&ok[..end]).unwrap().is_none(), "prefix {end}");
         }
-        assert!(parse_frame(&ok).unwrap().is_some());
+        assert!(parse_frame(&ok[..header_len]).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_trojan_decode_reserves_rest_of_frame() {
+        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let full = frame(&addr, &vec![5u8; u16::MAX as usize]);
+        let mut codec = TrojanUdpCodec::new(addr);
+        let mut buf = BytesMut::with_capacity(8192);
+        buf.extend_from_slice(&full[..8192]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.capacity() >= full.len());
+        buf.extend_from_slice(&full[8192..]);
+        let p = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(p.data.len(), u16::MAX as usize);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_trojan_datagram_u16_max_roundtrip_in_two_reads() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 17);
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let max = vec![6u8; u16::MAX as usize];
+        client
+            .send(UdpPacket::new(
+                max.clone(),
+                remote_addr.clone(),
+                dst.clone(),
+            ))
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        let mut server_io = server_io;
+        let mut wire = Vec::new();
+        server_io.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, frame(&dst, &max));
+
+        let io = SplitStream::new(&wire, &[]);
+        let reads = io.reads.clone();
+        let mut server = new_datagram(Box::new(io), remote_addr);
+        let p = server.next().await.unwrap();
+        assert_eq!((p.dst_addr, p.data), (dst, max));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
     async fn test_trojan_datagram_roundtrip() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client =
-            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
-        let mut server =
-            OutboundDatagramTrojan::new(Box::new(server_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let mut server = new_datagram(Box::new(server_io), remote_addr.clone());
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let test_payload = b"roundtrip trojan udp packet data";
@@ -438,10 +408,8 @@ mod tests {
     async fn test_trojan_datagram_close_shuts_stream_down() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client =
-            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
-        let mut server =
-            OutboundDatagramTrojan::new(Box::new(server_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let mut server = new_datagram(Box::new(server_io), remote_addr.clone());
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         client

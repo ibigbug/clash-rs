@@ -321,3 +321,32 @@ body {
   0%, 100% { opacity: 0.75; transform: scale(1); }
   50% { opacity: 0; transform: scale(2); }
 }
+
+/* Assistant replies rendered from Markdown */
+.chat-md { line-height: 1.65; overflow-wrap: anywhere; }
+.chat-md > * + * { margin-top: 0.6em; }
+.chat-md h1, .chat-md h2, .chat-md h3, .chat-md h4 { font-weight: 600; margin-top: 1em; }
+.chat-md h1 { font-size: 1.2em; }
+.chat-md h2 { font-size: 1.1em; }
+.chat-md h3, .chat-md h4 { font-size: 1em; }
+.chat-md strong { font-weight: 600; }
+.chat-md ul { list-style: disc; padding-left: 1.4em; }
+.chat-md ol { list-style: decimal; padding-left: 1.4em; }
+.chat-md li + li { margin-top: 0.2em; }
+.chat-md a { color: #0071e3; text-decoration: underline; }
+.chat-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; background: var(--color-fill-medium); padding: 0.1em 0.35em; border-radius: 5px; }
+.chat-md pre { background: var(--color-fill-subtle); padding: 0.75em 0.9em; border-radius: 10px; overflow-x: auto; }
+.chat-md pre code { background: none; padding: 0; }
+.chat-md blockquote { border-left: 3px solid var(--color-separator); padding-left: 0.8em; color: var(--color-text-secondary); }
+.chat-md table { border-collapse: collapse; font-size: 0.92em; display: block; overflow-x: auto; }
+.chat-md th, .chat-md td { border: 1px solid var(--color-separator); padding: 0.3em 0.6em; text-align: left; }
+.chat-md th { font-weight: 600; background: var(--color-fill-subtle); }
+
+/* The assistant entry stands apart from the plain nav pills */
+.assistant-pill {
+  background: linear-gradient(135deg, #5e5ce6 0%, #0071e3 55%, #30b0c7 100%);
+  box-shadow: 0 2px 8px rgba(94, 92, 230, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.assistant-pill:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgba(94, 92, 230, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25); }
+.assistant-pill.is-active { box-shadow: 0 0 0 2px rgba(94, 92, 230, 0.35), 0 4px 14px rgba(94, 92, 230, 0.45); }

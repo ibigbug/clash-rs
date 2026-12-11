@@ -589,7 +589,7 @@ impl HysteriaConnection {
             sess,
             session_id
         );
-        HysteriaDatagramOutbound::new(
+        super::datagram::new_datagram(
             session_id,
             self.clone(),
             sess.destination.clone(),

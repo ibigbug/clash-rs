@@ -283,6 +283,7 @@ pub struct Controller {
     #[serde(default = "crate::common::utils::default_bool_true")]
     #[educe(Default = true)]
     pub cors_allow_private_network: bool,
+    pub mcp: bool,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -9,6 +9,8 @@ use crate::{RuntimeComponents, app::process::ProcessControl};
 mod embedded_dashboard;
 pub(crate) mod handlers;
 mod ipc;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod middlewares;
 mod runner;
 mod tcp;

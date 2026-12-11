@@ -54,10 +54,13 @@ pub async fn serve_tcp(
         .route_layer(AuthMiddlewareLayer::new(auth_secret))
         .layer(middleware::from_fn_with_state(guard, guard_request));
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
-    axum::serve(listener, app.into_make_service())
-        .await
-        .map_err(|x| {
-            error!("TCP API server error: {}", x);
-            crate::Error::Operation(format!("API server error: {x}"))
-        })
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|x| {
+        error!("TCP API server error: {}", x);
+        crate::Error::Operation(format!("API server error: {x}"))
+    })
 }

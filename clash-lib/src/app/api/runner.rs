@@ -83,6 +83,18 @@ impl Runner for ApiRunner {
             has_secret,
         ));
 
+        #[cfg(feature = "mcp")]
+        let mcp_cors = CorsLayer::new()
+            .allow_methods([Method::GET, Method::POST, Method::DELETE])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("mcp-protocol-version"),
+                header::HeaderName::from_static("mcp-method"),
+                header::HeaderName::from_static("mcp-name"),
+            ])
+            .allow_private_network(controller_cfg.cors_allow_private_network)
+            .allow_origin(origin_policy.cors_allow_origin());
         let cors = CorsLayer::new()
             .allow_methods([
                 Method::GET,
@@ -101,8 +113,23 @@ impl Runner for ApiRunner {
             process: self.process.clone(),
         });
         let cancellation_token = self.cancellation_token.clone();
+        #[cfg(feature = "mcp")]
+        let mcp_state = controller_cfg.mcp.then(|| {
+            super::mcp::McpShared::new(
+                &cwd,
+                controller_cfg.secret.clone(),
+                components.clone(),
+            )
+            .inspect_err(|e| {
+                error!("MCP OAuth disabled, cannot open its state: {e}")
+            })
+            .ok()
+        });
+        #[cfg(feature = "mcp")]
+        let (mcp_components, log_source) =
+            (components.clone(), self.log_source.clone());
         let handle = tokio::spawn(async move {
-            let mut router = Router::new()
+            let router = Router::new()
                 .route("/", get(handlers::hello::handle))
                 .route("/logs", get(handlers::log::handle))
                 .route("/traffic", get(handlers::traffic::handle))
@@ -134,13 +161,33 @@ impl Runner for ApiRunner {
                 )
                 .nest("/flows", handlers::flows::routes(components.clone()))
                 .nest("/cache", handlers::cache::routes(components.clone()))
-                .nest("/dns", handlers::dns::routes(components))
+                .nest("/dns", handlers::dns::routes(components));
+            let mut router = router
                 .layer(middleware::from_fn(
                     middlewares::fix_json_content_type::fix_content_type,
                 ))
                 .route_layer(cors)
                 .with_state(app_state)
                 .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
+
+            #[cfg(feature = "mcp")]
+            if let Some(shared) = mcp_state {
+                let cancel = cancellation_token.child_token();
+                let tools = super::mcp::ClashMcp::new(
+                    mcp_components,
+                    router.clone(),
+                    super::mcp::LogBuffer::spawn(&log_source, cancel.clone()),
+                );
+                router = router.merge(
+                    super::mcp::routes(
+                        tools,
+                        shared,
+                        controller_cfg.secret.clone(),
+                        cancel,
+                    )
+                    .route_layer(mcp_cors),
+                );
+            }
 
             if let Some(external_ui) = controller_cfg
                 .external_ui

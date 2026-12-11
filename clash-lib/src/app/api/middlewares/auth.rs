@@ -88,6 +88,10 @@ where
         if path == "/ui" || path.starts_with("/ui/") {
             return Box::pin(self.inner.call(req));
         }
+        #[cfg(feature = "mcp")]
+        if crate::app::api::mcp::is_public_path(path) {
+            return Box::pin(self.inner.call(req));
+        }
 
         let unauthorised = Response::builder()
             .status(http::StatusCode::UNAUTHORIZED)
