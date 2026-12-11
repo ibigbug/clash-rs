@@ -81,7 +81,8 @@ impl Stream for WsMessages {
             match msg {
                 Message::Binary(data) => return Poll::Ready(Some(Ok(data))),
                 Message::Close(_) => self.closing = true,
-                // tungstenite answers Pings itself; control frames carry no data.
+                // tungstenite answers Pings itself; control frames carry no
+                // data.
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 Message::Text(_) => {
                     return Poll::Ready(Some(Err(new_io_error(
