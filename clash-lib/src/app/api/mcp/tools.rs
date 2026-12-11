@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    audit,
     logs::LogBuffer,
     oauth::McpAuth,
     store::{SCOPE_ADMIN, SCOPE_WRITE},
@@ -1140,6 +1141,220 @@ impl ClashMcp {
                      matched rule, then reload.",
         }))
     }
+
+    #[tool(
+        description = "Check the loaded configuration for problems: proxies open \
+                       to the LAN without a password, weak controller secrets, \
+                       rules that never match or are hidden by earlier ones, empty \
+                       or unused proxy groups, and DNS/TUN settings that conflict. \
+                       Returns findings with severity and a fix. Changes nothing.",
+        annotations(read_only_hint = true)
+    )]
+    async fn audit_config(&self) -> Result<CallToolResult, ErrorData> {
+        let c = self.comps();
+        let findings = audit::audit(&c.config_facts, &rule_views(&c));
+        ok(json!({
+            "summary": summarize(&findings),
+            "findings": to_json(&findings)?,
+        }))
+    }
+
+    #[tool(
+        description = "Look for DNS and routing leaks: rules that resolve proxied \
+                       domains with local DNS, plain-text nameservers, DNS or IPv6 \
+                       traffic that bypasses TUN. With probe, also compares the \
+                       public IP seen through DIRECT and through the proxy (via \
+                       api.ipify.org) and asks which resolver reaches \
+                       authoritative DNS (whoami.akamai.net). Changes nothing.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn check_leaks(
+        &self,
+        Parameters(args): Parameters<CheckLeaksArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let c = self.comps();
+        let mut findings = audit::static_leaks(
+            &c.config_facts,
+            &rule_views(&c),
+            host_has_global_v6(),
+        );
+        let mut probe = Value::Null;
+        if args.probe.unwrap_or(false) {
+            let (p, extra) = leak_probe(&c, args.via).await;
+            probe = p;
+            findings.extend(extra);
+        }
+        findings.sort_by_key(|f| f.severity);
+        ok(json!({
+            "summary": summarize(&findings),
+            "findings": to_json(&findings)?,
+            "probe": probe,
+        }))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CheckLeaksArgs {
+    /// Also run live checks: public IP via DIRECT and via the proxy, and the
+    /// resolver that reaches authoritative DNS. Default false.
+    probe: Option<bool>,
+    /// Proxy or group to compare against DIRECT. Defaults to the target of
+    /// the final MATCH rule (GLOBAL in global mode).
+    via: Option<String>,
+}
+
+fn rule_views(c: &RuntimeComponents) -> Vec<audit::RuleView> {
+    c.router
+        .get_all_rules()
+        .iter()
+        .map(|r| r.matcher())
+        .map(|r| audit::RuleView {
+            kind: r.type_name().to_owned(),
+            payload: r.payload(),
+            target: r.target().to_owned(),
+            resolves_ip: r.should_resolve_ip(),
+            src: r.type_name() == "IPCIDR" && r.to_string().contains(" src "),
+        })
+        .collect()
+}
+
+fn summarize(findings: &[audit::Finding]) -> Value {
+    let mut counts = serde_json::Map::new();
+    for f in findings {
+        let key = serde_json::to_value(f.severity)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let n = counts.get(&key).and_then(Value::as_u64).unwrap_or(0);
+        counts.insert(key, (n + 1).into());
+    }
+    Value::Object(counts)
+}
+
+fn host_has_global_v6() -> bool {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    NetworkInterface::show()
+        .unwrap_or_default()
+        .iter()
+        .any(|i| {
+            i.addr.iter().any(|a| {
+            matches!(a, Addr::V6(v6) if super::fetch::is_public(IpAddr::V6(v6.ip)))
+        })
+        })
+}
+
+const IP_ECHO: &str = "api.ipify.org";
+const RESOLVER_ECHO: &str = "whoami.akamai.net";
+
+async fn public_ip_via(
+    handler: &crate::proxy::AnyOutboundHandler,
+    resolver: crate::app::dns::ThreadSafeDNSResolver,
+) -> Result<IpAddr, String> {
+    let dest =
+        SocksAddr::try_from((IP_ECHO.to_owned(), 443)).map_err(|e| e.to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(IP_ECHO)
+        .map_err(|e| e.to_string())?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::fetch::https_get_via(handler, dest, name, IP_ECHO, "/", resolver, 64),
+    )
+    .await
+    .map_err(|_| "timed out".to_owned())??;
+    String::from_utf8_lossy(&body)
+        .trim()
+        .parse()
+        .map_err(|_| "unexpected answer".to_owned())
+}
+
+async fn leak_probe(
+    c: &RuntimeComponents,
+    via: Option<String>,
+) -> (Value, Vec<audit::Finding>) {
+    let om = c.outbound_manager.clone();
+    let via = match via {
+        Some(v) => v,
+        None => match c.dispatcher.get_mode().await {
+            RunMode::Global => "GLOBAL".to_owned(),
+            _ => c
+                .router
+                .get_all_rules()
+                .iter()
+                .map(|r| r.matcher())
+                .find(|r| r.type_name() == "Match")
+                .map(|r| r.target().to_owned())
+                .unwrap_or_else(|| "DIRECT".to_owned()),
+        },
+    };
+    let resolver = c.dns_resolver.clone();
+    let direct = match om.get_outbound("DIRECT").await {
+        Some(d) => public_ip_via(&d, resolver.clone()).await,
+        None => Err("no DIRECT outbound".into()),
+    };
+    let proxied = if via == "DIRECT" {
+        Err("the comparison target is DIRECT; pass `via`".to_owned())
+    } else {
+        match om.get_outbound(&via).await {
+            Some(h) => public_ip_via(&h, resolver.clone()).await,
+            None => Err(format!("no proxy or group named {via}")),
+        }
+    };
+    let dns_egress = tokio::time::timeout(
+        Duration::from_secs(10),
+        resolver.resolve(RESOLVER_ECHO, false),
+    )
+    .await
+    .map_err(|_| "timed out".to_owned())
+    .and_then(|r| r.map_err(|e| e.to_string()))
+    .and_then(|ip| ip.ok_or_else(|| "no answer".to_owned()));
+
+    let mut findings = vec![];
+    if let (Ok(d), Ok(p)) = (&direct, &proxied)
+        && d == p
+    {
+        findings.push(audit::Finding::probe(
+            "exit-ip-unchanged",
+            audit::Severity::High,
+            format!("Traffic through {via} leaves from your own IP"),
+            format!("{IP_ECHO} saw {d} both through DIRECT and through {via}."),
+            format!("Check that {via} selects a working proxy, not DIRECT."),
+        ));
+    }
+    if let Ok(ip) = &dns_egress {
+        let own = direct.as_ref().is_ok_and(|d| d == ip);
+        findings.push(audit::Finding::probe(
+            "dns-egress",
+            if own {
+                audit::Severity::Medium
+            } else {
+                audit::Severity::Info
+            },
+            format!("Authoritative DNS sees lookups from {ip}"),
+            if own {
+                "Lookups reach authoritative servers from your own public IP, so \
+                 they are not hidden by the proxy."
+                    .to_owned()
+            } else {
+                format!(
+                    "{ip} is the resolver that queries on your behalf. If it is \
+                     your ISP's, the ISP sees every name you look up."
+                )
+            },
+            "Use DoH/DoT nameservers, or route DNS through the proxy.".to_owned(),
+        ));
+    }
+    let show = |r: &Result<IpAddr, String>| match r {
+        Ok(ip) => json!({ "ip": ip }),
+        Err(e) => json!({ "error": e }),
+    };
+    (
+        json!({
+            "via": via,
+            "direct": show(&direct),
+            "proxied": show(&proxied),
+            "dnsEgress": show(&dns_egress),
+        }),
+        findings,
+    )
 }
 
 #[tool_handler]
