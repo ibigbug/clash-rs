@@ -328,14 +328,47 @@ async fn spinning_guest_code_does_not_block_the_runtime() {
 
 #[tokio::test]
 async fn memory_limit_stops_a_greedy_plugin() {
-    let h = handler("alloc-port: 1");
-    let target = echo_tcp().await;
+    // A live target, so only the failed allocation can fail the connect.
+    let greedy = echo_tcp().await;
+    let h = handler(&format!("alloc-port: {}", greedy.port()));
     let bad = Session {
-        destination: SocksAddr::Ip("127.0.0.1:1".parse().unwrap()),
+        destination: SocksAddr::Ip(greedy),
         ..Default::default()
     };
     assert!(h.connect_stream(&bad, resolver()).await.is_err());
-    assert_echo(&h, target).await;
+    assert_echo(&h, echo_tcp().await).await;
+}
+
+#[tokio::test]
+async fn spinning_plugin_stops_once_its_caller_is_gone() {
+    let h = Arc::new(handler("spin-port: 1"));
+    assert_echo(&h, echo_tcp().await).await;
+    let stopped = h.instance.lock().await.as_ref().unwrap().stopped();
+    let spinning = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let bad = Session {
+                destination: SocksAddr::Ip("127.0.0.1:1".parse().unwrap()),
+                ..Default::default()
+            };
+            let _ = h.connect_stream(&bad, resolver()).await;
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    spinning.abort();
+    assert_stops(stopped).await;
+    assert_echo(&h, echo_tcp().await).await;
+}
+
+#[test]
+fn memory_budget_covers_all_memories_together() {
+    use wasmtime::ResourceLimiter;
+    let mut b = super::engine::MemoryBudget::default();
+    let half = super::engine::MEMORY_LIMIT / 2;
+    assert!(b.memory_growing(0, half, None).unwrap());
+    assert!(b.memory_growing(0, half, None).unwrap());
+    assert!(!b.memory_growing(0, 1 << 16, None).unwrap());
+    assert!(!b.memory_growing(half, half + (1 << 16), None).unwrap());
 }
 
 #[tokio::test]

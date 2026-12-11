@@ -4,7 +4,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
-    sync::{Arc, LazyLock, Once},
+    sync::{
+        Arc, LazyLock, Once,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -19,7 +22,7 @@ use tokio_util::sync::{
 };
 use tracing::{debug, error, info, trace, warn};
 use wasmtime::{
-    Config, Engine, Store, StoreLimits, StoreLimitsBuilder,
+    Config, Engine, ResourceLimiter, Store, UpdateDeadline,
     component::{
         Accessor, Component, HasData, Linker, Resource, ResourceTable, StreamReader,
     },
@@ -71,7 +74,7 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 });
 
 /// Linear memory one plugin instance may use.
-const MEMORY_LIMIT: usize = 512 << 20;
+pub(super) const MEMORY_LIMIT: usize = 512 << 20;
 /// Resources (dialers, streams) one plugin instance may hold.
 const TABLE_LIMIT: usize = 64 * 1024;
 /// How often running guest code yields to other tasks.
@@ -82,6 +85,69 @@ const MAX_PACKET: usize = 65535;
 const MAX_HOST: usize = 255;
 /// Longest message a plugin may log, in bytes.
 const MAX_LOG: usize = 4096;
+/// Ticks of guest code running with no open connection before the instance
+/// is stopped.
+const ORPHAN_TICKS: u32 = 100;
+
+/// Caps the linear memory of all of an instance's memories together.
+#[derive(Default)]
+pub(super) struct MemoryBudget {
+    used: usize,
+}
+
+impl ResourceLimiter for MemoryBudget {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let total = self.used - current + desired;
+        if total > MEMORY_LIMIT {
+            return Ok(false);
+        }
+        self.used = total;
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Connections an instance has open, and whether it has finished starting.
+#[derive(Default)]
+struct Usage {
+    open: AtomicUsize,
+    serving: AtomicBool,
+}
+
+/// Counts one open connection while it lives.
+struct OpenConn(Arc<Usage>);
+
+impl OpenConn {
+    fn new(usage: &Arc<Usage>) -> Self {
+        usage.open.fetch_add(1, Ordering::Relaxed);
+        Self(usage.clone())
+    }
+}
+
+impl Drop for OpenConn {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl std::fmt::Debug for OpenConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenConn")
+    }
+}
 
 fn start_epoch_ticker() {
     static TICKER: Once = Once::new();
@@ -137,7 +203,9 @@ impl LoadedPlugin {
 pub struct State {
     table: ResourceTable,
     wasi: WasiCtx,
-    limits: StoreLimits,
+    limits: MemoryBudget,
+    usage: Arc<Usage>,
+    orphan_ticks: u32,
     plugin: String,
 }
 
@@ -279,7 +347,7 @@ fn bridge<T: Send + 'static>(
     accessor.with(|mut a| match stream {
         Ok(stream) => {
             let (r, w) = tokio::io::split(stream);
-            tx.pipe(&mut a, WriteConsumer::new(w))?;
+            tx.pipe(&mut a, WriteConsumer::new(w, d.closed.clone()))?;
             let r = UntilClosed::new(r, &d.closed);
             Ok(Ok(StreamReader::new(&mut a, ReadProducer::new(r))?))
         }
@@ -431,15 +499,23 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
         let done = d.closed.child_token();
         let stream = stream.take_until(Box::pin(done.clone().cancelled_owned()));
         let (out, mut queued) = mpsc::channel::<UdpPacket>(64);
+        let closed = d.closed.clone();
         tokio::spawn(async move {
-            while let Some(pkt) = queued.recv().await {
-                match sink.send(pkt).await {
-                    Ok(()) => {}
-                    Err(e) if is_sink_closed(&e) => break,
-                    Err(e) => trace!("plugin udp send failed: {e}"),
+            let send = async {
+                while let Some(pkt) = queued.recv().await {
+                    match sink.send(pkt).await {
+                        Ok(()) => {}
+                        Err(e) if is_sink_closed(&e) => break,
+                        Err(e) => trace!("plugin udp send failed: {e}"),
+                    }
                 }
+                let _ = sink.close().await;
+            };
+            // A stuck upstream must not keep the socket once the app is gone.
+            tokio::select! {
+                _ = send => {}
+                _ = closed.cancelled() => {}
             }
-            let _ = sink.close().await;
             done.cancel();
         });
         accessor.with(|mut a| {
@@ -494,6 +570,7 @@ pub struct Instance {
     supports_udp: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     stopped: CancellationToken,
+    usage: Arc<Usage>,
 }
 
 impl Instance {
@@ -502,6 +579,7 @@ impl Instance {
         options: String,
     ) -> Result<Self, String> {
         start_epoch_ticker();
+        let usage = Arc::new(Usage::default());
         let mut table = ResourceTable::new();
         table.set_max_capacity(TABLE_LIMIT);
         let mut store = Store::new(
@@ -509,15 +587,30 @@ impl Instance {
             State {
                 table,
                 wasi: WasiCtx::builder().build(),
-                limits: StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).build(),
+                limits: MemoryBudget::default(),
+                usage: usage.clone(),
+                orphan_ticks: 0,
                 plugin: plugin.name.clone(),
             },
         );
         store.limiter(|s| &mut s.limits);
         // Guest code that runs without awaiting yields every tick instead of
-        // holding a runtime thread.
+        // holding a runtime thread; once no connection is open, it is stopped.
         store.set_epoch_deadline(1);
-        store.epoch_deadline_async_yield_and_update(1);
+        store.epoch_deadline_callback(|mut s| {
+            let s = s.data_mut();
+            let orphaned = s.usage.serving.load(Ordering::Relaxed)
+                && s.usage.open.load(Ordering::Relaxed) == 0;
+            s.orphan_ticks = if orphaned { s.orphan_ticks + 1 } else { 0 };
+            if s.orphan_ticks >= ORPHAN_TICKS {
+                warn!(
+                    plugin = s.plugin,
+                    "stopping plugin code that runs with no connection open"
+                );
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            Ok(UpdateDeadline::Yield(1))
+        });
         let instance = plugin
             .pre
             .instantiate_async(&mut store)
@@ -545,10 +638,12 @@ impl Instance {
         let supports_udp = ready_rx
             .await
             .map_err(|_| "plugin instance stopped during start".to_owned())??;
+        usage.serving.store(true, Ordering::Relaxed);
         Ok(Self {
             commands,
             supports_udp,
             stopped,
+            usage,
         })
     }
 
@@ -575,6 +670,7 @@ impl Instance {
         let app = AppStream {
             inner: app,
             _closed: dialer.closed.clone().drop_guard(),
+            _open: OpenConn::new(&self.usage),
         };
         let (done, rx) = oneshot::channel();
         self.send(Command::Stream {
@@ -595,7 +691,9 @@ impl Instance {
             crate::proxy::channel_datagram::ChannelDatagram::channel(256);
         // The app dropping the datagram closes the connection.
         let (watch, closed) = (to_app.clone(), dialer.closed.clone());
+        let open = OpenConn::new(&self.usage);
         tokio::spawn(async move {
+            let _open = open;
             tokio::select! {
                 _ = watch.closed() => closed.cancel(),
                 _ = closed.cancelled() => {}
@@ -656,6 +754,7 @@ async fn drive(
                 app,
                 done,
             } => {
+                let closed = dialer.0.closed.clone();
                 let (app_r, app_w) = tokio::io::split(app);
                 let (app_r, app_w) =
                     (Guarded(app_r, live.clone()), Guarded(app_w, live));
@@ -676,7 +775,7 @@ async fn drive(
                                 // connected.
                                 rx.close(&mut a)
                             } else {
-                                rx.pipe(&mut a, WriteConsumer::new(app_w))
+                                rx.pipe(&mut a, WriteConsumer::new(app_w, closed))
                             }
                         })?;
                     }
@@ -784,6 +883,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Guarded<T> {
 pub struct AppStream {
     inner: tokio::io::DuplexStream,
     _closed: DropGuard,
+    _open: OpenConn,
 }
 
 impl AsyncRead for AppStream {

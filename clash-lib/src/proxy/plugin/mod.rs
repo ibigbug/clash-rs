@@ -43,13 +43,18 @@ pub async fn load(
     defs: &HashMap<String, PluginDef>,
     cwd: &Path,
 ) -> Result<Plugins, Error> {
-    // block_in_place, not spawn_blocking: compiling on a pool thread left
-    // ~40 MiB more resident for a Python plugin, even after malloc_trim.
+    // block_in_place where possible: compiling on a pool thread left ~40 MiB
+    // more resident for a Python plugin, even after malloc_trim.
     let plugins = match tokio::runtime::Handle::current().runtime_flavor() {
         tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| load_blocking(defs, cwd))
         }
-        _ => load_blocking(defs, cwd),
+        _ => {
+            let (defs, cwd) = (defs.clone(), cwd.to_owned());
+            tokio::task::spawn_blocking(move || load_blocking(&defs, &cwd))
+                .await
+                .map_err(|e| Error::InvalidConfig(format!("loading plugins: {e}")))?
+        }
     }?;
     // Compiling a large component (e.g. a Python one) leaves hundreds of MB
     // of freed heap that glibc keeps otherwise.

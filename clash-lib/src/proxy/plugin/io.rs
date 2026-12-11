@@ -3,6 +3,7 @@
 use std::{
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -10,7 +11,7 @@ use futures::{SinkExt, Stream, StreamExt};
 
 use crate::proxy::datagram::UdpPacket;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio_util::sync::PollSender;
+use tokio_util::sync::{CancellationToken, PollSender};
 use wasmtime::{
     AsContextMut, StoreContextMut,
     component::{Destination, Source, StreamConsumer, StreamProducer, StreamResult},
@@ -74,31 +75,44 @@ where
     }
 }
 
+/// How long queued writes may still drain after the app closes the connection.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
 /// Drains a guest-written stream into an `AsyncWrite`.
 ///
 /// Writes go through a task so that flushes (e.g. TLS records) happen even
 /// when the guest stops writing, and the writer is shut down once the guest
-/// closes the stream.
+/// closes the stream. Once `closed` is cancelled, the writer is dropped after
+/// `DRAIN_GRACE` even if a write is stuck.
 pub struct WriteConsumer {
     tx: PollSender<Bytes>,
 }
 
 impl WriteConsumer {
-    pub fn new<W>(mut writer: W) -> Self
+    pub fn new<W>(mut writer: W, closed: CancellationToken) -> Self
     where
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(WRITE_QUEUE);
         tokio::spawn(async move {
-            while let Some(buf) = rx.recv().await {
-                if writer.write_all(&buf).await.is_err() {
-                    return;
+            let drain = async {
+                while let Some(buf) = rx.recv().await {
+                    if writer.write_all(&buf).await.is_err() {
+                        return;
+                    }
+                    if rx.is_empty() && writer.flush().await.is_err() {
+                        return;
+                    }
                 }
-                if rx.is_empty() && writer.flush().await.is_err() {
-                    return;
-                }
+                let _ = writer.shutdown().await;
+            };
+            tokio::select! {
+                _ = drain => {}
+                _ = async {
+                    closed.cancelled().await;
+                    tokio::time::sleep(DRAIN_GRACE).await;
+                } => {}
             }
-            let _ = writer.shutdown().await;
         });
         Self {
             tx: PollSender::new(tx),
@@ -245,5 +259,66 @@ where
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    /// A writer that never accepts a byte and records when it is dropped.
+    struct Stuck(Arc<AtomicBool>);
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_writer_is_dropped_after_the_app_closes() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let closed = CancellationToken::new();
+        let mut c = WriteConsumer::new(Stuck(dropped.clone()), closed.clone());
+        c.tx.send(Bytes::from_static(b"stuck")).await.unwrap();
+        tokio::time::sleep(DRAIN_GRACE * 3).await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "dropped while the app is open"
+        );
+        closed.cancel();
+        tokio::time::sleep(DRAIN_GRACE / 2).await;
+        assert!(!dropped.load(Ordering::SeqCst), "dropped before the grace");
+        tokio::time::sleep(DRAIN_GRACE).await;
+        assert!(dropped.load(Ordering::SeqCst), "kept after the grace");
     }
 }
