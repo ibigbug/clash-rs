@@ -90,6 +90,11 @@ pub struct InboundManager {
     inbound_providers: Arc<RwLock<HashMap<String, Arc<InboundSetProvider>>>>,
 
     cancellation_token: tokio_util::sync::CancellationToken,
+
+    /// Tasks of listeners whose options changed, stopped but not yet joined.
+    stopping: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// Serializes restarts so concurrent ones do not abort each other.
+    restart_lock: tokio::sync::Mutex<()>,
 }
 
 impl Runner for InboundManager {
@@ -149,6 +154,8 @@ impl InboundManager {
             authenticator,
             dns_resolver,
             cancellation_token: cancellation_token.unwrap_or_default(),
+            stopping: Default::default(),
+            restart_lock: Default::default(),
         }
     }
 
@@ -267,7 +274,7 @@ impl InboundManager {
 
                     // Abort removed handles BEFORE starting new ones so UDP
                     // ports are released before we try to bind them again.
-                    let has_removed = !old_handles.is_empty();
+                    let mut removed = Vec::new();
                     for (removed_opts, entry) in old_handles {
                         info!(
                             "inbound provider {provider_name}: removing listener \
@@ -276,13 +283,13 @@ impl InboundManager {
                         );
                         if let Some(h) = entry.handle {
                             h.abort();
+                            removed.push(h);
                         }
                     }
 
-                    // Yield so aborted tasks can drop their sockets before we
-                    // attempt to bind the same ports again.
-                    if has_removed && !opts_to_start.is_empty() {
-                        tokio::task::yield_now().await;
+                    // Join them so their sockets are closed before rebinding.
+                    for h in removed {
+                        let _ = h.await;
                     }
 
                     // Start listeners for new opts.
@@ -387,6 +394,9 @@ impl InboundManager {
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
         for (opts, entry) in inbound_handlers.write().await.iter_mut() {
+            if entry.handle.is_some() {
+                continue;
+            }
             let cancellation_token = cancellation_token.clone();
             let name = opts.common_opts().name.clone();
 
@@ -448,15 +458,6 @@ impl InboundManager {
         failures
     }
 
-    async fn stop_static_listeners(&self) {
-        for (opt, entry) in self.inbound_handlers.write().await.iter_mut() {
-            if let Some(handler) = entry.handle.take() {
-                warn!("Shutting down inbound handler: {}", opt.common_opts().name);
-                handler.abort();
-            }
-        }
-    }
-
     #[allow(dead_code)]
     async fn join_all_listeners(&self) -> Result<(), crate::Error> {
         let mut last_join_error = None;
@@ -497,12 +498,15 @@ impl InboundManager {
     }
 
     // RESTFUL API handlers below
-    /// Restarts the static listeners (provider listeners are left running)
-    /// and reports listeners that fail to start, such as a port in use.
+    /// Starts the static listeners whose options changed and reports the ones
+    /// that fail, such as a port in use. Other listeners keep running.
     pub async fn restart(&self) -> Result<(), crate::Error> {
-        self.stop_static_listeners().await;
-        // Let aborted tasks release their sockets before binding again.
-        tokio::task::yield_now().await;
+        let _restart = self.restart_lock.lock().await;
+        // Join the stopped tasks so their sockets are closed before rebinding.
+        let stopping = std::mem::take(&mut *self.stopping.lock().unwrap());
+        for h in stopping {
+            let _ = h.await;
+        }
 
         let inbound_handlers = self.inbound_handlers.clone();
         let dispatcher = self.dispatcher.clone();
@@ -524,7 +528,7 @@ impl InboundManager {
             Ok(())
         } else {
             Err(crate::Error::Operation(format!(
-                "listeners failed to start: {}",
+                "settings applied, but listeners failed to start: {}",
                 failures.join("; ")
             )))
         }
@@ -551,15 +555,12 @@ impl InboundManager {
     }
 
     pub async fn set_allow_lan(&self, allow_lan: bool) {
-        let mut guard = self.inbound_handlers.write().await;
-        let new_map = guard
-            .drain()
-            .map(|(mut opts, entry)| {
-                opts.common_opts_mut().allow_lan = allow_lan;
-                (opts, entry)
-            })
-            .collect::<HashMap<_, _>>();
-        *guard = new_map;
+        self.update_static(|opts| {
+            let changed = opts.common_opts().allow_lan != allow_lan;
+            opts.common_opts_mut().allow_lan = allow_lan;
+            changed
+        })
+        .await;
     }
 
     pub async fn get_bind_address(&self) -> BindAddress {
@@ -606,42 +607,51 @@ impl InboundManager {
     }
 
     pub async fn set_bind_address(&self, bind_address: BindAddress) {
+        self.update_static(|opts| {
+            let changed = opts.common_opts().listen != bind_address;
+            opts.common_opts_mut().listen = bind_address;
+            changed
+        })
+        .await;
+    }
+
+    /// Applies `f` to every static listener; ones it reports as changed are
+    /// stopped, and `restart` starts them again. Returns whether any changed.
+    async fn update_static(
+        &self,
+        mut f: impl FnMut(&mut InboundOpts) -> bool,
+    ) -> bool {
         let mut guard = self.inbound_handlers.write().await;
-        let new_map = guard
-            .drain()
-            .map(|(mut opts, entry)| {
-                opts.common_opts_mut().listen = bind_address;
-                (opts, entry)
-            })
-            .collect::<HashMap<_, _>>();
-        *guard = new_map;
+        let mut stopping = self.stopping.lock().unwrap();
+        let mut changed = false;
+        for (mut opts, mut entry) in std::mem::take(&mut *guard) {
+            if f(&mut opts) {
+                changed = true;
+                if let Some(h) = entry.handle.take() {
+                    h.abort();
+                    stopping.push(h);
+                }
+            }
+            // A named listener may collide with a changed one; stop it too.
+            if let Some(h) = guard.insert(opts, entry).and_then(|e| e.handle) {
+                h.abort();
+                stopping.push(h);
+            }
+        }
+        changed
     }
 
     // returns true if any listener ports were changed (i.e. a restart is
     // needed)
     pub async fn change_ports(&self, mut ports: Ports) -> bool {
-        let mut guard = self.inbound_handlers.write().await;
-
-        let listeners: HashMap<InboundOpts, StaticHandleEntry> = guard
-            .extract_if(|opts, _| {
-                shortcut_port(opts, &mut ports)
-                    .is_some_and(|p| p != opts.common_opts().port)
-            })
-            .collect();
-
-        let changed = !listeners.is_empty();
-
-        for (mut opts, entry) in listeners {
-            if let Some(port) = shortcut_port(&opts, &mut ports) {
+        self.update_static(|opts| match shortcut_port(opts, &mut ports) {
+            Some(port) if port != opts.common_opts().port => {
                 opts.common_opts_mut().port = port;
+                true
             }
-            // A named listener may reuse a shortcut name; never leak its task.
-            if let Some(h) = guard.insert(opts, entry).and_then(|e| e.handle) {
-                h.abort();
-            }
-        }
-
-        changed
+            _ => false,
+        })
+        .await
     }
 }
 

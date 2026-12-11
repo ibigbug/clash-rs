@@ -1,18 +1,15 @@
 // a rust implementation of https://github.com/shadowsocks/simple-obfs
 
 use async_trait::async_trait;
-use byteorder::{BigEndian, ByteOrder, WriteBytesExt};
-use bytes::BufMut;
+use byteorder::{BigEndian, ByteOrder};
+use bytes::{BufMut, BytesMut};
 use chrono::Utc;
-use std::{
-    borrow::Cow,
-    io,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use std::io;
 
-use crate::proxy::{AnyStream, transport::Transport};
+use crate::{
+    common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
+    proxy::{AnyStream, transport::Transport},
+};
 
 const CHUNK_SIZE: usize = 1 << 14; // 16 KiB
 /// Payload carried in the ClientHello's session ticket. simple-obfs's server
@@ -34,239 +31,77 @@ impl Client {
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
-        Ok(TLSObfs::new(stream, self.server.clone()).into())
+        Ok(Box::new(new_tls_obfs(stream, self.server.clone())))
     }
 }
 
-// The TLS obfs read framing works as follows:
-//   - First server response: skip 105 bytes of TLS handshake preamble
-//     (ServerHello 96 bytes + ChangeCipherSpec 6 bytes + 3 type/version bytes)
-//   - Each subsequent record: skip 3 bytes (type + version), then read 2-byte
-//     length, then deliver `length` bytes of payload.
-//
-// The read state machine stores its in-progress buffers in the struct so that
-// a Poll::Pending return never loses bytes that were already consumed from the
-// inner stream. (The previous implementation used `read_exact` with local
-// buffers pinned on the stack; dropping the future on Pending lost those bytes,
-// desynchronising the frame parser and causing AEAD tag failures.)
+// Read framing: the first server response starts with a 105-byte preamble
+// (ServerHello 96 B + ChangeCipherSpec 6 B + record type/version 3 B), every
+// later record with 3 bytes of type/version; each is followed by a 2-byte
+// length and that many payload bytes.
+const FIRST_SKIP: usize = 105;
+const RECORD_SKIP: usize = 3;
 
-// Maximum header size to discard: 105 bytes for the first response preamble;
-// 3 bytes (type + version) for every subsequent record.
-const MAX_SKIP: usize = 105;
-
-enum ReadState {
-    // Fixed-size scratch buffer avoids a heap allocation on every record
-    // boundary. `target` is 105 for the initial handshake preamble, 3 for all
-    // subsequent records.
-    SkippingHeader {
-        buf: [u8; MAX_SKIP],
-        target: usize,
-        filled: usize,
-    },
-    ReadingLength([u8; 2], usize), // (length buffer, bytes already consumed)
-}
-
-pub struct TLSObfs {
-    inner: AnyStream,
+pub struct TlsObfsCodec {
     server: String,
-    // bytes left to deliver from the current TLS payload record
-    remain: usize,
-    // write side: current TLS-wrapped chunk being sent to the inner stream
     first_request: bool,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    // src bytes represented by write_buf; > 0 while a chunk is in flight
-    write_committed: usize,
-    read_state: ReadState,
+    first_response: bool,
 }
 
-impl AsyncWrite for TLSObfs {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
-        let this = self.get_mut();
+pub type TLSObfs = ChunkedStream<AnyStream, TlsObfsCodec>;
 
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
+impl ChunkDecoder for TlsObfsCodec {
+    fn header_len(&self) -> usize {
+        let skip = if self.first_response {
+            FIRST_SKIP
+        } else {
+            RECORD_SKIP
+        };
+        skip + 2
+    }
 
-        // If a previous chunk is still being sent, finish draining it first.
-        // Returning Ok(write_committed) signals to the caller how many source
-        // bytes that chunk covered; the caller then advances its window.
-        if this.write_committed > 0 {
-            ready!(drain_write_buf(this, cx))?;
-            let committed = this.write_committed;
-            this.write_committed = 0;
-            return Poll::Ready(Ok(committed));
-        }
+    fn body_len(&mut self, header: &[u8]) -> io::Result<usize> {
+        Ok(BigEndian::read_u16(&header[header.len() - 2..]) as usize)
+    }
 
-        // Wrap the next chunk (at most CHUNK_SIZE source bytes) into a TLS
-        // Application Data record (or ClientHello for the very first write).
-        let max = if this.first_request {
+    fn decode(&mut self, frame: &mut [u8]) -> io::Result<Frame> {
+        let start = self.header_len();
+        self.first_response = false;
+        Ok(Frame::Data(start..frame.len()))
+    }
+
+    // the server must answer with the ServerHello preamble first
+    fn eof_ok(&self) -> bool {
+        !self.first_response
+    }
+}
+
+impl ChunkEncoder for TlsObfsCodec {
+    fn max_payload(&self) -> usize {
+        if self.first_request {
             FIRST_CHUNK_SIZE
         } else {
             CHUNK_SIZE
-        };
-        let end = max.min(buf.len());
-        let chunk = &buf[..end];
-        this.write_buf = if this.first_request {
-            this.first_request = false;
-            make_client_hello_msg(chunk, &this.server).into_owned()
+        }
+    }
+
+    fn encode(&mut self, payload: &[u8], dst: &mut BytesMut) -> io::Result<()> {
+        if self.first_request {
+            self.first_request = false;
+            put_client_hello(dst, payload, &self.server);
         } else {
-            let mut v = Vec::with_capacity(5 + chunk.len());
-            v.extend_from_slice(&[0x17, 0x03, 0x03]);
-            v.push((chunk.len() >> 8) as u8);
-            v.push((chunk.len() & 0xff) as u8);
-            v.extend_from_slice(chunk);
-            v
-        };
-        this.write_pos = 0;
-        this.write_committed = end;
-
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Poll::Ready(Ok(end))
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Pin::new(&mut this.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
-    }
-}
-
-/// Send all remaining bytes of `this.write_buf[this.write_pos..]` to the inner
-/// stream, advancing `this.write_pos` as each partial write completes.
-fn drain_write_buf(
-    this: &mut TLSObfs,
-    cx: &mut Context<'_>,
-) -> Poll<Result<(), io::Error>> {
-    while this.write_pos < this.write_buf.len() {
-        let n = ready!(
-            Pin::new(&mut this.inner)
-                .poll_write(cx, &this.write_buf[this.write_pos..])
-        )?;
-        if n == 0 {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+            dst.reserve(5 + payload.len());
+            dst.put_slice(&[0x17, 0x03, 0x03]);
+            dst.put_u16(payload.len() as u16);
+            dst.put_slice(payload);
         }
-        this.write_pos += n;
-    }
-    Poll::Ready(Ok(()))
-}
-
-impl AsyncRead for TLSObfs {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        let this = self.get_mut();
-        let mut inner = Pin::new(&mut this.inner);
-
-        loop {
-            // Phase 1: deliver bytes from the current TLS payload record.
-            if this.remain > 0 {
-                if buf.remaining() == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-                let limit = this.remain.min(buf.remaining());
-                let spare = buf.initialize_unfilled_to(limit);
-                let mut sub = ReadBuf::new(&mut spare[..limit]);
-                ready!(inner.as_mut().poll_read(cx, &mut sub))?;
-                let n = sub.filled().len();
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::from(
-                        io::ErrorKind::UnexpectedEof,
-                    )));
-                }
-                buf.advance(n);
-                this.remain -= n;
-                return Poll::Ready(Ok(()));
-            }
-
-            // Phase 2: parse the next TLS record header (type + version bytes)
-            // and 2-byte payload length, updating `this.remain` when done.
-            // Both states persist their partial buffers in `this.read_state` so
-            // that a Poll::Pending return never loses already-consumed bytes.
-            let to_reading_length = match &mut this.read_state {
-                ReadState::SkippingHeader {
-                    buf: skip_buf,
-                    target,
-                    filled,
-                } => {
-                    while *filled < *target {
-                        let mut rb = ReadBuf::new(&mut skip_buf[*filled..*target]);
-                        ready!(inner.as_mut().poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::from(
-                                io::ErrorKind::UnexpectedEof,
-                            )));
-                        }
-                        *filled += n;
-                    }
-                    true
-                }
-                ReadState::ReadingLength(len_buf, filled) => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut len_buf[*filled..]);
-                        ready!(inner.as_mut().poll_read(cx, &mut rb))?;
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::from(
-                                io::ErrorKind::UnexpectedEof,
-                            )));
-                        }
-                        *filled += n;
-                    }
-                    false
-                }
-            };
-
-            if to_reading_length {
-                this.read_state = ReadState::ReadingLength([0u8; 2], 0);
-            } else {
-                // Extract length and prepare for the next record header.
-                let length = match &this.read_state {
-                    ReadState::ReadingLength(len_buf, _) => {
-                        BigEndian::read_u16(len_buf) as usize
-                    }
-                    _ => unreachable!(),
-                };
-                this.remain = length;
-                // Subsequent records have a 3-byte header (type + version).
-                this.read_state = ReadState::SkippingHeader {
-                    buf: [0u8; MAX_SKIP],
-                    target: 3,
-                    filled: 0,
-                };
-                // Loop back to Phase 1 to deliver payload bytes immediately.
-            }
-        }
+        Ok(())
     }
 }
 
-fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
+fn put_client_hello(buf: &mut BytesMut, data: &[u8], server: &str) {
     let random_bytes = rand::random::<[u8; 28]>();
     let session_id = rand::random::<[u8; 32]>();
-
-    let mut buf: Vec<u8> = Vec::new();
 
     // handshake, TLS 1.0 version, length
     buf.put_u8(22);
@@ -278,13 +113,11 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
     // clientHello, length, TLS 1.2 version
     buf.put_u8(1);
     buf.put_u8(0);
-    buf.write_u16::<BigEndian>((208 + data.len() + server.len()) as u16)
-        .unwrap();
+    buf.put_u16((208 + data.len() + server.len()) as u16);
     buf.put_slice(&[0x03, 0x03]);
 
     // random with timestamp, sid len, sid
-    buf.write_u32::<BigEndian>(Utc::now().timestamp() as u32)
-        .unwrap();
+    buf.put_u32(Utc::now().timestamp() as u32);
     buf.put_slice(&random_bytes);
     buf.put_u8(32);
     buf.put_slice(&session_id);
@@ -303,22 +136,19 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
     buf.put_slice(&[0x01, 0x00]);
 
     // extension length
-    buf.write_u16::<BigEndian>((79 + data.len() + server.len()) as u16)
-        .unwrap();
+    buf.put_u16((79 + data.len() + server.len()) as u16);
 
     // session ticket
     buf.put_slice(&[0x00, 0x23]);
-    buf.write_u16::<BigEndian>(data.len() as u16).unwrap();
+    buf.put_u16(data.len() as u16);
     buf.put_slice(data);
 
     // server name
     buf.put_slice(&[0x00, 0x00]);
-    buf.write_u16::<BigEndian>((server.len() + 5) as u16)
-        .unwrap();
-    buf.write_u16::<BigEndian>((server.len() + 3) as u16)
-        .unwrap();
+    buf.put_u16((server.len() + 5) as u16);
+    buf.put_u16((server.len() + 3) as u16);
     buf.put_u8(0);
-    buf.write_u16::<BigEndian>(server.len() as u16).unwrap();
+    buf.put_u16(server.len() as u16);
     buf.put_slice(server.as_bytes());
 
     // ec_point
@@ -342,34 +172,86 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
 
     // extended master secret
     buf.put_slice(&[0x00, 0x17, 0x00, 0x00]);
-    Cow::Owned(buf)
 }
 
-impl TLSObfs {
-    pub fn new(inner: AnyStream, server: String) -> Self {
-        TLSObfs {
-            inner,
+fn new_tls_obfs(inner: AnyStream, server: String) -> TLSObfs {
+    ChunkedStream::new(
+        inner,
+        TlsObfsCodec {
             server,
-            remain: 0,
             first_request: true,
-            write_buf: Vec::new(),
-            write_pos: 0,
-            write_committed: 0,
-            // First response: skip 105-byte TLS handshake preamble
-            // (ServerHello 96 B + ChangeCipherSpec 6 B + type/version 3 B).
-            read_state: ReadState::SkippingHeader {
-                buf: [0u8; MAX_SKIP],
-                target: MAX_SKIP,
-                filled: 0,
-            },
+            first_response: true,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::common::io::chunked::tests::Scripted;
+
+    fn record(skip: usize, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x17u8; skip];
+        v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn codec() -> TlsObfsCodec {
+        TlsObfsCodec {
+            server: "example.com".into(),
+            first_request: true,
+            first_response: true,
         }
     }
-}
 
-impl From<TLSObfs> for AnyStream {
-    fn from(obfs: TLSObfs) -> Self {
-        Box::new(obfs)
+    #[tokio::test]
+    async fn reads_records_split_anywhere() {
+        let mut wire = record(FIRST_SKIP, b"first");
+        wire.extend(record(RECORD_SKIP, b""));
+        wire.extend(record(RECORD_SKIP, b"second"));
+        for piece in [1usize, 2, 3, 50, 107, 1000] {
+            let mut s = ChunkedStream::new(Scripted::pieces(&wire, piece), codec());
+            let mut out = Vec::new();
+            // EOF right after a record is a clean EOF
+            s.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"firstsecond", "piece {piece}");
+        }
+        let mut s = ChunkedStream::new(
+            Scripted::pieces(&wire[..wire.len() - 1], 1000),
+            codec(),
+        );
+        let mut out = Vec::new();
+        let err = s.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn eof_before_preamble_is_error() {
+        let mut s = ChunkedStream::new(Scripted::new(vec![]), codec());
+        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn writes_hello_then_records() {
+        let data = vec![1u8; FIRST_CHUNK_SIZE + CHUNK_SIZE + 10];
+        let mut s = ChunkedStream::new(Scripted::new(vec![]), codec());
+        s.write_all(&data).await.unwrap();
+        s.flush().await.unwrap();
+        let wire = &s.get_mut().written;
+        assert_eq!(wire[0], 22);
+        let hello_len = 5 + u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        let mut off = hello_len;
+        let mut sizes = Vec::new();
+        while off < wire.len() {
+            assert_eq!(&wire[off..off + 3], &[0x17, 0x03, 0x03]);
+            let len = u16::from_be_bytes([wire[off + 3], wire[off + 4]]) as usize;
+            sizes.push(len);
+            off += 5 + len;
+        }
+        assert_eq!(sizes, vec![CHUNK_SIZE, 10]);
     }
 }
-
-impl crate::proxy::ProxyStream for TLSObfs {}

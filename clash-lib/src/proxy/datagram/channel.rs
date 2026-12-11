@@ -28,6 +28,7 @@ impl ChannelDatagram {
     /// receiver.
     #[cfg(any(
         feature = "tun",
+        feature = "plugin",
         all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
     ))]
     pub fn channel(

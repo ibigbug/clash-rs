@@ -672,7 +672,7 @@ mod tests {
         ))
     }
 
-    // Regression test for https://github.com/Watfaq/clash-rs/issues/1399.
+    // Regression test for https://github.com/oxi-proxy/clash-rs/issues/1399.
     //
     // new_dual_stack_udp_socket must call bind() even when `iface` is provided.
     // Before the fix, the iface branch skipped bind() so the socket was

@@ -21,8 +21,13 @@ impl ControllerFactory for DynCongestion {
 
 const SLOT_COUNT: u64 = 5;
 const MIN_SAMPLE_COUNT: u64 = 50;
-const MIN_ACKRATE: f64 = 0.8;
-const CONGESTION_WINDOW_MULTIPLIER: u64 = 2;
+const MIN_ACK_RATE: f64 = 0.8;
+// 1.25 (not apernet's 2.0): quinn's built-in pacer derives its refill rate
+// from the window (1.25 * window / RTT), so a 2x window would let the sender
+// sustain well above the declared rate. 1.25 just compensates the ACK-delay
+// stretch (smoothed RTT excludes the peer's max_ack_delay), which otherwise
+// caps a BDP-exact window at ~80% of the declared rate (measured on-device).
+const CONGESTION_WINDOW_MULTIPLIER: f64 = 1.25;
 const INITIAL_PACKET_SIZE_IPV4: u64 = 1252;
 
 #[derive(Copy, Clone)]
@@ -32,47 +37,70 @@ struct SlotInfo {
     ack: u64,
 }
 
+// Faithful port of hysteria's Brutal congestion control
+// (apernet/hysteria core/internal/congestion/brutal), adapted to quinn.
+// quinn has no separate pacer hook, but its built-in pacer refills at
+// 1.25 * window / RTT and the in-flight gate is the window itself, so a
+// window of bps * RTT / ackRate yields an average send rate of
+// ~bps / ackRate. The previous port truncated RTT and elapsed time to
+// whole seconds (as_secs()), pinning the window at the 10240-byte
+// initial value; it was also never installed (see outbound/mod.rs).
 pub struct Burtal {
-    ack: u64,
-    last_lost_packet_num: u64,
-    slots: [SlotInfo; SLOT_COUNT as usize],
-    ack_rate: f64,
     bps: u64,
+    ack_rate: f64,
+    /// smoothed RTT in fractional seconds
+    rtt: f64,
     max_datagram_size: u64,
-    last_send_time: Option<Instant>,
-    budget_at_last_sent: u64,
-    rtt: u64,
-    in_flight: u64,
-    #[allow(dead_code)]
-    send_now: Instant,
-
-    sess: quinn::Connection,
+    slots: [SlotInfo; SLOT_COUNT as usize],
+    start: Instant,
 }
 
 impl Burtal {
-    pub fn new(bps: u64, sess: quinn::Connection) -> Self {
+    pub fn new(bps: u64) -> Self {
         Self {
-            sess,
-            ack: 0,
+            bps,
+            ack_rate: 1.0,
+            rtt: 0.0,
             max_datagram_size: INITIAL_PACKET_SIZE_IPV4,
-            last_lost_packet_num: 0,
             slots: [SlotInfo {
                 time: 0,
                 lost: 0,
                 ack: 0,
             }; SLOT_COUNT as usize],
-            ack_rate: 0.0,
-            bps,
-            rtt: 0,
-            last_send_time: None,
-            budget_at_last_sent: 0,
-            in_flight: 0,
-            send_now: Instant::now(),
+            start: Instant::now(),
         }
     }
 
     fn get_bandwidth(&self) -> f64 {
         self.bps as f64 / self.ack_rate
+    }
+
+    fn current_slot(&mut self, now: Instant) -> &mut SlotInfo {
+        let t = now.duration_since(self.start).as_secs();
+        let idx = (t % SLOT_COUNT) as usize;
+        let slot = &mut self.slots[idx];
+        if slot.time != t {
+            slot.time = t;
+            slot.ack = 0;
+            slot.lost = 0;
+        }
+        slot
+    }
+
+    fn update_ack_rate(&mut self, now: Instant) {
+        let t = now.duration_since(self.start).as_secs();
+        let (mut ack, mut lost) = (0u64, 0u64);
+        for s in self.slots.iter() {
+            if t >= s.time && t - s.time < SLOT_COUNT {
+                ack += s.ack;
+                lost += s.lost;
+            }
+        }
+        self.ack_rate = if ack + lost < MIN_SAMPLE_COUNT {
+            1.0
+        } else {
+            (ack as f64 / (ack + lost) as f64).max(MIN_ACK_RATE)
+        };
     }
 }
 
@@ -81,45 +109,17 @@ impl Controller for Burtal {
         self.window()
     }
 
-    // https://github.com/quinn-rs/quinn/blob/55234e178fdca81cd51a5bfb520cb912de14f72e/quinn-proto/src/connection/mod.rs#L641
-    // https://github.com/apernet/hysteria/blob/405572dc6e335c29ab28011bcfa9e0db2c45a4b4/core/internal/congestion/brutal/brutal.go#L72
     fn window(&self) -> u64 {
-        if self.budget_at_last_sent >= self.max_datagram_size
-            || self.last_send_time.is_none()
-        {
-            if self.rtt == 0 {
-                return 10240;
-            }
-            ((self.bps * self.rtt * CONGESTION_WINDOW_MULTIPLIER) as f64
-                / self.ack_rate) as u64
-        } else {
-            0
+        if self.rtt <= 0.0 {
+            return 10240;
         }
-
-        // let last_send_time = self.last_send_time.unwrap();
+        let w = self.get_bandwidth() * self.rtt * CONGESTION_WINDOW_MULTIPLIER;
+        // Keep the floor above one datagram plus quinn's untracked
+        // bytes so a tiny negotiated rate cannot stall the sender.
+        (w as u64).max(self.max_datagram_size * 2 + 1)
     }
 
-    fn on_sent(&mut self, now: Instant, _bytes: u64, _last_packet_number: u64) {
-        let max = (2000000.0 * self.get_bandwidth() / 1e9)
-            .max((10 * self.max_datagram_size) as f64);
-        let budget = if let Some(last_send_time) = self.last_send_time {
-            let budget = self.budget_at_last_sent.saturating_add(
-                now.duration_since(last_send_time).as_secs()
-                    * self.get_bandwidth() as u64,
-            );
-
-            max.min(budget as f64)
-        } else {
-            max
-        };
-
-        if _bytes > budget as u64 {
-            self.budget_at_last_sent = 0;
-        } else {
-            self.budget_at_last_sent = budget as u64 - _bytes;
-        }
-        self.last_send_time = Some(now);
-    }
+    fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {}
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.max_datagram_size = new_mtu as u64;
@@ -128,75 +128,54 @@ impl Controller for Burtal {
     fn on_end_acks(
         &mut self,
         _now: Instant,
-        in_flight: u64,
+        _in_flight: u64,
         _app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
-        self.in_flight = in_flight;
     }
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
-        sent: Instant,
+        now: Instant,
+        _sent: Instant,
         _is_persistent_congestion: bool,
-        _lost_bytes: u64,
+        lost_bytes: u64,
     ) {
-        let current_lost_packet_num = self.sess.stats().path.lost_packets;
-        let t = sent.elapsed().as_secs();
-        let idx = (t % SLOT_COUNT) as usize;
-        if self.slots[idx].time != t {
-            self.slots[idx].time = t;
-            self.slots[idx].lost =
-                current_lost_packet_num - self.last_lost_packet_num;
-            self.slots[idx].ack = self.ack;
-        } else {
-            self.slots[idx].time = t;
-            self.slots[idx].lost +=
-                current_lost_packet_num - self.last_lost_packet_num;
-            self.ack += self.ack;
+        if lost_bytes == 0 {
+            return;
         }
-
-        self.last_lost_packet_num = current_lost_packet_num;
-        self.ack = 0;
-
-        let (ack, lost) = self.slots.iter().filter(|x| x.time < 5).fold(
-            (0, 0),
-            |(mut ack, mut lost), x| {
-                ack += x.ack;
-                lost += x.lost;
-                (ack, lost)
-            },
-        );
-
-        self.ack_rate = if ack + lost < MIN_SAMPLE_COUNT {
-            1.0
-        } else {
-            match ack as f64 / (ack + lost) as f64 {
-                x if x < MIN_ACKRATE => MIN_ACKRATE,
-                x => x,
-            }
-        }
+        let n = (lost_bytes / self.max_datagram_size.max(1)).max(1);
+        self.current_slot(now).lost += n;
+        self.update_ack_rate(now);
     }
 
     fn on_ack(
         &mut self,
-        _now: Instant,
+        now: Instant,
         _sent: Instant,
-        _bytes: u64,
+        bytes: u64,
         _app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        self.rtt = rtt.get().as_secs();
-        self.ack += 1;
+        self.rtt = rtt.get().as_secs_f64();
+        let n = (bytes / self.max_datagram_size.max(1)).max(1);
+        self.current_slot(now).ack += n;
+        self.update_ack_rate(now);
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        unreachable!()
+        Box::new(Burtal {
+            bps: self.bps,
+            ack_rate: self.ack_rate,
+            rtt: self.rtt,
+            max_datagram_size: self.max_datagram_size,
+            slots: self.slots,
+            start: self.start,
+        })
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-        unreachable!()
+        self
     }
 }
 

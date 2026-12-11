@@ -1,97 +1,164 @@
-use std::{collections::BTreeSet, net::IpAddr};
+//! Linux TUN routes over rtnetlink: a default route through the TUN in its
+//! own table, and policy rules that send traffic there.
+
+use std::{collections::BTreeSet, io, net::IpAddr};
 
 use ipnet::IpNet;
-use tracing::warn;
+use netlink_packet_core::{NLM_F_CREATE, NLM_F_EXCL};
+use netlink_packet_route::{
+    AddressFamily, IpProtocol, RouteNetlinkMessage,
+    route::{
+        RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope,
+        RouteType,
+    },
+    rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange},
+};
+use tracing::{info, warn};
 
-use super::command::run;
 use crate::{
-    app::net::OutboundInterface,
+    app::net::{OutboundInterface, sys::netlink},
     config::internal::config::{TunConfig, TunDnsHijack},
 };
-
-/// TODO: get rid of command execution
-pub fn check_ip_command_installed() -> std::io::Result<()> {
-    std::process::Command::new("ip")
-        .arg("route")
-        .output()
-        .and_then(|output| {
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(std::io::Error::other("ip command not found"))
-            }
-        })
-}
-
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
-    run(std::process::Command::new("ip").args([
-        "route",
-        "add",
-        &dest.to_string(),
-        "dev",
-        &via.name,
-    ]))
-}
-
-struct PolicyEntry<'a> {
-    family: &'static str,
-    kind: &'static str,
-    args: Vec<&'a str>,
-}
 
 /// Protocol id our rules are tagged with, so that they can be told apart from
 /// identical rules of other programs (wg-quick adds the same
 /// `suppress_prefixlength` rule) and found again after a crash. Not one of the
 /// ids in iproute2's `rt_protos`.
-const RULE_PROTOCOL: &str = "236";
+const RULE_PROTOCOL: u8 = 236;
+const MAIN_TABLE: u32 = 254;
 
-/// Whether `ip rule` takes `protocol` (iproute2 4.17 and later). Without it
-/// rules are not tagged, and leftovers from a crash are not removed.
-fn rule_protocol_supported() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        std::process::Command::new("ip")
-            .args(["rule", "help"])
-            .output()
-            .is_ok_and(|o| {
-                String::from_utf8_lossy(&o.stderr).contains("protocol")
-                    || String::from_utf8_lossy(&o.stdout).contains("protocol")
-            })
-    })
+/// Sends `dest` through `via`, in the main table.
+pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
+    PolicyEntry::route(Some(dest.trunc()), via.index, MAIN_TABLE).add()
 }
 
-impl PolicyEntry<'_> {
-    fn change(&self, action: &str) -> std::io::Result<()> {
-        let tag: &[&str] = if self.kind == "rule" && rule_protocol_supported() {
-            &["protocol", RULE_PROTOCOL]
-        } else {
-            &[]
-        };
-        run(std::process::Command::new("ip")
-            .args([self.family, self.kind, action])
-            .args(&self.args)
-            .args(tag))
+/// A route or rule of ours, with how `ip` would show it.
+struct PolicyEntry {
+    shown: String,
+    message: Entry,
+}
+
+enum Entry {
+    Route(RouteMessage),
+    Rule(RuleMessage),
+}
+
+fn family(v6: bool) -> AddressFamily {
+    if v6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
     }
 }
 
-fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
-    let table = cfg.route_table.to_string();
-    let mark = cfg.so_mark.map(|m| m.to_string());
-    let default_route = [
-        "default",
-        "dev",
-        device.unwrap_or_default(),
-        "table",
-        &table,
-    ];
-    let bypass = [
-        "not",
-        "fwmark",
-        mark.as_deref().unwrap_or_default(),
-        "table",
-        &table,
-    ];
-    let main = ["table", "main", "suppress_prefixlength", "0"];
+fn address(ip: IpAddr) -> RouteAddress {
+    match ip {
+        IpAddr::V4(ip) => RouteAddress::Inet(ip),
+        IpAddr::V6(ip) => RouteAddress::Inet6(ip),
+    }
+}
+
+impl PolicyEntry {
+    /// An on-link route to `dest` (the default route if `None`) through the
+    /// interface `oif`, like `ip route add <dest> dev <oif> table <table>`.
+    fn route(dest: Option<IpNet>, oif: u32, table: u32) -> Self {
+        Self::route_of(dest.is_some_and(|d| d.addr().is_ipv6()), dest, oif, table)
+    }
+
+    fn route_of(v6: bool, dest: Option<IpNet>, oif: u32, table: u32) -> Self {
+        let mut message = RouteMessage::default();
+        message.header.address_family = family(v6);
+        message.header.destination_prefix_length =
+            dest.map_or(0, |d| d.prefix_len());
+        message.header.table = u8::try_from(table).unwrap_or(0);
+        message.header.protocol = RouteProtocol::Boot;
+        // As `ip` sends them: the kernel ignores an IPv6 route's scope.
+        message.header.scope = if v6 {
+            RouteScope::Universe
+        } else {
+            RouteScope::Link
+        };
+        message.header.kind = RouteType::Unicast;
+        if let Some(dest) = dest {
+            message
+                .attributes
+                .push(RouteAttribute::Destination(address(dest.addr())));
+        }
+        message.attributes.push(RouteAttribute::Table(table));
+        message.attributes.push(RouteAttribute::Oif(oif));
+        let shown = format!(
+            "ip -{} route {} dev #{oif} table {table}",
+            if v6 { 6 } else { 4 },
+            dest.map_or("default".to_string(), |d| d.to_string()),
+        );
+        Self {
+            shown,
+            message: Entry::Route(message),
+        }
+    }
+
+    /// A rule sending what `selector` matches to `table`, tagged as ours.
+    fn rule(
+        v6: bool,
+        table: u32,
+        shown: &str,
+        selector: impl FnOnce(&mut RuleMessage),
+    ) -> Self {
+        let mut message = RuleMessage::default();
+        message.header.family = family(v6);
+        message.header.action = RuleAction::ToTable;
+        message.header.table = u8::try_from(table).unwrap_or(0);
+        message.attributes.push(RuleAttribute::Table(table));
+        message
+            .attributes
+            .push(RuleAttribute::Protocol(RouteProtocol::from(RULE_PROTOCOL)));
+        selector(&mut message);
+        Self {
+            shown: format!(
+                "ip -{} rule {shown} table {table}",
+                if v6 { 6 } else { 4 }
+            ),
+            message: Entry::Rule(message),
+        }
+    }
+
+    fn add(&self) -> io::Result<()> {
+        info!("adding: {}", self.shown);
+        let message = match &self.message {
+            Entry::Route(m) => RouteNetlinkMessage::NewRoute(m.clone()),
+            Entry::Rule(m) => RouteNetlinkMessage::NewRule(m.clone()),
+        };
+        netlink::transact(message, NLM_F_CREATE | NLM_F_EXCL).map_err(|e| {
+            io::Error::new(e.kind(), format!("{} failed: {e}", self.shown))
+        })
+    }
+
+    fn del(&self) -> io::Result<()> {
+        info!("removing: {}", self.shown);
+        let message = match &self.message {
+            Entry::Route(m) => RouteNetlinkMessage::DelRoute(m.clone()),
+            Entry::Rule(m) => RouteNetlinkMessage::DelRule(m.clone()),
+        };
+        netlink::transact(message, 0).map_err(|e| {
+            io::Error::new(e.kind(), format!("removing {} failed: {e}", self.shown))
+        })
+    }
+}
+
+fn dport_53(rule: &mut RuleMessage) {
+    rule.attributes
+        .push(RuleAttribute::DestinationPortRange(RulePortRange {
+            start: 53,
+            end: 53,
+        }));
+}
+
+fn change_policy(
+    cfg: &TunConfig,
+    device: Option<&OutboundInterface>,
+) -> io::Result<()> {
+    let table = cfg.route_table;
+    let mark = cfg.so_mark.map(u32::from);
     let dns_targets: BTreeSet<_> = match &cfg.dns_interception {
         TunDnsHijack::Destinations(targets) => targets
             .iter()
@@ -107,77 +174,82 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
         _ => BTreeSet::new(),
     };
     let dns_wildcard = dns_targets.iter().any(IpAddr::is_unspecified);
-    let dns_addresses: Vec<_> = dns_targets
+    let dns_addresses: Vec<IpAddr> = dns_targets
         .into_iter()
         .filter(|ip| !dns_wildcard && (ip.is_ipv4() || cfg.gateway_v6.is_some()))
-        .map(|ip| (if ip.is_ipv4() { "-4" } else { "-6" }, ip.to_string()))
         .collect();
-    let mut entries = Vec::new();
-    let mut add = |kind, args: Vec<_>| {
-        entries.push(PolicyEntry {
-            family: "-4",
-            kind,
-            args: args.clone(),
-        });
-        if cfg.gateway_v6.is_some() {
-            entries.push(PolicyEntry {
-                family: "-6",
-                kind,
-                args,
-            });
-        }
+    let families: &[bool] = if cfg.gateway_v6.is_some() {
+        &[false, true]
+    } else {
+        &[false]
     };
-    if device.is_some() {
-        add("route", default_route.to_vec());
+
+    // Each kind for both families, as `ip` was run: the default routes
+    // exist before any rule leads to them.
+    let mut entries = Vec::new();
+    let mut add = |entry: &dyn Fn(bool) -> PolicyEntry| {
+        entries.extend(families.iter().map(|&v6| entry(v6)));
+    };
+    if let Some(device) = device {
+        add(&|v6| PolicyEntry::route_of(v6, None, device.index, table));
     }
-    if mark.is_some() {
-        add("rule", bypass.to_vec());
+    if let Some(mark) = mark {
+        add(&|v6| {
+            PolicyEntry::rule(v6, table, &format!("not fwmark {mark:#x}"), |r| {
+                r.header.flags |= RuleFlags::Invert;
+                r.attributes.push(RuleAttribute::FwMark(mark));
+            })
+        });
     }
-    add("rule", main.to_vec());
+    add(&|v6| {
+        PolicyEntry::rule(v6, MAIN_TABLE, "suppress_prefixlength 0", |r| {
+            r.attributes.push(RuleAttribute::SuppressPrefixLen(0))
+        })
+    });
     // Only override the main table for port-53 traffic we can intercept.
     if matches!(cfg.dns_interception, TunDnsHijack::Udp53) {
-        add(
-            "rule",
-            vec!["ipproto", "udp", "dport", "53", "table", &table],
-        );
+        add(&|v6| {
+            PolicyEntry::rule(v6, table, "ipproto udp dport 53", |r| {
+                r.attributes
+                    .push(RuleAttribute::IpProtocol(IpProtocol::Udp));
+                dport_53(r);
+            })
+        });
     } else if dns_wildcard {
-        add("rule", vec!["dport", "53", "table", &table]);
+        add(&|v6| PolicyEntry::rule(v6, table, "dport 53", dport_53));
     }
-    entries.extend(dns_addresses.iter().map(|(family, ip)| PolicyEntry {
-        family,
-        kind: "rule",
-        args: vec!["to", ip, "dport", "53", "table", &table],
-    }));
+    for ip in &dns_addresses {
+        entries.push(PolicyEntry::rule(
+            ip.is_ipv6(),
+            table,
+            &format!("to {ip} dport 53"),
+            |r| {
+                r.header.dst_len = if ip.is_ipv4() { 32 } else { 128 };
+                r.attributes.push(RuleAttribute::Destination(*ip));
+                dport_53(r);
+            },
+        ));
+    }
     // Rules added later come first: our own DNS traffic must not reach the
     // port-53 rules above. (`not` would negate their whole selector.)
     let intercepts_dns = matches!(cfg.dns_interception, TunDnsHijack::Udp53)
         || dns_wildcard
         || !dns_addresses.is_empty();
     // Mark 0 would match every unmarked packet.
-    let own_mark = mark
-        .as_deref()
-        .filter(|_| cfg.so_mark.is_some_and(|m| u32::from(m) != 0));
-    if let Some(mark) = own_mark.filter(|_| intercepts_dns) {
-        let families: &[_] = if cfg.gateway_v6.is_some() {
-            &["-4", "-6"]
-        } else {
-            &["-4"]
-        };
-        entries.extend(families.iter().map(|family| PolicyEntry {
-            family,
-            kind: "rule",
-            args: vec!["fwmark", mark, "table", "main"],
+    if let Some(mark) = mark.filter(|&m| m != 0 && intercepts_dns) {
+        entries.extend(families.iter().map(|&v6| {
+            PolicyEntry::rule(v6, MAIN_TABLE, &format!("fwmark {mark:#x}"), |r| {
+                r.attributes.push(RuleAttribute::FwMark(mark))
+            })
         }));
     }
 
     if device.is_some() {
-        for family in ["-4", "-6"] {
-            remove_stale_rules(family);
-        }
+        remove_stale_rules();
         for (i, entry) in entries.iter().enumerate() {
-            if let Err(error) = entry.change("add") {
+            if let Err(error) = entry.add() {
                 for applied in entries[..i].iter().rev() {
-                    if let Err(e) = applied.change("del") {
+                    if let Err(e) = applied.del() {
                         warn!("failed to roll back TUN policy: {e}");
                     }
                 }
@@ -188,7 +260,7 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
     } else {
         let mut first_error = None;
         for entry in entries.iter().rev() {
-            if let Err(e) = entry.change("del") {
+            if let Err(e) = entry.del() {
                 first_error.get_or_insert(e);
             }
         }
@@ -196,108 +268,73 @@ fn change_policy(cfg: &TunConfig, device: Option<&str>) -> std::io::Result<()> {
     }
 }
 
-/// Remove the rules a previous run could not (it crashed or was killed), so
-/// they do not pile up: those tagged with [`RULE_PROTOCOL`].
-fn remove_stale_rules(family: &str) {
-    if !rule_protocol_supported() {
-        return;
-    }
-    // Numeric, as `rt_protos` may give our protocol a name. Older iproute2
-    // lacks -N and prints the name if one is configured.
-    let list = |numeric: bool| {
-        std::process::Command::new("ip")
-            .args(numeric.then_some("-N"))
-            .args([family, "rule", "show"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| (String::from_utf8_lossy(&o.stdout).into_owned(), numeric))
-    };
-    let Some((rules, numeric)) = list(true).or_else(|| list(false)) else {
-        return;
-    };
-    for (pref, tagged) in stale_rules(&rules, numeric) {
-        let pref = pref.to_string();
-        let args = [
-            family,
-            "rule",
-            "del",
-            "pref",
-            &pref,
-            "protocol",
-            RULE_PROTOCOL,
-        ];
-        // A named protocol may be ours. The kernel deletes the rule only if
-        // its protocol is ours, so trying is harmless.
-        if tagged {
-            warn!("removing stale TUN rule: ip {}", args.join(" "));
-        }
-        match std::process::Command::new("ip").args(args).output() {
-            Ok(output) if !output.status.success() => {
-                if tagged {
-                    warn!(
-                        "failed to remove stale TUN rule: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                }
-            }
-            Ok(_) if !tagged => {
-                warn!("removed stale TUN rule: ip {}", args.join(" "))
-            }
-            Ok(_) => {}
-            Err(e) => warn!("failed to remove stale TUN rule: {e}"),
-        }
-    }
+/// Whether `rule` is a unicast rule tagged as ours. (Multicast routing has
+/// rules of its own families.)
+fn is_ours(rule: &RuleMessage) -> bool {
+    matches!(
+        rule.header.family,
+        AddressFamily::Inet | AddressFamily::Inet6
+    ) && rule
+        .attributes
+        .iter()
+        .any(|a| *a == RuleAttribute::Protocol(RouteProtocol::from(RULE_PROTOCOL)))
 }
 
-/// The preferences of the rules that may be tagged with [`RULE_PROTOCOL`] in
-/// `ip rule show` output, and whether they certainly are. Without `numeric`
-/// output, a protocol given by name may be ours too.
-fn stale_rules(rules: &str, numeric: bool) -> Vec<(u32, bool)> {
-    rules
-        .lines()
-        .filter_map(|line| {
-            let (pref, rule) = line.split_once(':')?;
-            let rule: Vec<&str> = rule.split_whitespace().collect();
-            let proto = rule.windows(2).find(|w| w[0] == "proto")?[1];
-            let tagged = proto == RULE_PROTOCOL;
-            let named = !numeric && !proto.bytes().all(|b| b.is_ascii_digit());
-            (tagged || named).then(|| Some((pref.trim().parse().ok()?, tagged)))?
-        })
-        .collect()
+/// Remove the rules a previous run could not (it crashed or was killed), so
+/// they do not pile up: those tagged with [`RULE_PROTOCOL`].
+fn remove_stale_rules() {
+    let rules = match netlink::dump_messages(RouteNetlinkMessage::GetRule(
+        RuleMessage::default(),
+    )) {
+        Ok(rules) => rules,
+        Err(e) => {
+            warn!("failed to list policy rules: {e}");
+            return;
+        }
+    };
+    for message in rules {
+        let RouteNetlinkMessage::NewRule(rule) = message else {
+            continue;
+        };
+        if !is_ours(&rule) {
+            continue;
+        }
+        warn!("removing stale TUN rule: {:?}", rule.attributes);
+        if let Err(e) = netlink::transact(RouteNetlinkMessage::DelRule(rule), 0) {
+            warn!("failed to remove stale TUN rule: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn finds_stale_rules() {
-    let rules = "0:\tfrom all lookup local
-32760:\tfrom all dport 53 lookup 2468 proto 236
-32761:\tfrom all lookup main suppress_prefixlength 0 proto 236
-32762:\tnot from all fwmark 0xd3d lookup 2468 proto 236
-32763:\tfrom all lookup main suppress_prefixlength 0
-32764:\tfrom all lookup 2468 proto 2360
-32766:\tfrom all lookup main
-32767:\tfrom all lookup default
-";
-    let tagged = [(32760, true), (32761, true), (32762, true)];
-    assert_eq!(stale_rules(rules, true), tagged);
-    assert_eq!(stale_rules(rules, false), tagged);
-    let named = "32760:\tfrom all lookup 2468 proto clash
-32761:\tfrom all lookup main proto 236
-32762:\tfrom all lookup 2468 proto 5
-";
-    assert_eq!(stale_rules(named, true), [(32761, true)]);
-    assert_eq!(stale_rules(named, false), [(32760, false), (32761, true)]);
+fn only_tagged_rules_are_ours() {
+    let ours = PolicyEntry::rule(false, 2468, "dport 53", dport_53);
+    let Entry::Rule(ours) = ours.message else {
+        unreachable!()
+    };
+    assert!(is_ours(&ours));
+    let mut multicast = ours.clone();
+    multicast.header.family = AddressFamily::Other(128);
+    assert!(!is_ours(&multicast));
+    let mut other = ours;
+    other
+        .attributes
+        .retain(|a| !matches!(a, RuleAttribute::Protocol(_)));
+    other
+        .attributes
+        .push(RuleAttribute::Protocol(RouteProtocol::Static));
+    assert!(!is_ours(&other));
 }
 
 pub fn setup_policy_routing(
     cfg: &TunConfig,
     via: &OutboundInterface,
-) -> std::io::Result<()> {
-    change_policy(cfg, Some(&via.name))
+) -> io::Result<()> {
+    change_policy(cfg, Some(via))
 }
 
-pub fn maybe_routes_clean_up(cfg: &TunConfig) -> std::io::Result<()> {
+pub fn maybe_routes_clean_up(cfg: &TunConfig) -> io::Result<()> {
     if cfg.enable && cfg.route_all {
         change_policy(cfg, None)?;
     }
@@ -581,7 +618,7 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         "table",
         "23457",
         "protocol",
-        RULE_PROTOCOL,
+        &RULE_PROTOCOL.to_string(),
     ]);
     ip_rule(&[
         "add",
@@ -592,7 +629,7 @@ fn cleanup_removes_remaining_rules_after_a_missing_rule() {
         "table",
         "23457",
         "protocol",
-        RULE_PROTOCOL,
+        &RULE_PROTOCOL.to_string(),
     ]);
     // The suppress_prefixlength rule normally installed between them is
     // missing.
@@ -627,9 +664,14 @@ fn setup_replaces_rules_left_by_a_crash() {
     };
     // The same rule from another program (wg-quick) must be left alone.
     ip_rule(&["add", "table", "main", "suppress_prefixlength", "0"]);
+    // And one netlink-packet-route cannot decode must not stop the cleanup.
+    ip_rule(&["add", "tun_id", "7", "table", "100"]);
     crate::defer! {
         let _ = std::process::Command::new("ip")
             .args(["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args(["-4", "rule", "del", "tun_id", "7", "table", "100"])
             .output();
     }
     let before = ip_rule(&["show"]);
@@ -654,4 +696,33 @@ fn setup_replaces_rules_left_by_a_crash() {
     assert_eq!(rules.lines().count(), after_one.lines().count(), "{rules}");
     maybe_routes_clean_up(&cfg).unwrap();
     assert_eq!(ip_rule(&["show"]), before);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace"]
+fn routes_go_through_the_interface() {
+    let ip = |args: &[&str]| {
+        let output = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    ip(&["link", "add", "rt-test0", "type", "dummy"]);
+    ip(&["link", "set", "rt-test0", "up"]);
+    let iface = crate::app::net::get_interface_by_name("rt-test0").unwrap();
+    for (dest, family) in [("192.0.2.0/24", "-4"), ("2001:db8::/32", "-6")] {
+        add_route(&iface, &dest.parse().unwrap()).unwrap();
+        let routes = ip(&[family, "route", "show", dest]);
+        assert!(routes.contains("dev rt-test0"), "{routes}");
+        // A second add fails, as `ip route add` does.
+        assert!(add_route(&iface, &dest.parse().unwrap()).is_err());
+    }
+    ip(&["link", "del", "rt-test0"]);
 }

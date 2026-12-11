@@ -140,7 +140,7 @@ impl TryFrom<OutboundHysteria2> for Handler {
             ports: ports_gen,
             hop_interval,
             obfs,
-            up_down: value.up.zip(value.down),
+            up_down: (value.up, value.down),
             ca_str: value.ca_str,
             cwnd: value.cwnd,
             udp_mtu: value.udp_mtu,

@@ -27,7 +27,7 @@ use crate::{
 };
 
 const LATEST_RELEASE: &str =
-    "https://api.github.com/repos/Watfaq/clash-rs/releases/latest";
+    "https://api.github.com/repos/oxi-proxy/clash-rs/releases/latest";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 

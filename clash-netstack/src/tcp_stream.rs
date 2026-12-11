@@ -1,5 +1,5 @@
-use crate::{stack::IfaceEvent, tcp_listener::TcpStreamHandle};
-use log::{error, trace};
+use crate::{kick::StackKick, tcp_listener::TcpStreamHandle};
+use log::trace;
 use std::{
     io::{Error, ErrorKind},
     net::SocketAddr,
@@ -13,8 +13,7 @@ pub struct TcpStream {
     pub(crate) remote_addr: SocketAddr,
 
     pub(crate) handle: Arc<TcpStreamHandle>,
-    pub(crate) stack_notifier:
-        tokio::sync::mpsc::UnboundedSender<IfaceEvent<'static>>,
+    pub(crate) stack_kick: Arc<StackKick>,
 }
 
 impl Drop for TcpStream {
@@ -29,9 +28,7 @@ impl Drop for TcpStream {
         self.handle.close.app_dropped();
         self.handle.recv_waker.wake();
         self.handle.send_waker.wake();
-        if let Err(e) = self.stack_notifier.send(IfaceEvent::TcpSocketClosed) {
-            error!("Failed to notify TCP socket closed: {e}");
-        }
+        self.stack_kick.kick();
     }
 }
 
@@ -50,9 +47,7 @@ impl TcpStream {
     }
 
     fn notify_tcp_socket_ready(&self) {
-        if let Err(e) = self.stack_notifier.send(IfaceEvent::TcpSocketReady) {
-            error!("Failed to notify TCP socket ready: {e}");
-        }
+        self.stack_kick.kick();
     }
 }
 
@@ -187,14 +182,11 @@ impl tokio::io::AsyncWrite for TcpStream {
 mod tests {
     use super::*;
     use crate::tcp_listener::TcpStreamHandle;
-    use futures::task::noop_waker_ref;
-    use tokio::{
-        io::{AsyncRead, AsyncWrite},
-        sync::mpsc,
-    };
+    use futures::{FutureExt, task::noop_waker_ref};
+    use tokio::io::{AsyncRead, AsyncWrite};
 
-    fn build_stream() -> (TcpStream, mpsc::UnboundedReceiver<IfaceEvent<'static>>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn build_stream() -> (TcpStream, Arc<StackKick>) {
+        let kick = Arc::new(StackKick::default());
         (
             TcpStream {
                 local_addr: "127.0.0.1:12345".parse().unwrap(),
@@ -203,9 +195,9 @@ mod tests {
                     "127.0.0.1:12345".parse().unwrap(),
                     "127.0.0.1:80".parse().unwrap(),
                 )),
-                stack_notifier: tx,
+                stack_kick: kick.clone(),
             },
-            rx,
+            kick,
         )
     }
 
@@ -280,15 +272,15 @@ mod tests {
 
     #[test]
     fn poll_shutdown_marks_write_shutdown() {
-        let (mut stream, mut rx) = build_stream();
+        let (mut stream, kick) = build_stream();
         let mut cx = noop_cx();
 
         let result = Pin::new(&mut stream).poll_shutdown(&mut cx);
 
         assert!(matches!(result, Poll::Ready(Ok(()))));
         assert!(stream.handle.close.is_shutdown_requested());
-        assert!(matches!(rx.try_recv(), Ok(IfaceEvent::TcpSocketReady)));
-        assert!(rx.try_recv().is_err());
+        assert!(kick.kicked().now_or_never().is_some());
+        assert!(kick.kicked().now_or_never().is_none());
     }
 
     #[test]
@@ -305,13 +297,31 @@ mod tests {
     }
 
     #[test]
-    fn poll_flush_still_succeeds_when_notifier_closed() {
-        let (mut stream, rx) = build_stream();
-        drop(rx);
-        let mut cx = noop_cx();
-
-        let result = Pin::new(&mut stream).poll_flush(&mut cx);
-
+    fn poll_flush_kicks_the_stack() {
+        let (mut stream, kick) = build_stream();
+        let result = Pin::new(&mut stream).poll_flush(&mut noop_cx());
         assert!(matches!(result, Poll::Ready(Ok(()))));
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    #[test]
+    fn drop_marks_app_dropped_and_kicks() {
+        let (stream, kick) = build_stream();
+        let handle = stream.handle.clone();
+        drop(stream);
+        assert!(handle.close.is_app_dropped());
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    #[test]
+    fn many_writes_coalesce_into_one_kick() {
+        let (mut stream, kick) = build_stream();
+        let mut cx = noop_cx();
+        for _ in 0..100 {
+            let r = Pin::new(&mut stream).poll_write(&mut cx, b"x");
+            assert!(matches!(r, Poll::Ready(Ok(1))));
+        }
+        assert!(kick.kicked().now_or_never().is_some());
+        assert!(kick.kicked().now_or_never().is_none());
     }
 }
