@@ -140,10 +140,11 @@ impl NetworkWatch {
                 },
                 None => Some(events.next().await?),
             };
-            let mut affected = match event {
-                Some(event) => self.affects_outbound(event).await,
-                None => true,
-            };
+            // A pending inspection is forced, whatever event comes first.
+            let mut affected = retry.is_some();
+            if let Some(event) = event {
+                affected |= self.affects_outbound(event).await;
+            }
             if event.is_some() {
                 let limit = Instant::now() + SETTLE_LIMIT;
                 let mut quiet = Instant::now() + QUIET;

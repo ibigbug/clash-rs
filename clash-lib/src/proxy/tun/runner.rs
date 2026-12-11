@@ -80,7 +80,6 @@ impl TunState {
             ..
         }) = self
         {
-            let receiving = receiving.take();
             #[cfg(windows)]
             let created = *created;
             #[cfg(not(windows))]
@@ -88,6 +87,8 @@ impl TunState {
             if let Err(e) = task.await {
                 error!("TUN task failed: {e}");
             }
+            // Held by the cleanup, which goes on if this stop is dropped.
+            let receiving = receiving.take();
             *self = Self::Stopped;
             // Route commands block, and may hang.
             let cfg = cfg.clone();
@@ -101,11 +102,11 @@ impl TunState {
                 if created {
                     super::device::wait_until_removed(&cfg);
                 }
+                drop(receiving);
             });
             if let Err(e) = cleanup.await {
                 error!("failed to clean up routes: {e}");
             }
-            drop(receiving);
         }
     }
 }

@@ -32,24 +32,13 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
     }
 
     let output = cmd.output()?;
-    if output.status.success() || already_through(via, dest) {
+    if output.status.success() {
         return Ok(());
     }
     Err(new_io_error(format!(
         "add route {dest} failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     )))
-}
-
-/// The system may route the TUN's own subnet through it already. A route of
-/// another interface, such as another VPN's, is not ours to keep.
-fn already_through(via: &OutboundInterface, dest: &IpNet) -> bool {
-    crate::app::net::sys::route_interface(
-        (dest.network(), 0).into(),
-        socket2::Protocol::UDP,
-        None,
-    )
-    .is_ok_and(|index| index == via.index)
 }
 
 /// The routes through the TUN interface go away with it.
