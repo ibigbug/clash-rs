@@ -131,24 +131,20 @@ impl Runner for ApiRunner {
         });
         let cancellation_token = self.cancellation_token.clone();
         #[cfg(feature = "mcp")]
-        let mcp = controller_cfg.mcp_listen.clone().and_then(|addr| {
-            match super::mcp::McpShared::new(
+        let mcp_state = controller_cfg.mcp.then(|| {
+            super::mcp::McpShared::new(
                 &cwd,
                 controller_cfg.secret.clone(),
                 components.clone(),
-            ) {
-                Ok(shared) => Some((addr, shared)),
-                Err(e) => {
-                    error!(
-                        "MCP agent listener disabled, cannot open its state: {e}"
-                    );
-                    None
-                }
-            }
+            )
+            .inspect_err(|e| {
+                error!("MCP OAuth disabled, cannot open its state: {e}")
+            })
+            .ok()
         });
         #[cfg(not(feature = "mcp"))]
-        if controller_cfg.mcp_listen.is_some() {
-            warn!("`mcp` is configured but this build has no MCP support");
+        if controller_cfg.mcp {
+            warn!("`mcp` is enabled but this build has no MCP support");
         }
         #[cfg(feature = "mcp")]
         let (mcp_components, log_source) =
@@ -196,29 +192,21 @@ impl Runner for ApiRunner {
                 .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
 
             #[cfg(feature = "mcp")]
-            {
+            if let Some(shared) = mcp_state {
                 let cancel = cancellation_token.child_token();
                 let tools = super::mcp::ClashMcp::new(
                     mcp_components,
                     router.clone(),
                     super::mcp::LogBuffer::spawn(&log_source, cancel.clone()),
                 );
-                if let Some((addr, shared)) = &mcp {
-                    let (addr, shared) = (addr.clone(), shared.clone());
-                    let (tools, cancel) = (tools.clone(), cancel.clone());
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            super::mcp::serve(addr, shared, tools, cancel).await
-                        {
-                            error!("MCP server failed: {e}");
-                        }
-                    });
-                }
-                let shared = mcp.map(|(_, shared)| shared);
-                router = router.nest(
-                    "/mcp",
-                    super::mcp::controller_routes(tools, shared, cancel)
-                        .route_layer(mcp_cors),
+                router = router.merge(
+                    super::mcp::routes(
+                        tools,
+                        shared,
+                        controller_cfg.secret.clone(),
+                        cancel,
+                    )
+                    .route_layer(mcp_cors),
                 );
             }
 

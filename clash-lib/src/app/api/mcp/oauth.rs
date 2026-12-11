@@ -202,14 +202,34 @@ pub async fn require_loopback_host(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Bearer check for `/mcp`, with step-up for write tools.
+/// Who may call `/mcp`: the controller secret (from anywhere the controller
+/// listens), or an OAuth access token over loopback, with step-up for write
+/// tools. Without a secret the controller is loopback-only and so is this.
 pub async fn require_token(
-    State(shared): State<Arc<McpShared>>,
+    State(gate): State<Arc<super::Gate>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(base) = base_url(req.headers()) else {
-        return bad_host();
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let base = base_url(req.headers());
+    let controller = match (&gate.secret, &bearer) {
+        (Some(secret), Some(token)) => {
+            constant_time_eq(token.as_bytes(), secret.as_bytes())
+        }
+        (None, None) => base.is_some(),
+        _ => false,
+    };
+    if controller {
+        req.extensions_mut().insert(McpAuth::controller());
+        return next.run(req).await;
+    }
+    let (Some(base), Some(shared)) = (base, gate.shared.as_ref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let unauthorized = |error: Option<&str>| {
         let mut res = StatusCode::UNAUTHORIZED.into_response();
@@ -219,15 +239,10 @@ pub async fn require_token(
         );
         res
     };
-    let Some(token) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
+    let Some(token) = bearer else {
         return unauthorized(None);
     };
-    let Some(claims) = shared.store.verify(token, TokenKind::Access) else {
+    let Some(claims) = shared.store.verify(&token, TokenKind::Access) else {
         return unauthorized(Some("invalid_token"));
     };
     if claims.aud != resource_of(&base) || shared.store.grant(&claims.gid).is_none()

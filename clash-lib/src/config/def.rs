@@ -515,12 +515,12 @@ pub struct Config {
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,
-    /// MCP server for AI agents, authorized with OAuth (CIMD clients).
-    /// Loopback addresses only for now.
+    /// MCP server at `/mcp` on the external controller. Dashboards use the
+    /// controller secret; AI agents on this machine authorize with OAuth.
     /// # Example
     /// ```yaml
     /// mcp:
-    ///   listen: 127.0.0.1:9091
+    ///   enable: true
     /// ```
     pub mcp: Option<McpConfig>,
     /// Outbound interface name or local IP address to use when TUN is enabled.
@@ -596,7 +596,8 @@ impl TryFrom<PathBuf> for Config {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct McpConfig {
-    pub listen: String,
+    #[serde(default)]
+    pub enable: bool,
 }
 
 #[derive(Deserialize)]

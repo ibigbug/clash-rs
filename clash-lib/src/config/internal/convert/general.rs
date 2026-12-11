@@ -41,7 +41,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
                 .as_ref()
                 .is_none_or(|cors| cors.allow_private_network),
             external_controller_ipc: c.external_controller_ipc.clone(),
-            mcp_listen: c.mcp.as_ref().map(|m| mcp_listen(&m.listen)).transpose()?,
+            mcp: c.mcp.as_ref().is_some_and(|m| m.enable),
         },
         mode: c.mode,
         log_level: c.log_level,
@@ -63,27 +63,6 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
         geosite_download_url: c.geosite_download_url.to_owned(),
         bind_address,
     })
-}
-
-/// The agent listener serves loopback Host names only, so it must bind
-/// 127.0.0.1 or ::1. A bare `:port` means 127.0.0.1.
-fn mcp_listen(addr: &str) -> Result<String, crate::Error> {
-    let full = if addr.starts_with(':') {
-        format!("127.0.0.1{addr}")
-    } else {
-        addr.to_owned()
-    };
-    match full.parse::<std::net::SocketAddr>() {
-        Ok(sa)
-            if sa.ip() == std::net::Ipv4Addr::LOCALHOST
-                || sa.ip() == std::net::Ipv6Addr::LOCALHOST =>
-        {
-            Ok(full)
-        }
-        _ => Err(crate::Error::InvalidConfig(format!(
-            "mcp.listen must be 127.0.0.1:<port> or [::1]:<port>, got {addr}"
-        ))),
-    }
 }
 
 #[cfg(test)]
@@ -124,14 +103,5 @@ mod tests {
                 "{yaml}"
             );
         }
-    }
-
-    #[test]
-    fn mcp_listen_must_be_loopback() {
-        assert_eq!(super::mcp_listen(":9091").unwrap(), "127.0.0.1:9091");
-        assert!(super::mcp_listen("[::1]:9091").is_ok());
-        assert!(super::mcp_listen("127.0.0.2:9091").is_err());
-        assert!(super::mcp_listen("0.0.0.0:9091").is_err());
-        assert!(super::mcp_listen("garbage").is_err());
     }
 }

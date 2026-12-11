@@ -1,6 +1,6 @@
-//! MCP server. AI agents use the loopback listener with OAuth 2.1 + Client
-//! ID Metadata Documents; dashboards use `/mcp/rpc` on the controller, which
-//! the controller secret already protects.
+//! MCP server at `/mcp` on the controller. Dashboards authenticate with the
+//! controller secret; AI agents on this machine use OAuth 2.1 with Client ID
+//! Metadata Documents.
 
 mod fetch;
 mod logs;
@@ -31,7 +31,6 @@ use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
 use crate::RuntimeComponents;
 
@@ -87,24 +86,52 @@ fn mcp_service(
     )
 }
 
-fn router(
-    shared: Arc<McpShared>,
+/// State for the `/mcp` gate.
+pub struct Gate {
+    secret: Option<String>,
+    shared: Option<Arc<McpShared>>,
+}
+
+/// Paths that skip the controller secret check, as they do their own.
+pub fn is_public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/mcp"
+            | "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server"
+            | "/.well-known/openid-configuration"
+            | "/oauth/authorize"
+            | "/oauth/token"
+    )
+}
+
+/// Controller routes: `/mcp`, the OAuth endpoints when the grant store is
+/// available, and `/mcp/clients` for listing and revoking grants.
+pub fn routes(
     tools: ClashMcp,
+    shared: Option<Arc<McpShared>>,
+    secret: Option<String>,
     cancel: CancellationToken,
 ) -> Router {
+    // The gate checks Host where it matters; the secret works from LAN.
     let mcp = mcp_service(
         tools,
-        StreamableHttpServerConfig::default().with_cancellation_token(cancel),
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .with_cancellation_token(cancel),
     );
-    let mcp =
-        Router::new()
-            .fallback_service(mcp)
-            .layer(middleware::from_fn_with_state(
-                shared.clone(),
-                oauth::require_token,
-            ));
-
-    Router::new()
+    let gate = Arc::new(Gate {
+        secret: secret.filter(|s| !s.is_empty()),
+        shared: shared.clone(),
+    });
+    let router = Router::new()
+        .route_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(gate, oauth::require_token));
+    let Some(shared) = shared else {
+        return router;
+    };
+    let oauth = Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
             get(oauth::protected_resource),
@@ -126,73 +153,13 @@ fn router(
             get(oauth::authorize_get).post(oauth::authorize_post),
         )
         .route("/oauth/token", axum::routing::post(oauth::token))
-        .with_state(shared)
-        .nest("/mcp", mcp)
-        .layer(middleware::from_fn(oauth::require_loopback_host))
-}
-
-pub async fn serve(
-    bind_addr: String,
-    shared: Arc<McpShared>,
-    tools: ClashMcp,
-    cancel: CancellationToken,
-) -> Result<(), crate::Error> {
-    // A reload may still be releasing the previous listener.
-    let mut attempt = 0;
-    let listener = loop {
-        match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(l) => break l,
-            Err(e) if attempt < 10 && e.kind() == std::io::ErrorKind::AddrInUse => {
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        return Err(crate::Error::Operation(format!(
-            "MCP listen address {addr} must be a loopback address"
-        )));
-    }
-    info!("MCP server is listening on http://{addr}/mcp");
-    axum::serve(listener, router(shared, tools, cancel.clone()))
-        .with_graceful_shutdown(cancel.cancelled_owned())
-        .await
-        .map_err(|e| crate::Error::Operation(format!("MCP server error: {e}")))
-}
-
-/// Controller routes under `/mcp`: the MCP endpoint for dashboards, plus
-/// listing and revoking OAuth clients when the agent listener is enabled.
-pub fn controller_routes(
-    tools: ClashMcp,
-    shared: Option<Arc<McpShared>>,
-    cancel: CancellationToken,
-) -> Router {
-    // The controller may listen on LAN; the secret, not Host, guards it.
-    let rpc = mcp_service(
-        tools,
-        StreamableHttpServerConfig::default()
-            .disable_allowed_hosts()
-            .with_cancellation_token(cancel),
-    );
-    let router = Router::new().route_service("/rpc", rpc).layer(
-        middleware::from_fn(
-            |mut req: axum::extract::Request, next: middleware::Next| async move {
-                req.extensions_mut().insert(oauth::McpAuth::controller());
-                next.run(req).await
-            },
-        ),
-    );
-    match shared {
-        Some(shared) => router.merge(
-            Router::new()
-                .route("/clients", get(list_clients))
-                .route("/clients/{id}", axum::routing::delete(revoke_client))
-                .with_state(shared),
-        ),
-        None => router,
-    }
+        .layer(middleware::from_fn(oauth::require_loopback_host));
+    router.merge(
+        oauth
+            .route("/mcp/clients", get(list_clients))
+            .route("/mcp/clients/{id}", axum::routing::delete(revoke_client))
+            .with_state(shared),
+    )
 }
 
 async fn list_clients(State(shared): State<Arc<McpShared>>) -> impl IntoResponse {
