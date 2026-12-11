@@ -53,14 +53,7 @@ mod imp {
         protocol: socket2::Protocol,
         mark: Option<u32>,
     ) -> io::Result<u32> {
-        let fd = open(0)?;
-        let req = msg::route_request(dst, i32::from(protocol) as u8, mark);
-        // SAFETY: sending a buffer of the given length.
-        let sent =
-            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = request(&msg::route_request(dst, i32::from(protocol) as u8, mark))?;
         let mut buf = [0u8; 4096];
         let n = recv(&fd, &mut buf)?;
         for (typ, payload) in msg::messages(&buf[..n]) {
@@ -69,24 +62,39 @@ mod imp {
                     return msg::output_interface(payload)
                         .ok_or_else(|| io::ErrorKind::NotFound.into());
                 }
-                msg::NLMSG_ERROR => {
-                    let code = i32::from_ne_bytes(
-                        payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
-                    );
-                    return Err(io::Error::from_raw_os_error(-code));
-                }
+                msg::NLMSG_ERROR => return Err(nlmsg_error(payload)),
                 _ => {}
             }
         }
         Err(io::ErrorKind::InvalidData.into())
     }
 
-    fn open(groups: u32) -> io::Result<OwnedFd> {
+    /// The error an `NLMSG_ERROR` payload carries.
+    fn nlmsg_error(payload: &[u8]) -> io::Error {
+        let code = i32::from_ne_bytes(
+            payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
+        );
+        io::Error::from_raw_os_error(-code)
+    }
+
+    /// A netlink socket that `req` was sent on, for its answer.
+    fn request(req: &[u8]) -> io::Result<OwnedFd> {
+        let fd = open(0, 0)?;
+        // SAFETY: sending a buffer of the given length.
+        let sent =
+            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn open(groups: u32, flags: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: plain socket(2) call; the result is checked below.
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags,
                 libc::NETLINK_ROUTE,
             )
         };
@@ -131,7 +139,6 @@ mod imp {
         const NLM_F_REQUEST: u16 = 0x1;
         const NLM_F_DUMP: u16 = 0x300;
 
-        let fd = open(0)?;
         // `nlmsghdr`, then an `rtmsg` (12 bytes; `ifaddrmsg` needs 8) with
         // only the family set.
         let mut req = [0u8; 28];
@@ -140,12 +147,7 @@ mod imp {
         req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         req[8..12].copy_from_slice(&1u32.to_ne_bytes());
         req[16] = family as u8;
-        // SAFETY: sending a buffer of the given length.
-        let sent =
-            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = request(&req)?;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -153,12 +155,7 @@ mod imp {
             for (typ, payload) in msg::messages(&buf[..n]) {
                 match typ {
                     msg::NLMSG_DONE => return Ok(out),
-                    msg::NLMSG_ERROR => {
-                        let code = i32::from_ne_bytes(
-                            payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
-                        );
-                        return Err(io::Error::from_raw_os_error(-code));
-                    }
+                    msg::NLMSG_ERROR => return Err(nlmsg_error(payload)),
                     _ => {}
                 }
             }
@@ -183,20 +180,8 @@ mod imp {
                     | RTMGRP_IPV4_ROUTE
                     | RTMGRP_IPV6_IFADDR
                     | RTMGRP_IPV6_ROUTE,
+                libc::SOCK_NONBLOCK,
             )?;
-            // SAFETY: fcntl on a valid descriptor.
-            let set = unsafe {
-                let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-                flags >= 0
-                    && libc::fcntl(
-                        fd.as_raw_fd(),
-                        libc::F_SETFL,
-                        flags | libc::O_NONBLOCK,
-                    ) >= 0
-            };
-            if !set {
-                return Err(io::Error::last_os_error());
-            }
             // Subscribed first, so no address added meanwhile is missed.
             let mut addresses =
                 msg::messages(&dump(msg::RTM_GETADDR, libc::AF_UNSPEC)?)
