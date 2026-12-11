@@ -93,6 +93,8 @@ const ORPHAN_TICKS: u32 = 100;
 #[derive(Default)]
 pub(super) struct MemoryBudget {
     used: usize,
+    /// Last approved growth, returned if wasmtime then fails it.
+    pending: Option<(usize, usize)>,
 }
 
 impl ResourceLimiter for MemoryBudget {
@@ -100,14 +102,27 @@ impl ResourceLimiter for MemoryBudget {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        self.pending = None;
         let total = self.used - current + desired;
-        if total > MEMORY_LIMIT {
+        if total > MEMORY_LIMIT || maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
         self.used = total;
+        self.pending = Some((current, desired));
         Ok(true)
+    }
+
+    fn memory_grow_failed(
+        &mut self,
+        error: wasmtime::Error,
+    ) -> wasmtime::Result<()> {
+        if let Some((current, desired)) = self.pending.take() {
+            self.used = self.used - desired + current;
+        }
+        tracing::debug!("plugin memory growth failed: {error:?}");
+        Ok(())
     }
 
     fn table_growing(

@@ -371,6 +371,18 @@ fn memory_budget_covers_all_memories_together() {
     assert!(!b.memory_growing(half, half + (1 << 16), None).unwrap());
 }
 
+#[test]
+fn memory_budget_is_not_kept_by_failed_growth() {
+    use wasmtime::ResourceLimiter;
+    let page = 1 << 16;
+    let mut b = super::engine::MemoryBudget::default();
+    let big = super::engine::MEMORY_LIMIT - page;
+    assert!(!b.memory_growing(0, big, Some(2 * page)).unwrap());
+    assert!(b.memory_growing(0, 2 * page, Some(2 * page)).unwrap());
+    b.memory_grow_failed(wasmtime::format_err!("oom")).unwrap();
+    assert!(b.memory_growing(0, big, None).unwrap());
+}
+
 #[tokio::test]
 async fn udp_support_is_known_after_start_without_starting_early() {
     let h = handler("udp: false");
