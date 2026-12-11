@@ -338,7 +338,8 @@ impl AsyncWrite for VlessStream {
 
 /// Encode the flow field as a Protobuf field-1 length-delimited value.
 /// Format: [0x0A][varint len][bytes]
-pub(crate) fn build_addon_bytes(flow: &str) -> Vec<u8> {
+fn build_addon_bytes(flow: &str) -> Vec<u8> {
+    debug_assert!(flow.len() <= MAX_FLOW_LEN);
     let mut buf = Vec::with_capacity(2 + flow.len());
     buf.push(0x0A); // field 1, wire type 2 (length-delimited)
     buf.push(flow.len() as u8); // single-byte varint (flow strings are short)
@@ -464,16 +465,36 @@ mod tests {
             VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
                 .unwrap();
         let header = s.build_handshake_header();
-        let payload = vec![7u8; 256 * 1024];
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
 
         let n = s.write(&payload).await.unwrap();
         assert_eq!(n, MAX_COALESCED_PAYLOAD);
         assert!(matches!(s.write_state, WriteState::Open));
+        s.write_all(&payload[n..]).await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
 
-        let mut got = vec![0u8; header.len() + n];
-        server.read_exact(&mut got).await.unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
         assert_eq!(&got[..header.len()], &header[..]);
-        assert!(got[header.len()..].iter().all(|&b| b == 7));
+        assert!(got[header.len()..] == payload[..], "payload altered");
+    }
+
+    #[test]
+    fn test_longest_flow_is_encoded() {
+        let flow = "x".repeat(MAX_FLOW_LEN);
+        let s = VlessStream::new(
+            dummy_stream(),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            Some(flow),
+        )
+        .unwrap();
+        let hdr = s.build_handshake_header();
+        assert_eq!(hdr[17] as usize, 2 + MAX_FLOW_LEN);
+        assert_eq!(hdr[18], 0x0A);
+        assert_eq!(hdr[19] as usize, MAX_FLOW_LEN);
     }
 
     #[test]
