@@ -560,7 +560,7 @@ impl HysteriaConnection {
             Some(Err(e)) => {
                 return Err(std::io::Error::new(
                     e.kind(),
-                    format!("invalid hysteria2 response from server: {e}"),
+                    format!("failed to read hysteria2 response from server: {e}"),
                 ));
             }
             None => {

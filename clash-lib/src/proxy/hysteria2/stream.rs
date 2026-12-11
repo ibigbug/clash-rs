@@ -26,6 +26,12 @@ impl HystStream {
         recv: quinn::RecvStream,
         prefix: Bytes,
     ) -> Self {
+        // An empty `freeze()`d buffer still pins its allocation.
+        let prefix = if prefix.is_empty() {
+            Bytes::new()
+        } else {
+            prefix
+        };
         Self { send, recv, prefix }
     }
 }

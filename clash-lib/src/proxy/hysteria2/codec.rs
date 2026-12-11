@@ -68,10 +68,10 @@ impl Decoder for Hy2TcpReqCodec {
         &mut self,
         src: &mut BytesMut,
     ) -> Result<Option<Self::Item>, Self::Error> {
-        if src.is_empty() {
+        let mut tmp: &[u8] = src;
+        if tmp.is_empty() {
             return Ok(None);
         }
-        let mut tmp = src.clone();
         // A `VarInt::decode` error here means the buffer does not yet hold the
         // full varint (quinn's only decode error is `UnexpectedEnd`). Since the
         // request may arrive split across QUIC reads — especially given the up
@@ -107,7 +107,8 @@ impl Decoder for Hy2TcpReqCodec {
         if tmp.remaining() < addr_len {
             return Ok(None);
         }
-        let addr_bytes: Vec<u8> = tmp.split_to(addr_len).into();
+        let addr_bytes = &tmp[..addr_len];
+        tmp.advance(addr_len);
         // Padding length + bytes
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
@@ -125,12 +126,32 @@ impl Decoder for Hy2TcpReqCodec {
         }
         tmp.advance(padding_len);
 
-        // Commit: advance src by amount consumed
-        let consumed = src.remaining() - tmp.remaining();
+        let consumed = src.len() - tmp.len();
+        let addr = to_socksaddr(addr_bytes)?;
         src.advance(consumed);
-
-        let addr = to_socksaddr(&addr_bytes)?;
         Ok(Some(Hy2TcpReq { addr }))
+    }
+
+    fn decode_eof(
+        &mut self,
+        src: &mut BytesMut,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        decode_eof_strict(self, src)
+    }
+}
+
+/// Like the default `decode_eof`, but reports a truncated frame as
+/// `UnexpectedEof`.
+fn decode_eof_strict<D: Decoder<Error = std::io::Error>>(
+    codec: &mut D,
+    src: &mut BytesMut,
+) -> Result<Option<D::Item>, std::io::Error> {
+    match codec.decode(src)? {
+        None if !src.is_empty() => Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "hysteria2: stream ended mid-frame",
+        )),
+        frame => Ok(frame),
     }
 }
 
@@ -179,10 +200,10 @@ impl Decoder for Hy2TcpCodec {
         &mut self,
         src: &mut BytesMut,
     ) -> Result<Option<Self::Item>, Self::Error> {
-        // The response may arrive split across QUIC reads: parse from a copy
+        // The response may arrive split across QUIC reads: parse from a cursor
         // and return `Ok(None)` until the whole frame is buffered.
-        let mut tmp = src.clone();
-        if !tmp.has_remaining() {
+        let mut tmp: &[u8] = src;
+        if tmp.is_empty() {
             return Ok(None);
         }
         let status = tmp.get_u8();
@@ -199,7 +220,8 @@ impl Decoder for Hy2TcpCodec {
         if tmp.remaining() < msg_len {
             return Ok(None);
         }
-        let msg: Vec<u8> = tmp.split_to(msg_len).into();
+        let msg = &tmp[..msg_len];
+        tmp.advance(msg_len);
 
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
@@ -217,12 +239,19 @@ impl Decoder for Hy2TcpCodec {
         }
         tmp.advance(padding_len);
 
-        let consumed = src.remaining() - tmp.remaining();
+        let consumed = src.len() - tmp.len();
+        let msg = std::str::from_utf8(msg)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?
+            .to_owned();
         src.advance(consumed);
+        Ok(Some(Hy2TcpResp { status, msg }))
+    }
 
-        let msg = String::from_utf8(msg)
-            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-        Ok(Hy2TcpResp { status, msg }.into())
+    fn decode_eof(
+        &mut self,
+        src: &mut BytesMut,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        decode_eof_strict(self, src)
     }
 }
 
@@ -683,6 +712,62 @@ fn tcp_resp_codec_rejects_oversized_lengths() {
     VarInt::from_u32(0).encode(&mut buf);
     VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
     assert!(Hy2TcpCodec.decode(&mut buf).is_err());
+}
+
+#[test]
+fn varint_lengths_saturate_instead_of_wrapping() {
+    // 2^32 wraps to 0 under `as usize` on 32-bit targets.
+    let mut buf = BytesMut::new();
+    VarInt::from_u32(0x401).encode(&mut buf);
+    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
+    assert!(Hy2TcpReqCodec.decode(&mut buf).is_err());
+
+    let mut buf = BytesMut::new();
+    VarInt::from_u32(0x401).encode(&mut buf);
+    VarInt::from_u32(3).encode(&mut buf);
+    buf.put_slice(b"a:1");
+    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
+    assert!(Hy2TcpReqCodec.decode(&mut buf).is_err());
+
+    let mut buf = BytesMut::new();
+    buf.put_u32(1);
+    buf.put_u16(1);
+    buf.put_u8(0);
+    buf.put_u8(1);
+    VarInt::from_u64((1 << 32) + 3).unwrap().encode(&mut buf);
+    buf.put_slice(b"a:1");
+    assert!(HysUdpPacket::decode(&mut buf).is_err());
+}
+
+#[test]
+fn tcp_resp_codec_rejects_invalid_utf8() {
+    let mut buf = BytesMut::new();
+    buf.put_u8(0x01);
+    VarInt::from_u32(2).encode(&mut buf);
+    buf.put_slice(&[0xff, 0xfe]);
+    VarInt::from_u32(0).encode(&mut buf);
+    let err = Hy2TcpCodec.decode(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn truncated_frame_at_eof_is_unexpected_eof() {
+    let mut buf = BytesMut::from(&[0x00, 0x05, b'a'][..]);
+    let err = Hy2TcpCodec.decode_eof(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    assert!(
+        Hy2TcpCodec
+            .decode_eof(&mut BytesMut::new())
+            .unwrap()
+            .is_none()
+    );
+
+    let mut req = encode_tcp_req("a:1", 8);
+    req.truncate(req.len() - 1);
+    let Err(err) = Hy2TcpReqCodec.decode_eof(&mut req) else {
+        panic!("truncated request must error at EOF");
+    };
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
 }
 
 #[test]
