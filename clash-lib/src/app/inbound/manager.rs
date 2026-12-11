@@ -92,7 +92,7 @@ pub struct InboundManager {
     cancellation_token: tokio_util::sync::CancellationToken,
 
     /// Tasks of listeners whose options changed, stopped but not yet joined.
-    stopping: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    stopping: std::sync::Mutex<Vec<(InboundOpts, JoinHandle<()>)>>,
     /// Serializes restarts so concurrent ones do not abort each other.
     restart_lock: tokio::sync::Mutex<()>,
 }
@@ -504,7 +504,7 @@ impl InboundManager {
         let _restart = self.restart_lock.lock().await;
         // Join the stopped tasks so their sockets are closed before rebinding.
         let stopping = std::mem::take(&mut *self.stopping.lock().unwrap());
-        for h in stopping {
+        for (_, h) in stopping {
             let _ = h.await;
         }
 
@@ -545,13 +545,36 @@ impl InboundManager {
         ports
     }
 
-    /// Options of every running listener, static and provider-owned.
+    /// Options of every listener task still running, static and
+    /// provider-owned, including replaced ones that have not exited yet.
     pub async fn listener_opts(&self) -> Vec<InboundOpts> {
-        let mut out: Vec<_> =
-            self.inbound_handlers.read().await.keys().cloned().collect();
+        let running = |h: &Option<JoinHandle<()>>| {
+            h.as_ref().is_some_and(|h| !h.is_finished())
+        };
+        let mut out: Vec<_> = self
+            .inbound_handlers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, e)| running(&e.handle))
+            .map(|(o, _)| o.clone())
+            .collect();
         for handles in self.provider_handles.read().await.values() {
-            out.extend(handles.keys().cloned());
+            out.extend(
+                handles
+                    .iter()
+                    .filter(|(_, e)| running(&e.handle))
+                    .map(|(o, _)| o.clone()),
+            );
         }
+        out.extend(
+            self.stopping
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, h)| !h.is_finished())
+                .map(|(o, _)| o.clone()),
+        );
         out
     }
 
@@ -635,17 +658,19 @@ impl InboundManager {
         let mut stopping = self.stopping.lock().unwrap();
         let mut changed = false;
         for (mut opts, mut entry) in std::mem::take(&mut *guard) {
+            let before = opts.clone();
             if f(&mut opts) {
                 changed = true;
                 if let Some(h) = entry.handle.take() {
                     h.abort();
-                    stopping.push(h);
+                    stopping.push((before, h));
                 }
             }
             // A named listener may collide with a changed one; stop it too.
-            if let Some(h) = guard.insert(opts, entry).and_then(|e| e.handle) {
+            if let Some(h) = guard.insert(opts.clone(), entry).and_then(|e| e.handle)
+            {
                 h.abort();
-                stopping.push(h);
+                stopping.push((opts, h));
             }
         }
         changed

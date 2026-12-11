@@ -5,7 +5,11 @@ use std::net::IpAddr;
 
 use serde::Serialize;
 
-use super::{config::Config, listener::InboundOpts, proxy::OutboundProxy};
+use super::{
+    config::{Config, TunDnsHijack},
+    listener::InboundOpts,
+    proxy::OutboundProxy,
+};
 use crate::app::dns::config::NameServer;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -19,6 +23,8 @@ pub struct ConfigFacts {
     pub tun: TunFacts,
     pub listeners: Vec<ListenerFacts>,
     pub groups: Vec<GroupFacts>,
+    /// Outbounds named in a proxy's `connect-via` / `dialer-proxy`.
+    pub connect_via: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -27,7 +33,8 @@ pub struct ControllerFacts {
     pub external_controller: Option<String>,
     pub secret_len: usize,
     pub cors_wildcard: bool,
-    /// `external-controller-cors` is set; unset with a secret allows any.
+    /// `external-controller-cors` is set (even empty); unset with a secret
+    /// allows any origin.
     pub cors_configured: bool,
 }
 
@@ -92,13 +99,47 @@ impl NameServerFacts {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunFacts {
+    /// TUN is enabled and this build can run it.
     pub enable: bool,
+    /// `tun.enable` is set, whether or not this build supports TUN.
+    pub requested: bool,
     pub route_all: bool,
     pub routes: usize,
-    pub dns_hijack: bool,
+    pub dns_hijack: DnsHijackFacts,
     pub strict_route: bool,
     pub auto_route: bool,
     pub ipv6: bool,
+}
+
+/// Which DNS queries entering TUN ClashRS answers itself.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DnsHijackFacts {
+    #[default]
+    Off,
+    /// UDP port 53 only; DNS over TCP is not intercepted.
+    Udp53,
+    /// Port 53 to any address, UDP and TCP.
+    All,
+    /// Only these destinations.
+    Some(Vec<String>),
+}
+
+impl From<&TunDnsHijack> for DnsHijackFacts {
+    fn from(h: &TunDnsHijack) -> Self {
+        match h {
+            TunDnsHijack::Disabled => Self::Off,
+            TunDnsHijack::Udp53 => Self::Udp53,
+            TunDnsHijack::Destinations(t)
+                if t.iter().any(|a| a.ip().is_unspecified() && a.port() == 53) =>
+            {
+                Self::All
+            }
+            TunDnsHijack::Destinations(t) => {
+                Self::Some(t.iter().map(ToString::to_string).collect())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +164,18 @@ pub struct GroupFacts {
     pub members: Vec<String>,
     pub providers: Vec<String>,
     pub interval: Option<u64>,
+}
+
+/// First string value under `key`, searching nested objects.
+fn find_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    match v {
+        serde_json::Value::Object(m) => m
+            .get(key)
+            .and_then(|s| s.as_str().map(str::to_owned))
+            .or_else(|| m.values().find_map(|v| find_str(v, key))),
+        serde_json::Value::Array(a) => a.iter().find_map(|v| find_str(v, key)),
+        _ => None,
+    }
 }
 
 fn ns(list: &[NameServer]) -> Vec<NameServerFacts> {
@@ -190,6 +243,17 @@ impl From<&Config> for ConfigFacts {
             })
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut connect_via: Vec<String> = c
+            .proxies
+            .values()
+            .filter_map(|p| match p {
+                OutboundProxy::ProxyServer(p) => serde_json::to_value(p).ok(),
+                OutboundProxy::ProxyGroup(_) => None,
+            })
+            .filter_map(|v| find_str(&v, "connect-via"))
+            .collect();
+        connect_via.sort();
+        connect_via.dedup();
         Self {
             ipv6: c.general.ipv6,
             proxy_auth: !c.general.authentication.is_empty() || !c.users.is_empty(),
@@ -200,10 +264,7 @@ impl From<&Config> for ConfigFacts {
                     .cors_allow_origins
                     .as_ref()
                     .is_some_and(|o| o.iter().any(|o| o.trim() == "*")),
-                cors_configured: controller
-                    .cors_allow_origins
-                    .as_ref()
-                    .is_some_and(|o| !o.is_empty()),
+                cors_configured: controller.cors_allow_origins.is_some(),
             },
             dns: DnsFacts {
                 enable: c.dns.enable,
@@ -234,16 +295,18 @@ impl From<&Config> for ConfigFacts {
                     .unwrap_or_default()),
             },
             tun: TunFacts {
-                enable: c.tun.enable,
+                enable: c.tun.enable && cfg!(feature = "tun"),
+                requested: c.tun.enable,
                 route_all: c.tun.route_all,
                 routes: c.tun.routes.len(),
-                dns_hijack: c.tun.dns_hijack,
+                dns_hijack: (&c.tun.dns_interception).into(),
                 strict_route: c.tun.strict_route,
                 auto_route: c.tun.auto_route,
                 ipv6: c.tun.gateway_v6.is_some(),
             },
             listeners,
             groups,
+            connect_via,
         }
     }
 }

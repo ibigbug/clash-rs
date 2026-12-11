@@ -9,7 +9,25 @@ use std::{
 use ipnet::IpNet;
 use serde::Serialize;
 
-use crate::config::{def::RunMode, internal::facts::ConfigFacts};
+use crate::config::{
+    def::RunMode,
+    internal::facts::{ConfigFacts, DnsHijackFacts, NameServerFacts},
+};
+
+/// Where a nameserver's queries actually go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Egress {
+    Direct,
+    Proxied,
+    Blocked,
+    /// Depends on something the audit cannot see, e.g. a load-balance pick.
+    Unknown,
+}
+
+/// Key for a nameserver in the egress map.
+pub fn endpoint(n: &NameServerFacts) -> String {
+    format!("{}://{}:{}", n.net, n.host, n.port)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -255,16 +273,18 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
     let mut shadow_conflict = vec![];
     let mut shadow_redundant = vec![];
     let mut suffixes: HashMap<String, usize> = HashMap::new();
-    let mut nets: Vec<(usize, IpNet, bool)> = vec![];
+    // (source rule, network) -> earliest rule index.
+    let mut nets: HashMap<(bool, IpNet), usize> = HashMap::new();
     for (i, r) in rules[..end].iter().enumerate() {
         let domain_rule = matches!(r.kind.as_str(), "Domain" | "DomainSuffix");
-        // Whether a no-resolve destination rule matches depends on whether
+        // Whether a no-resolve destination IP rule matches depends on whether
         // a rule in between resolved the name, so leave those out.
-        if !domain_rule && !r.src && !r.resolves_ip {
+        let ip_rule = matches!(r.kind.as_str(), "IPCIDR" | "GeoIP" | "RuleSet");
+        if ip_rule && !r.src && !r.resolves_ip {
             continue;
         }
         let payload = if domain_rule {
-            r.payload.trim_end_matches('.').to_ascii_lowercase()
+            r.payload.to_ascii_lowercase()
         } else {
             r.payload.clone()
         };
@@ -277,9 +297,10 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
         let earlier = match r.kind.as_str() {
             "Domain" | "DomainSuffix" => covering_suffix(&suffixes, &payload),
             "IPCIDR" => payload.parse::<IpNet>().ok().and_then(|net| {
-                nets.iter()
-                    .find(|(_, n, src)| *src == r.src && n.contains(&net))
-                    .map(|(j, ..)| *j)
+                (0..=net.prefix_len())
+                    .filter_map(|len| IpNet::new(net.addr(), len).ok())
+                    .filter_map(|n| nets.get(&(r.src, n.trunc())).copied())
+                    .min()
             }),
             _ => None,
         };
@@ -295,7 +316,7 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
         } else if r.kind == "IPCIDR"
             && let Ok(net) = payload.parse::<IpNet>()
         {
-            nets.push((i, net, r.src));
+            nets.entry((r.src, net.trunc())).or_insert(i);
         }
     }
     if !shadow_conflict.is_empty() {
@@ -357,6 +378,7 @@ fn group_checks(f: &ConfigFacts, rules: &[RuleView], out: &mut Vec<Finding>) {
     }
     used.extend(f.listeners.iter().filter_map(|l| l.proxy.as_deref()));
     used.extend(f.dns.all().filter_map(|n| n.proxy.as_deref()));
+    used.extend(f.connect_via.iter().map(String::as_str));
     let empty: Vec<_> = f
         .groups
         .iter()
@@ -436,7 +458,59 @@ fn group_checks(f: &ConfigFacts, rules: &[RuleView], out: &mut Vec<Finding>) {
     }
 }
 
+fn tun_unavailable() -> Finding {
+    Finding::new(
+        "tun-unavailable",
+        Severity::High,
+        "tun",
+        "TUN is enabled but this build has no TUN support",
+        "`tun.enable` is set, but ClashRS was built without the `tun` feature, so \
+         no TUN device runs and only proxy-aware applications are covered.",
+        "Use a build with the `tun` feature.",
+    )
+}
+
+/// Findings for DNS queries that enter TUN but are not answered by ClashRS.
+fn dns_hijack_scope(f: &ConfigFacts, id_off: &'static str, out: &mut Vec<Finding>) {
+    match &f.tun.dns_hijack {
+        DnsHijackFacts::Off => out.push(Finding::new(
+            id_off,
+            Severity::High,
+            "tun",
+            "TUN does not answer DNS",
+            "DNS queries that enter TUN are routed by the rules like other traffic \
+             instead of being answered by ClashRS, so domain rules match less, and \
+             a DIRECT route sends them to the system resolver in plain text.",
+            "Set `tun.dns-hijack` (for example `[any:53]`).",
+        )),
+        DnsHijackFacts::Some(list) => out.push(Finding::new(
+            "tun-dns-hijack-partial",
+            Severity::Medium,
+            "tun",
+            "TUN answers DNS only for some resolvers",
+            format!(
+                "Only queries to {} are answered by ClashRS. Queries to other \
+                 resolvers are routed by the rules like other traffic.",
+                list.join(", ")
+            ),
+            "Use `tun.dns-hijack: [any:53]` to answer every port-53 query.",
+        )),
+        DnsHijackFacts::Udp53 => out.push(Finding::new(
+            "tun-dns-hijack-udp-only",
+            Severity::Low,
+            "tun",
+            "TUN answers DNS over UDP only",
+            "DNS over TCP port 53 is routed by the rules like other traffic.",
+            "Use `tun.dns-hijack: [any:53]` to answer TCP queries too.",
+        )),
+        DnsHijackFacts::All => {}
+    }
+}
+
 fn dns_tun_checks(f: &ConfigFacts, out: &mut Vec<Finding>) {
+    if f.tun.requested && !f.tun.enable {
+        out.push(tun_unavailable());
+    }
     if f.tun.enable {
         if !f.dns.enable {
             out.push(Finding::new(
@@ -449,17 +523,7 @@ fn dns_tun_checks(f: &ConfigFacts, out: &mut Vec<Finding>) {
                 "Enable `dns` with `enhanced-mode: fake-ip`.",
             ));
         }
-        if !f.tun.dns_hijack {
-            out.push(Finding::new(
-                "tun-no-dns-hijack",
-                Severity::High,
-                "tun",
-                "TUN does not capture DNS",
-                "Applications keep asking the system resolver directly, so DNS \
-                 bypasses ClashRS and domain rules match less.",
-                "Set `tun.dns-hijack` (for example `[any:53]`).",
-            ));
-        }
+        dns_hijack_scope(f, "tun-no-dns-hijack", out);
         if f.tun.auto_route && !f.tun.route_all && f.tun.routes == 0 {
             out.push(Finding::new(
                 "tun-no-routes",
@@ -479,7 +543,9 @@ fn dns_tun_checks(f: &ConfigFacts, out: &mut Vec<Finding>) {
                 "Strict route is off",
                 "Traffic can still leave through other interfaces, for example \
                  while the TUN device restarts.",
-                "Set `tun.strict-route: true` where your platform supports it.",
+                "Set `tun.strict-route: true`. It only takes effect with \
+                 `tun.auto-route: true`; if you manage routes yourself, add the \
+                 blocking policy outside ClashRS.",
             ));
         }
     }
@@ -501,14 +567,14 @@ fn dns_tun_checks(f: &ConfigFacts, out: &mut Vec<Finding>) {
 
 /// Static leak checks. `host_global_v6` says whether this machine has a
 /// global IPv6 address.
-/// `dns_routes` maps a nameserver host to the rule target its connections
-/// take when `dns.respect-rules` is on.
+/// `dns_egress` maps a nameserver [`endpoint`] to where its queries go; a
+/// missing entry means DIRECT unless it names a proxy.
 pub fn static_leaks(
     f: &ConfigFacts,
     rules: &[RuleView],
     mode: RunMode,
     host_global_v6: bool,
-    dns_routes: &HashMap<String, String>,
+    dns_egress: &HashMap<String, Egress>,
 ) -> Vec<Finding> {
     let mut out = vec![];
     if mode == RunMode::Direct {
@@ -522,32 +588,34 @@ pub fn static_leaks(
             "Switch to rule or global mode.",
         ));
     }
-    // Rules are only consulted in rule mode.
+    // Rules are only consulted in rule mode, and none after MATCH.
     let rules = if mode == RunMode::Rule { rules } else { &[] };
-    let end = rules
+    let reachable = rules
         .iter()
         .position(|r| r.kind == "Match")
-        .unwrap_or(rules.len());
-    let proxied = rules
-        .iter()
-        .any(|r| r.target != "DIRECT" && r.target != "REJECT");
-    let resolving: Vec<usize> = rules[..end]
+        .map_or(rules.len(), |i| i + 1);
+    let rules = &rules[..reachable];
+    let proxied = |r: &RuleView| r.target != "DIRECT" && r.target != "REJECT";
+    // A lookup matters only if a proxied rule can still match after it.
+    let last_proxied = rules.iter().rposition(proxied);
+    let resolving: Vec<usize> = rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.resolves_ip)
+        .filter(|(i, r)| r.resolves_ip && last_proxied.is_some_and(|p| p >= *i))
         .map(|(i, _)| i)
         .collect();
-    if proxied && !resolving.is_empty() {
+    if !resolving.is_empty() {
         out.push(
             Finding::new(
                 "dns-resolve-before-proxy",
                 Severity::Medium,
                 "dns",
-                "IP rules resolve every unmatched domain locally",
+                "IP rules look up domains before they are proxied",
                 format!(
                     "GEOIP and IP-CIDR rules without `no-resolve` make ClashRS \
-                     look up a domain before routing it, so names that end up on a \
-                     proxy are still sent to your DNS servers: {}.",
+                     look up a domain with its configured nameservers before \
+                     routing it, so names that a later rule proxies are still sent \
+                     to those nameservers: {}.",
                     listed(&resolving)
                 ),
                 "Add `no-resolve` to these rules, or put the domain rules for \
@@ -558,30 +626,35 @@ pub fn static_leaks(
     }
 
     if f.dns.enable {
-        // With respect-rules, a server is proxied only if its rule says so.
-        let routed = |host: &str| {
-            f.dns.respect_rules
-                && dns_routes
-                    .get(host)
-                    .is_some_and(|t| t != "DIRECT" && t != "REJECT")
+        let egress = |n: &NameServerFacts| {
+            dns_egress
+                .get(&endpoint(n))
+                .copied()
+                .unwrap_or(if n.via_proxy() {
+                    Egress::Proxied
+                } else {
+                    Egress::Direct
+                })
         };
         // A loopback server is a local stub (e.g. dnscrypt-proxy), not a leak.
         let plain: Vec<_> = f
             .dns
             .upstreams()
-            .filter(|n| n.plaintext() && !n.via_proxy())
-            .filter(|n| n.proxy.is_some() || !routed(&n.host))
+            .filter(|n| n.plaintext())
             .filter(|n| !n.ip().is_some_and(|ip| ip.is_loopback()))
             .collect();
-        if !plain.is_empty() {
-            let private = plain.iter().any(|n| {
+        let with = |e: Egress| -> Vec<&NameServerFacts> {
+            plain.iter().copied().filter(|n| egress(n) == e).collect()
+        };
+        let list = |v: &[&NameServerFacts]| {
+            v.iter().map(|n| endpoint(n)).collect::<Vec<_>>().join(", ")
+        };
+        let direct = with(Egress::Direct);
+        if !direct.is_empty() {
+            let private = direct.iter().any(|n| {
                 n.net == "dhcp"
                     || n.ip().is_some_and(|ip| !super::fetch::is_public(ip))
             });
-            let list: Vec<_> = plain
-                .iter()
-                .map(|n| format!("{}://{}:{}", n.net, n.host, n.port))
-                .collect();
             out.push(Finding::new(
                 "plaintext-dns",
                 if private { Severity::High } else { Severity::Medium },
@@ -595,7 +668,7 @@ pub fn static_leaks(
                     } else {
                         ""
                     },
-                    list.join(", ")
+                    list(&direct)
                 ),
                 "Use DoH or DoT nameservers (for example \
                  `https://1.1.1.1/dns-query`), or send them through a proxy \
@@ -603,34 +676,59 @@ pub fn static_leaks(
                  that proxies it).",
             ));
         }
-    }
-
-    if f.tun.enable {
-        if !f.tun.dns_hijack {
+        let unknown = with(Egress::Unknown);
+        if !unknown.is_empty() {
             out.push(Finding::new(
-                "tun-dns-bypass",
-                Severity::High,
-                "route",
-                "DNS bypasses the TUN device",
-                "Without `tun.dns-hijack`, applications query the system resolver \
-                 directly.",
-                "Set `tun.dns-hijack: [any:53]`.",
+                "plaintext-dns-unverified",
+                Severity::Low,
+                "dns",
+                "Plain-text DNS whose route could not be checked",
+                format!(
+                    "These nameservers go through a group whose current choice is \
+                     not known, or a hostname whose address decides the route, so \
+                     they may go out directly: {}.",
+                    list(&unknown)
+                ),
+                "Use DoH or DoT, or send them through a fixed proxy.",
             ));
         }
+        let blocked = with(Egress::Blocked);
+        if !blocked.is_empty() {
+            out.push(Finding::new(
+                "dns-upstream-blocked",
+                Severity::Low,
+                "dns",
+                "Nameservers whose route is REJECT",
+                format!(
+                    "With `dns.respect-rules`, these servers are routed to REJECT, \
+                     so they never answer: {}.",
+                    list(&blocked)
+                ),
+                "Route them through a proxy or DIRECT, or remove them.",
+            ));
+        }
+    }
+
+    if f.tun.requested && !f.tun.enable {
+        out.push(tun_unavailable());
+    }
+    if f.tun.enable {
+        dns_hijack_scope(f, "tun-dns-bypass", &mut out);
         // Windows strict route blocks IPv6 egress when TUN has no IPv6.
         if !f.tun.ipv6 && !f.tun.strict_route && host_global_v6 {
             out.push(Finding::new(
                 "ipv6-bypass",
-                Severity::High,
+                Severity::Medium,
                 "route",
-                "IPv6 traffic bypasses the TUN device",
-                "This machine has a global IPv6 address but TUN only routes IPv4, \
-                 so applications that prefer IPv6 connect directly.",
+                "IPv6 traffic may bypass the TUN device",
+                "This machine has a global IPv6 address but TUN only routes IPv4. \
+                 If the network routes IPv6, applications that prefer it connect \
+                 directly.",
                 "Enable IPv6 in TUN (`tun.gateway-v6`) with `ipv6: true`, or turn \
                  off IPv6 on the system.",
             ));
         }
-    } else {
+    } else if !f.tun.requested {
         out.push(Finding::new(
             "no-tun",
             Severity::Info,
@@ -806,7 +904,7 @@ mod tests {
         facts.dns.nameservers = vec![ns("8.8.8.8", Some("DIRECT"))];
         facts.dns.policy = vec![ns("9.9.9.9", None)];
         facts.tun.enable = true;
-        facts.tun.dns_hijack = true;
+        facts.tun.dns_hijack = DnsHijackFacts::All;
         facts.tun.ipv6 = true;
         let r = [rule("Match", "", "DIRECT")];
         let f = static_leaks(&facts, &r, RunMode::Rule, false, &HashMap::new());
@@ -814,13 +912,100 @@ mod tests {
         assert!(d.contains("8.8.8.8") && d.contains("9.9.9.9"), "{d}");
         facts.dns.respect_rules = true;
         let routes: HashMap<_, _> = [
-            ("8.8.8.8".to_owned(), "DIRECT".to_owned()),
-            ("9.9.9.9".to_owned(), "Proxy".to_owned()),
+            ("udp://8.8.8.8:53".to_owned(), Egress::Direct),
+            ("udp://9.9.9.9:53".to_owned(), Egress::Proxied),
         ]
         .into();
         let f = static_leaks(&facts, &r, RunMode::Rule, false, &routes);
         let d = &f.iter().find(|x| x.id == "plaintext-dns").unwrap().detail;
         assert!(d.contains("8.8.8.8") && !d.contains("9.9.9.9"), "{d}");
+    }
+
+    #[test]
+    fn coderabbit_second_pass() {
+        // Identical keyword rules are duplicates; trailing dots stay distinct.
+        let r = vec![
+            rule("DomainKeyword", "ads", "REJECT"),
+            rule("DomainKeyword", "ads", "DIRECT"),
+            rule("Domain", "example.com.", "DIRECT"),
+            rule("Domain", "example.com", "Proxy"),
+            rule("IPCIDR", "10.0.0.0/8", "DIRECT"),
+            rule("IPCIDR", "10.1.2.0/24", "Proxy"),
+            rule("Match", "", "DIRECT"),
+        ];
+        let f = audit(&ConfigFacts::default(), &r, RunMode::Rule);
+        let dup = f.iter().find(|x| x.id == "duplicate-rule").unwrap();
+        assert_eq!(dup.rules, vec![1]);
+        let sh = f.iter().find(|x| x.id == "shadowed-rule").unwrap();
+        assert_eq!(sh.rules, vec![5]);
+
+        // Proxied only before the resolving rule: no resolve warning.
+        let r = vec![
+            rule("Domain", "example.com", "Proxy"),
+            rule("IPCIDR", "10.0.0.0/8", "DIRECT"),
+            rule("Match", "", "DIRECT"),
+            rule("Domain", "late.com", "Proxy"),
+        ];
+        let f = static_leaks(
+            &ConfigFacts::default(),
+            &r,
+            RunMode::Rule,
+            false,
+            &HashMap::new(),
+        );
+        assert!(
+            !ids(&f).contains(&"dns-resolve-before-proxy"),
+            "{:?}",
+            ids(&f)
+        );
+
+        // Dialer-proxy targets are used; empty CORS list is configured.
+        let mut facts = ConfigFacts {
+            groups: vec![GroupFacts {
+                name: "Transport".into(),
+                kind: "select".into(),
+                members: vec!["a".into(), "b".into()],
+                ..Default::default()
+            }],
+            connect_via: vec!["Transport".into()],
+            ..Default::default()
+        };
+        facts.controller.external_controller = Some("0.0.0.0:9090".into());
+        facts.controller.secret_len = 32;
+        facts.controller.cors_configured = true;
+        let f = audit(&facts, &[rule("Match", "", "DIRECT")], RunMode::Rule);
+        assert!(!ids(&f).contains(&"unused-group"), "{:?}", ids(&f));
+        assert!(!ids(&f).contains(&"cors-wildcard"), "{:?}", ids(&f));
+
+        // Blocked and unknown DNS routes are not reported as direct.
+        let ns = |host: &str| NameServerFacts {
+            net: "udp".into(),
+            host: host.into(),
+            port: 53,
+            proxy: None,
+        };
+        let mut facts = ConfigFacts::default();
+        facts.dns.enable = true;
+        facts.dns.nameservers = vec![ns("8.8.8.8"), ns("9.9.9.9")];
+        facts.tun.requested = true;
+        facts.tun.dns_hijack = DnsHijackFacts::Some(vec!["192.168.1.53:53".into()]);
+        let routes: HashMap<_, _> = [
+            ("udp://8.8.8.8:53".to_owned(), Egress::Blocked),
+            ("udp://9.9.9.9:53".to_owned(), Egress::Unknown),
+        ]
+        .into();
+        let f = static_leaks(&facts, &[], RunMode::Rule, false, &routes);
+        let ids = ids(&f);
+        assert!(!ids.contains(&"plaintext-dns"), "{ids:?}");
+        assert!(ids.contains(&"plaintext-dns-unverified"), "{ids:?}");
+        assert!(ids.contains(&"dns-upstream-blocked"), "{ids:?}");
+        // Requested but not running (no TUN in this build) is reported, and
+        // so is a partial hijack list once TUN runs.
+        assert!(ids.contains(&"tun-unavailable"), "{ids:?}");
+        facts.tun.enable = true;
+        facts.tun.ipv6 = true;
+        let f = static_leaks(&facts, &[], RunMode::Rule, false, &routes);
+        assert!(f.iter().any(|x| x.id == "tun-dns-hijack-partial"));
     }
 
     #[test]
@@ -851,7 +1036,7 @@ mod tests {
         );
 
         facts.dns.nameservers[0].net = "doh".into();
-        facts.tun.dns_hijack = true;
+        facts.tun.dns_hijack = DnsHijackFacts::All;
         facts.tun.ipv6 = true;
         let mut r = rules;
         r[0].resolves_ip = false;
