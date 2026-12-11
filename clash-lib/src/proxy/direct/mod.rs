@@ -14,8 +14,8 @@ use crate::{
     common::errors::map_io_error,
     proxy::{
         OutboundHandler,
+        datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
-        packet_datagram::PacketDatagram,
         utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
     },
     session::Session,

@@ -6,7 +6,7 @@ use crate::{
     },
     config::config::TunDnsHijack,
     proxy::{
-        channel_datagram::ChannelDatagram, datagram::UdpPacket,
+        datagram::{ChannelDatagram, UdpPacket},
         dns_hijack::DnsHijacker,
     },
     session::{Network, Session, Type},

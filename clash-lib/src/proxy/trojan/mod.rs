@@ -22,7 +22,7 @@ use crate::{
 };
 
 use self::datagram::TrojanUdpCodec;
-use super::framed_datagram::FramedDatagram;
+use super::datagram::FramedDatagram;
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,

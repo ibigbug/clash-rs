@@ -13,6 +13,10 @@ use crate::{proxy::AnyStream, session::SocksAddr};
 const VLESS_VERSION: u8 = 0;
 const VLESS_COMMAND_TCP: u8 = 1;
 const VLESS_COMMAND_UDP: u8 = 2;
+/// Most payload bytes sent along with the request header.
+const MAX_COALESCED_PAYLOAD: usize = 16 * 1024;
+/// Longest flow that fits the single-byte varint in `build_addon_bytes`.
+const MAX_FLOW_LEN: usize = 0x7f;
 
 /// Write side of the VLESS handshake.
 ///
@@ -71,6 +75,23 @@ impl VlessStream {
         let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID format")
         })?;
+
+        if flow.as_ref().is_some_and(|f| f.len() > MAX_FLOW_LEN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VLESS flow is too long",
+            ));
+        }
+
+        // The address length is a single byte on the wire.
+        if let SocksAddr::Domain(domain, _) = destination
+            && domain.len() > u8::MAX as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VLESS destination domain is too long",
+            ));
+        }
 
         debug!("VLESS stream created for destination: {}", destination);
 
@@ -262,17 +283,21 @@ impl AsyncWrite for VlessStream {
                     };
                 }
                 WriteState::Sending { header, pos } => {
-                    // Coalesce the unsent header with *this call's* payload
-                    // so the request and first data usually leave together.
-                    let remaining = header.len() - *pos;
-                    let mut chunk = BytesMut::with_capacity(remaining + buf.len());
-                    chunk.put_slice(&header[*pos..]);
-                    chunk.put_slice(buf);
+                    // Coalesce the unsent header with a bounded prefix of
+                    // *this call's* payload, appended in place and cut off
+                    // again so it is never retained.
+                    let header_len = header.len();
+                    let remaining = header_len - *pos;
+                    header.extend_from_slice(
+                        &buf[..buf.len().min(MAX_COALESCED_PAYLOAD)],
+                    );
+                    let res =
+                        Pin::new(&mut this.inner).poll_write(cx, &header[*pos..]);
+                    header.truncate(header_len);
 
-                    let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &chunk))
-                        .inspect_err(|e| {
-                            error!("Failed to send VLESS handshake: {}", e)
-                        })?;
+                    let n = ready!(res).inspect_err(|e| {
+                        error!("Failed to send VLESS handshake: {}", e)
+                    })?;
                     if n == 0 {
                         return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                     }
@@ -323,7 +348,8 @@ impl AsyncWrite for VlessStream {
 
 /// Encode the flow field as a Protobuf field-1 length-delimited value.
 /// Format: [0x0A][varint len][bytes]
-pub(crate) fn build_addon_bytes(flow: &str) -> Vec<u8> {
+fn build_addon_bytes(flow: &str) -> Vec<u8> {
+    debug_assert!(flow.len() <= MAX_FLOW_LEN);
     let mut buf = Vec::with_capacity(2 + flow.len());
     buf.push(0x0A); // field 1, wire type 2 (length-delimited)
     buf.push(flow.len() as u8); // single-byte varint (flow strings are short)
@@ -439,6 +465,130 @@ mod tests {
         });
         s.write_all(b"hello").await.unwrap();
         reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_large_first_write_coalesces_bounded_prefix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut s =
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
+                .unwrap();
+        let header = s.build_handshake_header();
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let n = s.write(&payload).await.unwrap();
+        assert_eq!(n, MAX_COALESCED_PAYLOAD);
+        assert!(matches!(s.write_state, WriteState::Open));
+        s.write_all(&payload[n..]).await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(&got[..header.len()], &header[..]);
+        assert!(got[header.len()..] == payload[..], "payload altered");
+    }
+
+    #[test]
+    fn test_longest_flow_is_encoded() {
+        let flow = "x".repeat(MAX_FLOW_LEN);
+        let s = VlessStream::new(
+            dummy_stream(),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            Some(flow),
+        )
+        .unwrap();
+        let hdr = s.build_handshake_header();
+        assert_eq!(hdr[17] as usize, 2 + MAX_FLOW_LEN);
+        assert_eq!(hdr[18], 0x0A);
+        assert_eq!(hdr[19] as usize, MAX_FLOW_LEN);
+        assert_eq!(
+            &hdr[20..20 + MAX_FLOW_LEN],
+            "x".repeat(MAX_FLOW_LEN).as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_domain_length_bound() {
+        let longest = SocksAddr::Domain("a".repeat(u8::MAX as usize), 443);
+        let s = VlessStream::new(dummy_stream(), TEST_UUID, &longest, false, None)
+            .unwrap();
+        let hdr = s.build_handshake_header();
+        // version, uuid, addon_len, cmd, port(2), atyp, len
+        assert_eq!(hdr[22] as usize, u8::MAX as usize);
+        assert_eq!(hdr.len(), 23 + u8::MAX as usize);
+
+        let overlong = SocksAddr::Domain("a".repeat(u8::MAX as usize + 1), 443);
+        let err =
+            VlessStream::new(dummy_stream(), TEST_UUID, &overlong, false, None)
+                .err()
+                .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn test_stalled_large_first_write_keeps_header_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(8);
+        let mut s =
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
+                .unwrap();
+        let expected = s.build_handshake_header().to_vec();
+        let payload = vec![0xabu8; 4 * MAX_COALESCED_PAYLOAD];
+
+        let header_state = |s: &VlessStream| match &s.write_state {
+            WriteState::Sending { header, pos } => {
+                (header.len(), header.capacity(), *pos)
+            }
+            _ => panic!("expected Sending"),
+        };
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut s).poll_write(&mut cx, &payload).is_pending());
+        let (len, cap, pos) = header_state(&s);
+        assert_eq!(len, expected.len());
+        assert_eq!(pos, 8);
+        assert!(
+            cap < expected.len() + 2 * MAX_COALESCED_PAYLOAD,
+            "cap {cap}"
+        );
+
+        // Free the pipe and retry: progress is made, nothing grows.
+        let mut chunk = [0u8; 8];
+        server.read_exact(&mut chunk).await.unwrap();
+        assert_eq!(&chunk[..], &expected[..8]);
+        assert!(Pin::new(&mut s).poll_write(&mut cx, &payload).is_pending());
+        let (len2, cap2, pos2) = header_state(&s);
+        assert_eq!(len2, expected.len());
+        assert_eq!(cap2, cap);
+        assert_eq!(pos2, 16);
+
+        // Abandon the write; shutdown sends the rest of the header only.
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        s.shutdown().await.unwrap();
+        drop(s);
+        assert_eq!(reader.await.unwrap(), expected[8..].to_vec());
+    }
+
+    #[test]
+    fn test_overlong_flow_is_rejected() {
+        let err = VlessStream::new(
+            dummy_stream(),
+            TEST_UUID,
+            &tcp_dest(),
+            false,
+            Some("x".repeat(MAX_FLOW_LEN + 1)),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 use crate::{
     proxy::{
-        datagram::UdpPacket,
-        packet_datagram::{PacketIo, check_sent},
+        datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
     },
     session::SocksAddr,
@@ -208,7 +207,7 @@ fn advance_packet_id(control: &mut UdpSocketControlData) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::packet_datagram::PacketDatagram;
+    use crate::proxy::datagram::PacketDatagram;
     use futures::{SinkExt, StreamExt};
     use shadowsocks::{
         ServerConfig,

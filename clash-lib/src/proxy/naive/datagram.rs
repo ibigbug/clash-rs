@@ -6,7 +6,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use wind_core::udp::{UdpPacket as WindPacket, UdpStream};
 
 use crate::{
-    proxy::{channel_datagram::ChannelDatagram, wind::udp_reply},
+    proxy::{datagram::ChannelDatagram, wind::udp_reply},
     session::{Session, SocksAddr},
 };
 

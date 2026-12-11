@@ -5,7 +5,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
-    proxy::{channel_datagram::ChannelDatagram, datagram::UdpPacket},
+    proxy::datagram::{ChannelDatagram, UdpPacket},
     session::SocksAddr,
 };
 

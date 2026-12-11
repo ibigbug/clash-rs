@@ -20,7 +20,7 @@ use crate::{
     proxy::{
         AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        packet_datagram::PacketDatagram,
+        datagram::PacketDatagram,
         shadowsocks::map_cipher,
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},

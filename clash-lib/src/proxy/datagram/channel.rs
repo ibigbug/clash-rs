@@ -1,4 +1,4 @@
-use super::datagram::UdpPacket;
+use super::UdpPacket;
 use futures::{Sink, Stream};
 use std::{
     any::Any,
@@ -161,7 +161,7 @@ impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
 }
 
 fn broken_pipe() -> io::Error {
-    super::datagram::sink_closed(io::ErrorKind::BrokenPipe, "udp channel closed")
+    super::sink_closed(io::ErrorKind::BrokenPipe, "udp channel closed")
 }
 
 #[cfg(test)]

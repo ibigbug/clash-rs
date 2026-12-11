@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    proxy::{channel_datagram::ChannelDatagram, datagram::UdpPacket},
+    proxy::datagram::{ChannelDatagram, UdpPacket},
     session::SocksAddr,
 };
 

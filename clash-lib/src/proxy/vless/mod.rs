@@ -15,7 +15,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
     },
     impl_default_connector,
-    proxy::framed_datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
+    proxy::datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     session::Session,
 };
 use async_trait::async_trait;

@@ -227,7 +227,8 @@ impl TcpPipe {
                 trace!("tcp socket dropped while connecting, aborting");
                 socket.abort();
             }
-            // Nobody will read the rest and everything we sent was acknowledged.
+            // Nobody will read the rest and everything we sent was
+            // acknowledged.
             State::FinWait2 if reader_gone && self.fin_sent => {
                 trace!("tcp reader gone after FIN, aborting");
                 socket.abort();
