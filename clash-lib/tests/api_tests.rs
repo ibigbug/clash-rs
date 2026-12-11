@@ -113,6 +113,65 @@ async fn test_wildcard_cors_returns_any_origin_header() {
     );
 }
 
+async fn get_version_with(
+    port: u16,
+    host: &str,
+    origin: Option<&str>,
+) -> http::StatusCode {
+    let url = format!("http://127.0.0.1:{port}/version");
+    let mut req = hyper::Request::builder()
+        .uri(&url)
+        .header(http::header::HOST, host);
+    if let Some(origin) = origin {
+        req = req.header(http::header::ORIGIN, origin);
+    }
+    let req = req.body(http_body_util::Empty::<Bytes>::new()).unwrap();
+    send_http_request(url.parse().unwrap(), req)
+        .await
+        .expect("Failed to send request")
+        .status()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_no_secret_controller_rejects_foreign_origins_and_hosts() {
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let config_str =
+        make_client_config_str(port_base).replace("secret: \"clash-rs\"", "");
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        client_ports_without_dns(port_base),
+    )
+    .expect("Failed to start client without a secret");
+
+    let local = format!("127.0.0.1:{port_base}");
+    let ok = http::StatusCode::OK;
+    let forbidden = http::StatusCode::FORBIDDEN;
+    assert_eq!(get_version_with(port_base, &local, None).await, ok);
+    assert_eq!(
+        get_version_with(port_base, &local, Some("http://localhost:5173")).await,
+        ok
+    );
+    assert_eq!(
+        get_version_with(port_base, &local, Some("https://evil.example")).await,
+        forbidden
+    );
+    // DNS rebinding: a foreign name resolved to loopback.
+    let rebound = format!("evil.example:{port_base}");
+    assert_eq!(
+        get_version_with(port_base, &rebound, Some(&format!("http://{rebound}")))
+            .await,
+        forbidden
+    );
+}
+
 async fn private_network_preflight(
     port: u16,
     origin: &str,

@@ -15,6 +15,9 @@ mod tcp;
 mod websocket;
 
 pub use runner::ApiRunner;
+#[cfg(test)]
+pub(crate) use tcp::LoopbackControllerPort;
+pub(crate) use tcp::is_loopback_controller;
 
 pub struct AppState {
     pub log_source_tx: Sender<LogEvent>,

@@ -1,27 +1,62 @@
-use axum::{Router, ServiceExt};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+use axum::{Router, ServiceExt, middleware};
 use tower::{Layer, util::MapRequestLayer};
 use tracing::{error, info};
 
 use super::middlewares::{
-    auth::AuthMiddlewareLayer, websocket_uri_rewrite::rewrite_websocket_uri,
+    auth::AuthMiddlewareLayer,
+    origin::{OriginPolicy, RequestGuard, guard_request},
+    websocket_uri_rewrite::rewrite_websocket_uri,
 };
+
+static LOOPBACK_CONTROLLER_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// Whether `addr` reaches a controller listening on loopback; such a
+/// controller must not be reachable by proxying to this host's loopback.
+pub(crate) fn is_loopback_controller(addr: &SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    (ip.is_loopback() || ip.is_unspecified())
+        && LOOPBACK_CONTROLLER_PORTS
+            .lock()
+            .unwrap()
+            .contains(&addr.port())
+}
+
+pub(crate) struct LoopbackControllerPort(u16);
+
+impl LoopbackControllerPort {
+    pub(crate) fn register(port: u16) -> Self {
+        LOOPBACK_CONTROLLER_PORTS.lock().unwrap().push(port);
+        Self(port)
+    }
+}
+
+impl Drop for LoopbackControllerPort {
+    fn drop(&mut self) {
+        let mut ports = LOOPBACK_CONTROLLER_PORTS.lock().unwrap();
+        if let Some(i) = ports.iter().position(|p| *p == self.0) {
+            ports.swap_remove(i);
+        }
+    }
+}
 
 pub async fn serve_tcp(
     bind_addr: String,
     router: Router,
     auth_secret: String,
     cors_allow_origins: Option<Vec<String>>,
+    origin_policy: Arc<OriginPolicy>,
 ) -> Result<(), crate::Error> {
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    info!(
-        "API server is listening on TCP address {}",
-        listener.local_addr()?
-    );
+    let local_addr = listener.local_addr()?;
+    let is_loopback = local_addr.ip().to_canonical().is_loopback();
+    info!("API server is listening on TCP address {}", local_addr);
     // TCP related security checks
-    if let Ok(addr) = listener.local_addr()
-        && !addr.ip().is_loopback()
-        && auth_secret.is_empty()
-    {
+    if !is_loopback && auth_secret.is_empty() {
         error!(
             "API server is listening on a non-loopback address without a secret. \
              This is insecure!"
@@ -33,10 +68,7 @@ pub async fn serve_tcp(
                 .to_string(),
         ));
     }
-    if let Ok(addr) = listener.local_addr()
-        && !addr.ip().is_loopback()
-        && cors_allow_origins.is_none()
-    {
+    if !is_loopback && cors_allow_origins.is_none() {
         error!(
             "API server is listening on a non-loopback address without CORS \
              origins configured. This is insecure!"
@@ -50,7 +82,12 @@ pub async fn serve_tcp(
                 .to_string(),
         ));
     }
-    let app = router.route_layer(AuthMiddlewareLayer::new(auth_secret));
+    let _port =
+        is_loopback.then(|| LoopbackControllerPort::register(local_addr.port()));
+    let guard = RequestGuard::new(origin_policy, is_loopback);
+    let app = router
+        .route_layer(AuthMiddlewareLayer::new(auth_secret))
+        .layer(middleware::from_fn_with_state(guard, guard_request));
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
     axum::serve(listener, app.into_make_service())
         .await

@@ -3,9 +3,11 @@ use axum::{
 };
 
 pub(crate) async fn fix_content_type(mut req: Request, next: Next) -> Response {
-    // Check if body looks like JSON but content-type is wrong
+    // Only fetch()'s default for string bodies; form types stay rejected.
     if let Some(content_type) = req.headers().get("content-type")
-        && content_type != "application/json"
+        && content_type
+            .to_str()
+            .is_ok_and(|v| v.to_ascii_lowercase().starts_with("text/plain"))
     {
         // Modify headers to set correct content-type
         req.headers_mut()
