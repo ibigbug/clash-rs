@@ -2,6 +2,7 @@
 //! ID Metadata Documents; dashboards use `/mcp/rpc` on the controller, which
 //! the controller secret already protects.
 
+mod fetch;
 mod logs;
 mod oauth;
 mod store;

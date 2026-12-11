@@ -12,8 +12,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures::StreamExt;
-use http_body_util::{BodyDataStream, Empty};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,7 +24,6 @@ use super::{
         TokenKind, now, random_token,
     },
 };
-use crate::common::http::{DEFAULT_USER_AGENT, new_http_client};
 
 const ACCESS_TTL: i64 = 3600;
 const REFRESH_TTL: i64 = 30 * 24 * 3600;
@@ -104,6 +101,23 @@ struct AuthCode {
 pub struct Pending {
     requests: Mutex<HashMap<String, AuthRequest>>,
     codes: Mutex<HashMap<String, AuthCode>>,
+    /// Times of recent wrong secrets, to slow down guessing.
+    bad_secrets: Mutex<Vec<Instant>>,
+}
+
+const MAX_BAD_SECRETS: usize = 5;
+const BAD_SECRET_WINDOW: Duration = Duration::from_secs(60);
+
+impl Pending {
+    fn secret_locked(&self) -> bool {
+        let mut bad = self.bad_secrets.lock().unwrap();
+        bad.retain(|t| t.elapsed() < BAD_SECRET_WINDOW);
+        bad.len() >= MAX_BAD_SECRETS
+    }
+
+    fn record_bad_secret(&self) {
+        self.bad_secrets.lock().unwrap().push(Instant::now());
+    }
 }
 
 impl Pending {
@@ -354,8 +368,18 @@ pub async fn authorize_post(
     if f.action == "approve"
         && let Some(secret) = &shared.secret
     {
+        if shared.pending.secret_locked() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Html(page(
+                    "<h1>Too many attempts</h1><p>Wait a minute and try again.</p>",
+                )),
+            )
+                .into_response();
+        }
         let given = f.secret.as_deref().unwrap_or_default();
         if !constant_time_eq(given.as_bytes(), secret.as_bytes()) {
+            shared.pending.record_bad_secret();
             return (
                 StatusCode::UNAUTHORIZED,
                 Html(page("<h1>Wrong secret</h1><p>Go back and try again.</p>")),
@@ -536,34 +560,17 @@ async fn fetch_client(
     }
     let host = url.host_str().unwrap_or_default().to_owned();
 
-    let resolver = shared.components.read().unwrap().dns_resolver.clone();
-    let client = new_http_client(resolver, None).map_err(|e| e.to_string())?;
-    let req = http::Request::get(client_id)
-        .header(header::USER_AGENT, DEFAULT_USER_AGENT)
-        .header(header::ACCEPT, "application/json")
-        .body(Empty::<bytes::Bytes>::new())
-        .map_err(|e| e.to_string())?;
-    let fetch = async {
-        let res = client
-            .request(req)
-            .await
-            .map_err(|e| format!("failed to fetch client metadata: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("client metadata returned {}", res.status()));
-        }
-        let mut body = Vec::new();
-        let mut stream = BodyDataStream::new(res.into_body());
-        while let Some(chunk) = stream.next().await {
-            body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-            if body.len() > CIMD_MAX_BYTES {
-                return Err("client metadata too large".to_owned());
-            }
-        }
-        Ok(body)
+    let (resolver, outbounds) = {
+        let c = shared.components.read().unwrap();
+        (c.dns_resolver.clone(), c.outbound_manager.clone())
     };
-    let body = tokio::time::timeout(Duration::from_secs(10), fetch)
-        .await
-        .map_err(|_| "timed out fetching client metadata".to_owned())??;
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::fetch::get_public_https(&url, resolver, outbounds, CIMD_MAX_BYTES),
+    )
+    .await
+    .map_err(|_| "timed out fetching client metadata".to_owned())?
+    .map_err(|e| format!("failed to fetch client metadata: {e}"))?;
 
     #[derive(Deserialize)]
     struct Doc {
