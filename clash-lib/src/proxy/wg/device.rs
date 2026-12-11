@@ -271,6 +271,13 @@ impl TcpPipe {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NextPoll {
+    Now,
+    At(tokio::time::Instant),
+    Idle,
+}
+
 const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
 
@@ -293,6 +300,9 @@ pub struct DeviceManager {
 
     /// Woken by TCP sockets with new data, a shutdown, or room to read.
     kick: Arc<Notify>,
+
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicUsize,
 }
 
 impl DeviceManager {
@@ -331,6 +341,9 @@ impl DeviceManager {
             socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
 
             kick: Arc::new(Notify::new()),
+
+            #[cfg(test)]
+            polls: Default::default(),
         }
     }
 
@@ -505,7 +518,7 @@ impl DeviceManager {
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
         // when it closes, so the port must be remembered here to be released.
         let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
-        let mut next_poll = None;
+        let mut next_poll = NextPoll::Now;
 
         loop {
             let mut sockets = self.socket_set.lock().await;
@@ -590,16 +603,16 @@ impl DeviceManager {
                     };
 
 
-                    next_poll = None;
+                    next_poll = NextPoll::Now;
                 }
 
                 _ = self.kick.notified() => {
-                    next_poll = None;
+                    next_poll = NextPoll::Now;
                 }
 
                 _ = packet_notifier.recv() => {
                     trace!("lower layer packet received, polling sockets");
-                    next_poll = None;
+                    next_poll = NextPoll::Now;
                 }
 
                 Some(transfer) = device_receiver.recv() => {
@@ -607,27 +620,30 @@ impl DeviceManager {
                         Transfer::Udp(handle, data, active) => {
                             if let Some(queue) = udp_queue.get_mut(&handle) {
                                 queue.push_back((data, active));
-                                next_poll = None;
+                                next_poll = NextPoll::Now;
                             }
                         }
                     }
                 }
 
                 _ = match (next_poll, socket_pairs.len()) {
-                    (None, 0) => {
-                        tokio::time::sleep(Duration::MAX)
-                    },
-                    (None, _) => {
+                    (NextPoll::Now, 1..) => {
                         tokio::time::sleep(Duration::ZERO)
                     },
                     // An absolute deadline: rebuilding a relative sleep on
                     // every loop pass let a stream of incoming events keep
                     // pushing back retransmit timers.
-                    (Some(deadline), _) => {
+                    (NextPoll::At(deadline), _) => {
                         tokio::time::sleep_until(deadline)
                     }
+                    // Every source of work wakes one of the other branches.
+                    _ => {
+                        tokio::time::sleep(Duration::MAX)
+                    },
                 } => {
                     let _ = trace_span!("poll_sockets").enter();
+                    #[cfg(test)]
+                    self.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                     let timestamp = Instant::now();
                     iface.poll(timestamp, &mut device, &mut sockets);
@@ -643,34 +659,39 @@ impl DeviceManager {
                             }
                             SenderType::Udp(sender) => {
                                 let socket = sockets.get_mut::<udp::Socket>(*handle);
-                                if socket.can_recv() {
+                                // Drain it all: nothing re-polls an idle device.
+                                while socket.can_recv() {
                                     match socket.recv() {
                                         Ok((data, md)) if !data.is_empty() => match sender.try_send(UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4())) {
                                             Ok(_) => {}
                                             Err(_) => {
                                                 trace!("socket {} closed from remote(?), aboring connection", handle);
                                                 socket.close();
+                                                break;
                                             }
                                         },
                                         Ok(_) => {}
                                         Err(udp::RecvError::Exhausted) => {
                                             trace!("no more data");
-                                            continue;
+                                            break;
                                         }
                                         Err(udp::RecvError::Truncated) => {
                                             warn!("wireguard: dropping truncated udp packet on socket {}", handle);
-                                            continue;
                                         }
                                     }
                                 }
+                                if !socket.is_open() && bound_ports.contains_key(handle) {
+                                    continue;
+                                }
 
-                                if socket.can_send()
-                                    && let Some(queue) = udp_queue.get_mut(handle) {
+                                if let Some(queue) = udp_queue.get_mut(handle) {
+                                    while socket.can_send() {
                                         let data = queue.pop_front();
                                         if let Some((pkt, active)) = data {
                                             if !active {
                                                 trace!("socket {} closed from local(?), aboring socket", handle);
                                                 socket.close();
+                                                break;
                                             } else {
                                                 let ip = match &pkt.dst_addr {
                                                     SocksAddr::Ip(addr) => addr.ip(),
@@ -705,8 +726,7 @@ impl DeviceManager {
                                                 };
 
                                                 // Without an IPv6 address we can't send this packet, but
-                                                // the association must stay alive for later IPv4 packets:
-                                                // an unbound socket is removed by the `retain` below.
+                                                // the association must stay alive for later IPv4 packets.
                                                 let unroutable_v6 = ip.is_ipv6() && self.addr_v6.is_none();
                                                 if !socket.is_open() {
                                                     let local_addr: IpAddr = match (ip, self.addr_v6) {
@@ -721,8 +741,7 @@ impl DeviceManager {
                                                         }
                                                     };
                                                     if let Err(e) = socket.bind((local_addr, local_port)) {
-                                                        // The unbound socket is cleaned up by the
-                                                        // `retain` below.
+                                                        // The next packet retries the bind.
                                                         warn!("wireguard: failed to bind udp socket: {}", e);
                                                         self.release_ephemeral_udp_port(local_port).await;
                                                         continue;
@@ -745,10 +764,10 @@ impl DeviceManager {
                                                 }
                                             }
                                         } else {
-                                            // the local side has closed, but we don't know if the remote should be closed
-                                            // let the dispatcher timeout to close the connection
+                                            break;
                                         }
                                     }
+                                }
 
                             }
                         };
@@ -774,9 +793,11 @@ impl DeviceManager {
 
                                 }
                             }
-                            SenderType::Udp(_) => {
+                            SenderType::Udp(sender) => {
                                 let socket = sockets.get::<udp::Socket>(*handle);
-                                if socket.is_open() {
+                                // A new socket is bound by its first packet.
+                                let unbound = !bound_ports.contains_key(handle);
+                                if socket.is_open() || (unbound && !sender.is_closed()) {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -800,19 +821,20 @@ impl DeviceManager {
                         self.release_ephemeral_udp_port(port).await;
                     }
 
-                    let delay = iface.poll_delay(timestamp, &sockets).map(|delay| {
-                        match pipe_deadline {
-                            Some(d) => delay.min(d - timestamp),
-                            None => delay,
-                        }
-                    });
+                    let pipe_delay = pipe_deadline.map(|d| d - timestamp);
+                    let delay = match (iface.poll_delay(timestamp, &sockets), pipe_delay) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    // `None`: smoltcp waits for ingress, which the packet
+                    // notifier signals.
                     next_poll = match delay {
-                        Some(smoltcp::time::Duration::ZERO) => None,
+                        Some(smoltcp::time::Duration::ZERO) => NextPoll::Now,
                         Some(delay) => {
                             trace!("device poll delay: {:?}", delay);
-                            Some(tokio::time::Instant::now() + Duration::from(delay))
+                            NextPoll::At(tokio::time::Instant::now() + Duration::from(delay))
                         }
-                        None => None,
+                        None => NextPoll::Idle,
                     };
                 }
             }
@@ -1276,5 +1298,161 @@ mod tests {
         let writer = net.writer.as_ref().unwrap();
         writer.try_send(Bytes::from_static(b"x")).unwrap();
         assert!(net.kick.notified().now_or_never().is_some());
+    }
+
+    /// The far end of a `VirtualIpDevice`, for a peer stack in the test.
+    struct PeerDevice {
+        rx: VecDeque<Bytes>,
+        tx: Sender<(PortProtocol, Bytes)>,
+    }
+
+    struct PeerRx(Bytes);
+
+    impl smoltcp::phy::RxToken for PeerRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+
+    struct PeerTx(Sender<(PortProtocol, Bytes)>);
+
+    impl smoltcp::phy::TxToken for PeerTx {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut buf = vec![0; len];
+            let r = f(&mut buf);
+            let _ = self.0.try_send((PortProtocol::Tcp, buf.into()));
+            r
+        }
+    }
+
+    impl Device for PeerDevice {
+        type RxToken<'a> = PeerRx;
+        type TxToken<'a> = PeerTx;
+
+        fn receive(&mut self, _: Instant) -> Option<(PeerRx, PeerTx)> {
+            let packet = self.rx.pop_front()?;
+            Some((PeerRx(packet), PeerTx(self.tx.clone())))
+        }
+
+        fn transmit(&mut self, _: Instant) -> Option<PeerTx> {
+            Some(PeerTx(self.tx.clone()))
+        }
+
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = Medium::Ip;
+            caps.max_transmission_unit = 1420;
+            caps
+        }
+    }
+
+    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1.
+    async fn echo_peer(
+        mut from_device: Receiver<Bytes>,
+        to_device: Sender<(PortProtocol, Bytes)>,
+    ) {
+        let mut device = PeerDevice {
+            rx: VecDeque::new(),
+            tx: to_device,
+        };
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut device,
+            Instant::now(),
+        );
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
+                .unwrap();
+        });
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp = DeviceManager::new_client_socket();
+        tcp.listen(80).unwrap();
+        let tcp = sockets.add(tcp);
+        let mut udp = DeviceManager::new_client_datagram();
+        udp.bind(53).unwrap();
+        let udp = sockets.add(udp);
+        loop {
+            tokio::select! {
+                packet = from_device.recv() => match packet {
+                    Some(packet) => device.rx.push_back(packet),
+                    None => return,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            while let Ok(packet) = from_device.try_recv() {
+                device.rx.push_back(packet);
+            }
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(tcp);
+            if socket.can_recv() {
+                let data = socket.recv(|d| (d.len(), d.to_vec())).unwrap();
+                socket.send_slice(&data).unwrap();
+            }
+            let socket = sockets.get_mut::<udp::Socket>(udp);
+            while let Ok((data, meta)) = socket.recv() {
+                let data = data.to_vec();
+                socket.send_slice(&data, meta.endpoint).unwrap();
+            }
+            iface.poll(Instant::now(), &mut device, &mut sockets);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_device_parks_and_wakes_for_new_data() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec![],
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+
+        let mut tcp = manager.new_tcp_socket("10.0.0.1:80".parse().unwrap()).await;
+        let mut udp = manager.new_udp_socket().await;
+        let peer_udp: SocketAddr = "10.0.0.1:53".parse().unwrap();
+        let wait = Duration::from_secs(2);
+        let echo = async |tcp: &mut SocketPair, udp: &mut UdpPair, msg: &[u8]| {
+            tcp.write_all(msg).await.unwrap();
+            let mut buf = vec![0; msg.len()];
+            tokio::time::timeout(wait, tcp.read_exact(&mut buf))
+                .await
+                .expect("tcp echo")
+                .unwrap();
+            assert_eq!(buf, msg);
+            let packet =
+                UdpPacket::new(msg.to_vec(), SocksAddr::any_ipv4(), peer_udp.into());
+            udp.send(packet).await.unwrap();
+            let reply = tokio::time::timeout(wait, udp.next())
+                .await
+                .expect("udp echo")
+                .unwrap();
+            assert_eq!(reply.data, msg);
+        };
+        echo(&mut tcp, &mut udp, b"ping").await;
+
+        // Let delayed ACKs settle, then count passes while nothing happens.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = manager.polls.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let idle = manager.polls.load(Ordering::Relaxed) - before;
+        assert!(idle < 10, "{idle} poll passes while idle");
+
+        echo(&mut tcp, &mut udp, b"after idle").await;
+        poller.abort();
+        peer.abort();
     }
 }
