@@ -484,13 +484,19 @@ mod tests {
     /// A client gRPC stream talking to an in-memory h2 server. Returns the
     /// stream and the server's request body and response sender.
     async fn pair() -> (AnyStream, RecvStream, SendStream<Bytes>) {
+        pair_with_status(http::StatusCode::OK).await
+    }
+
+    async fn pair_with_status(
+        status: http::StatusCode,
+    ) -> (AnyStream, RecvStream, SendStream<Bytes>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let mut conn = h2::server::handshake(server_io).await.unwrap();
             let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
+            let mut response = http::Response::new(());
+            *response.status_mut() = status;
+            let send = respond.send_response(response, false).unwrap();
             tokio::spawn(async move { while conn.accept().await.is_some() {} });
             (req.into_body(), send)
         });
@@ -524,8 +530,9 @@ mod tests {
             // Split mid-header to exercise reassembly.
             let tail = wire.split_off(3);
             send.send_data(wire.freeze(), false).unwrap();
-            send.send_data(tail.freeze(), true).unwrap();
             let got = read_body(&mut body).await;
+            // The download goes on after the client's half-close.
+            send.send_data(tail.freeze(), true).unwrap();
             (got, send)
         });
 
@@ -552,6 +559,19 @@ mod tests {
         let mut msg = MessageState::default();
         assert_eq!(drain(&mut wire, &mut msg), up);
         assert!(wire.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_ok_status_is_an_error() {
+        let (mut stream, _body, _send) =
+            pair_with_status(http::StatusCode::NOT_FOUND).await;
+        let mut buf = [0u8; 1];
+        let err =
+            tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     }
 
     #[tokio::test]
