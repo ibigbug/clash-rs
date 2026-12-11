@@ -21,7 +21,6 @@ use windows::{
             GetInterfaceDnsSettings, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
             MIB_IF_ROW2, MIB_IPFORWARD_ROW2, SetInterfaceDnsSettings,
         },
-        Networking::WinSock::{AF_INET, AF_INET6},
     },
     core::{GUID, PWSTR},
 };
@@ -269,6 +268,7 @@ pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
     #[test]
     fn adapter_dns_uses_an_intercepted_ipv4_server() {
