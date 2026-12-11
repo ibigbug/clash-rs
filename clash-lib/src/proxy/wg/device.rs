@@ -65,6 +65,10 @@ struct TcpPipe {
     /// Taken out of a TIME-WAIT socket, which drops its buffer on expiry.
     unread: VecDeque<Bytes>,
     fin_sent: bool,
+    /// Send queue length after the last pump, and since when it has not
+    /// shrunk while nobody waits on the connection.
+    last_queue: usize,
+    stalled_since: Option<Instant>,
 }
 
 impl TcpPipe {
@@ -75,6 +79,8 @@ impl TcpPipe {
             pending: None,
             unread: VecDeque::new(),
             fin_sent: false,
+            last_queue: 0,
+            stalled_since: None,
         }
     }
 
@@ -93,8 +99,10 @@ impl TcpPipe {
     }
 
     /// Move data between `socket` and the channels as far as both allow.
-    fn pump(&mut self, socket: &mut tcp::Socket<'static>) {
+    fn pump(&mut self, socket: &mut tcp::Socket<'static>, now: Instant) {
         use tcp::State;
+
+        let acked = socket.send_queue() < self.last_queue;
 
         let mut reader_gone = false;
         if let Some(tx) = &self.to_local {
@@ -195,9 +203,23 @@ impl TcpPipe {
             _ => {}
         }
         // Nobody waits on this connection: stop retransmitting to a dead peer.
-        if self.fin_sent && (reader_gone || self.to_local.is_none()) {
+        let orphaned =
+            self.from_local.is_closed() && (reader_gone || self.to_local.is_none());
+        if orphaned && socket.is_active() {
             socket.set_timeout(Some(CLOSE_TIMEOUT));
+            // A live peer that keeps its window closed answers every probe,
+            // so the smoltcp timeout alone never fires.
+            match self.stalled_since {
+                Some(since) if !acked => {
+                    if now >= since + CLOSE_TIMEOUT {
+                        trace!("orphaned tcp socket made no progress, aborting");
+                        socket.abort();
+                    }
+                }
+                _ => self.stalled_since = Some(now),
+            }
         }
+        self.last_queue = socket.send_queue();
     }
 
     /// Whether the socket can be removed.
@@ -579,7 +601,7 @@ impl DeviceManager {
                     for (handle, sender) in socket_pairs.iter_mut() {
                         match sender {
                             SenderType::Tcp(pipe) => {
-                                pipe.pump(sockets.get_mut::<tcp::Socket>(*handle));
+                                pipe.pump(sockets.get_mut::<tcp::Socket>(*handle), timestamp);
                             }
                             SenderType::Udp(sender) => {
                                 let socket = sockets.get_mut::<udp::Socket>(*handle);
@@ -1021,12 +1043,19 @@ mod tests {
         }
 
         fn step(&mut self) {
+            self.step_at(Instant::now());
+        }
+
+        fn step_at(&mut self, now: Instant) {
             for _ in 0..10 {
-                self.iface
-                    .poll(Instant::now(), &mut self.device, &mut self.sockets);
-                self.pipe
-                    .pump(self.sockets.get_mut::<tcp::Socket>(self.client));
+                self.iface.poll(now, &mut self.device, &mut self.sockets);
+                self.pump(now);
             }
+        }
+
+        fn pump(&mut self, now: Instant) {
+            self.pipe
+                .pump(self.sockets.get_mut::<tcp::Socket>(self.client), now);
         }
 
         fn client(&self) -> &tcp::Socket<'static> {
@@ -1070,8 +1099,7 @@ mod tests {
 
         let mut reader = net.reader.take().unwrap();
         assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
-        net.pipe
-            .pump(net.sockets.get_mut::<tcp::Socket>(net.client));
+        net.pump(Instant::now());
         assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
         assert!(net.finished());
     }
@@ -1081,9 +1109,8 @@ mod tests {
         let mut net = Net::new();
         drop(net.reader.take());
         drop(net.writer.take());
-        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
-        assert_eq!(socket.state(), State::SynSent);
-        net.pipe.pump(socket);
+        assert_eq!(net.client().state(), State::SynSent);
+        net.pump(Instant::now());
         assert_eq!(net.client().state(), State::Closed);
     }
 
@@ -1092,8 +1119,7 @@ mod tests {
         let mut net = Net::established();
         drop(net.reader.take());
         drop(net.writer.take());
-        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
-        net.pipe.pump(socket);
+        net.pump(Instant::now());
         assert_eq!(net.client().state(), State::FinWait1);
         assert_eq!(net.client().timeout(), Some(CLOSE_TIMEOUT));
     }
@@ -1105,8 +1131,7 @@ mod tests {
         net.step();
         assert_eq!(net.client().state(), State::FinWait2);
         drop(net.reader.take());
-        let socket = net.sockets.get_mut::<tcp::Socket>(net.client);
-        net.pipe.pump(socket);
+        net.pump(Instant::now());
         assert_eq!(net.client().state(), State::Closed);
         assert!(!net.finished(), "the RST is not sent yet");
 
@@ -1116,5 +1141,46 @@ mod tests {
         net.iface
             .poll(Instant::now(), &mut net.device, &mut net.sockets);
         assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
+    }
+
+    #[test]
+    fn orphan_facing_a_closed_window_is_aborted() {
+        let mut net = Net::established();
+        let big = Bytes::from(vec![0u8; 200_000]);
+        net.writer.as_ref().unwrap().try_send(big).unwrap();
+        let start = Instant::now();
+        net.step_at(start);
+        drop(net.writer.take());
+        drop(net.reader.take());
+        net.step_at(start);
+        assert_eq!(net.client().state(), State::Established, "FIN is queued");
+        assert_eq!(net.client().timeout(), Some(CLOSE_TIMEOUT));
+
+        // The peer never reads but answers every zero-window probe.
+        let mut secs = 0;
+        while net.client().is_active() {
+            secs += 1;
+            assert!(secs < 120, "orphaned socket never ended");
+            net.step_at(start + smoltcp::time::Duration::from_secs(secs));
+        }
+        assert!(secs > 60, "aborted only after {secs}s without progress");
+        assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
+    }
+
+    #[test]
+    fn slow_orphan_is_not_aborted() {
+        let mut net = Net::established();
+        let big = Bytes::from(vec![0u8; 200_000]);
+        net.writer.as_ref().unwrap().try_send(big).unwrap();
+        let start = Instant::now();
+        net.step_at(start);
+        drop(net.writer.take());
+        drop(net.reader.take());
+        for secs in 1..90 {
+            let mut buf = [0u8; 1000];
+            net.server().recv_slice(&mut buf).unwrap();
+            net.step_at(start + smoltcp::time::Duration::from_secs(secs));
+            assert!(net.client().is_active(), "aborted after {secs}s");
+        }
     }
 }
