@@ -25,6 +25,7 @@ pub async fn serve_ipc(
         path: path.to_string(),
         sddl,
         first_instance: true,
+        next: None,
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -183,26 +184,30 @@ struct NamedPipeListener {
     path: String,
     sddl: std::ffi::CString,
     first_instance: bool,
+    /// Instance already listening for the next client.
+    next: Option<NamedPipeServer>,
 }
 
 #[cfg(windows)]
-impl axum::serve::Listener for NamedPipeListener {
-    type Addr = ();
-    type Io = NamedPipeServer;
+impl NamedPipeListener {
+    fn try_create(&mut self) -> crate::Result<NamedPipeServer> {
+        let server = create_named_pipe_with_security(
+            &self.path,
+            self.first_instance,
+            &self.sddl,
+        )?;
+        self.first_instance = false;
+        Ok(server)
+    }
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    async fn create(&mut self) -> NamedPipeServer {
         use tokio::time::{Duration, sleep};
-        use tracing::{error, info, warn};
+        use tracing::{error, warn};
 
         let mut retry_count = 0u32;
-
-        let server = loop {
-            match create_named_pipe_with_security(
-                &self.path,
-                self.first_instance,
-                &self.sddl,
-            ) {
-                Ok(server) => break server,
+        loop {
+            match self.try_create() {
+                Ok(server) => return server,
                 Err(e) => {
                     retry_count += 1;
                     // Use exponential backoff capped at 30 seconds
@@ -226,15 +231,33 @@ impl axum::serve::Listener for NamedPipeListener {
                     sleep(delay).await;
                 }
             }
-        };
+        }
+    }
+}
 
-        self.first_instance = false;
+#[cfg(windows)]
+impl axum::serve::Listener for NamedPipeListener {
+    type Addr = ();
+    type Io = NamedPipeServer;
 
-        // Wait for client connection with indefinite retry
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        use tokio::time::{Duration, sleep};
+        use tracing::{info, warn};
+
         loop {
+            let server = match self.next.take() {
+                Some(server) => server,
+                None => self.create().await,
+            };
             match server.connect().await {
                 Ok(()) => {
                     info!("Client connected to NamedPipe {}", self.path);
+                    // Keep an instance listening while this client is served;
+                    // otherwise clients connecting meanwhile find no pipe.
+                    match self.try_create() {
+                        Ok(next) => self.next = Some(next),
+                        Err(e) => warn!("Failed to create next named pipe: {e}"),
+                    }
                     return (server, ());
                 }
                 Err(e) => {
@@ -253,6 +276,29 @@ impl axum::serve::Listener for NamedPipeListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens a pipe client, retrying while every server instance is busy.
+    #[cfg(windows)]
+    async fn open_pipe(
+        path: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use std::time::Duration;
+        use tokio::{net::windows::named_pipe::ClientOptions, time::Instant};
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match ClientOptions::new().open(path) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                r => return r,
+            }
+        }
+    }
     use axum::{Json, Router, routing::get};
     use serde::{Deserialize, Serialize};
     use tracing_test::traced_test;
@@ -351,10 +397,7 @@ mod tests {
     async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
         use hyper::client::conn;
         use hyper_util::rt::TokioIo;
-        use tokio::{
-            net::windows::named_pipe::ClientOptions,
-            time::{Duration, timeout},
-        };
+        use tokio::time::{Duration, timeout};
 
         let router = test_router();
         let path = r"\\.\pipe\test_named_pipe_win_client";
@@ -374,8 +417,8 @@ mod tests {
             use futures::StreamExt;
             use http_body_util::{BodyExt, Empty};
 
-            let client = ClientOptions::new()
-                .open(path)
+            let client = open_pipe(path)
+                .await
                 .context("Failed to connect to named pipe")?;
 
             let io = TokioIo::new(client);
@@ -597,10 +640,7 @@ mod tests {
     async fn test_serve_ipc_windows_multiple_clients() -> anyhow::Result<()> {
         use hyper::client::conn;
         use hyper_util::rt::TokioIo;
-        use tokio::{
-            net::windows::named_pipe::ClientOptions,
-            time::{Duration, timeout},
-        };
+        use tokio::time::{Duration, timeout};
 
         let router = test_router();
         let path = r"\\.\pipe\test_named_pipe_win_multi_client";
@@ -622,9 +662,8 @@ mod tests {
                     use bytes::Bytes;
                     use futures::StreamExt;
                     use http_body_util::{BodyExt, Empty};
-                    tokio::time::sleep(Duration::from_millis(100 * i)).await;
-                    let client = ClientOptions::new()
-                        .open(path)
+                    let client = open_pipe(path)
+                        .await
                         .context("Failed to connect to named pipe")?;
 
                     let io = TokioIo::new(client);
@@ -670,8 +709,7 @@ mod tests {
         }
 
         for handle in handles {
-            let result = handle.await.unwrap();
-            assert!(result.is_ok());
+            handle.await.unwrap()?;
         }
 
         server_handle.abort();
@@ -684,7 +722,7 @@ mod tests {
     #[cfg(windows)]
     async fn test_serve_ipc_windows_websocket() -> anyhow::Result<()> {
         use futures::SinkExt;
-        use tokio::{net::windows::named_pipe::ClientOptions, time::Duration};
+        use tokio::time::Duration;
         use tokio_tungstenite::tungstenite::{
             client::IntoClientRequest, protocol::Message,
         };
@@ -702,7 +740,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Try to connect, skip test if pipe creation failed
-        let client = match ClientOptions::new().open(path) {
+        let client = match open_pipe(path).await {
             Ok(client) => client,
             Err(e) => {
                 eprintln!("Skipping test: Failed to connect to named pipe: {}", e);
