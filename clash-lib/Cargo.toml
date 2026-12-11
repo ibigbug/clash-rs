@@ -139,7 +139,7 @@ watfaq-netstack = { path = "../clash-netstack", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 
 # WireGuard
-boringtun = { version = "0.1.0", git = "https://github.com/Watfaq/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
+boringtun = { version = "0.1.0", git = "https://github.com/oxi-proxy/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
@@ -250,7 +250,7 @@ protox = "0.10"
 anyhow = "1"
 
 [target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]
-sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
+sock2proc = { git = "https://github.com/oxi-proxy/sock2proc.git", rev = "9f9e630" }
 [target.'cfg(target_os="linux")'.dependencies]
 # The versions tun-rs already uses, through route_manager.
 netlink-packet-core = { version = "0.8", optional = true }

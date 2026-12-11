@@ -929,7 +929,7 @@ dependencies = [
 [[package]]
 name = "boring-noise"
 version = "0.1.0"
-source = "git+https://github.com/Watfaq/boring-noise.git?rev=9ddf1b5#9ddf1b54d0c9679e7bc50e9151f72d526190db1a"
+source = "git+https://github.com/oxi-proxy/boring-noise.git?rev=9ddf1b5#9ddf1b54d0c9679e7bc50e9151f72d526190db1a"
 dependencies = [
  "aead 0.5.2",
  "aws-lc-rs",
@@ -7867,7 +7867,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/Watfaq/rustls.git?branch=watfaq%2F0.23.46#e2812c48a982a3db6a2abec62377ff7ff285046b"
+source = "git+https://github.com/oxi-proxy/rustls.git?branch=watfaq%2F0.23.46#e2812c48a982a3db6a2abec62377ff7ff285046b"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -8854,7 +8854,7 @@ dependencies = [
 [[package]]
 name = "sock2proc"
 version = "0.1.0"
-source = "git+https://github.com/Watfaq/sock2proc.git?rev=9f9e630#9f9e6304d62285115b2e4fa632527ae563bf0fcc"
+source = "git+https://github.com/oxi-proxy/sock2proc.git?rev=9f9e630#9f9e6304d62285115b2e4fa632527ae563bf0fcc"
 dependencies = [
  "byteorder",
  "libc",
@@ -9580,7 +9580,7 @@ dependencies = [
 [[package]]
 name = "tokio-rustls"
 version = "0.26.4"
-source = "git+https://github.com/Watfaq/tokio-rustls.git?branch=watfaq%2F0.26.4#b26e3e2b7a0161d505fd12d6e545b16463f1a45f"
+source = "git+https://github.com/oxi-proxy/tokio-rustls.git?branch=watfaq%2F0.26.4#b26e3e2b7a0161d505fd12d6e545b16463f1a45f"
 dependencies = [
  "rustls",
  "tokio",
