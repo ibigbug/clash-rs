@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { closeAllConnections, closeConnection, getWsUrl } from '../lib/api';
 import { useWebSocket } from '../hooks/useWebSocket';
-import { X, Trash2, Search, ArrowUp, ArrowDown, Activity } from 'lucide-react';
+import { X, Trash2, Search, ArrowUp, ArrowDown, ArrowUpDown, Activity } from 'lucide-react';
 import type { ConnectionsData, Connection } from '../lib/api';
 import { useI18n, type TranslateFn } from '../i18n';
 
@@ -19,6 +19,25 @@ function formatDuration(start: string, t: TranslateFn): string {
   return t('connections.durationHours', { h: Math.floor(diff / 3600), m: Math.floor((diff % 3600) / 60) });
 }
 
+type SortKey = 'host' | 'asn' | 'network' | 'rule' | 'chain' | 'upload' | 'download' | 'duration';
+type SortDir = 'asc' | 'desc';
+
+// Numeric columns sort biggest-first on the first click; text columns A→Z.
+const NUMERIC_SORT_KEYS: SortKey[] = ['upload', 'download', 'duration'];
+
+function sortValue(conn: Connection, key: SortKey): string | number {
+  switch (key) {
+    case 'host': return (conn.metadata.host || conn.metadata.destinationIP || '').toLowerCase();
+    case 'asn': return (conn.metadata.asn || '').toLowerCase();
+    case 'network': return `${conn.metadata.network}/${conn.metadata.type}`.toLowerCase();
+    case 'rule': return `${conn.rule}${conn.rulePayload ? ` (${conn.rulePayload})` : ''}`.toLowerCase();
+    case 'chain': return (conn.chains?.join(' → ') || '').toLowerCase();
+    case 'upload': return conn.upload;
+    case 'download': return conn.download;
+    case 'duration': return -new Date(conn.start).getTime();
+  }
+}
+
 function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) {
   return (
     <div
@@ -33,6 +52,20 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 export function Connections() {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>(null);
+  // Row order captured while the pointer is over the table, so live updates
+  // don't move rows (and their close buttons) under the cursor.
+  const [frozenOrder, setFrozenOrder] = useState<string[] | null>(null);
+  const tbodyRef = useRef<HTMLTableSectionElement>(null);
+
+  // pointerleave can be skipped when the row under the pointer is removed.
+  useEffect(() => {
+    const onOver = (e: PointerEvent) => {
+      if (!tbodyRef.current?.contains(e.target as Node)) setFrozenOrder(null);
+    };
+    document.addEventListener('pointerover', onOver);
+    return () => document.removeEventListener('pointerover', onOver);
+  }, []);
   const wsUrl = getWsUrl('/ws/connections');
   const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
 
@@ -50,6 +83,45 @@ export function Connections() {
       (conn.metadata.asn || '').toLowerCase().includes(q)
     );
   });
+
+  const sorted = sort
+    ? [...filtered].sort((a, b) => {
+        const av = sortValue(a, sort.key);
+        const bv = sortValue(b, sort.key);
+        const cmp = typeof av === 'number' && typeof bv === 'number'
+          ? av - bv
+          : String(av).localeCompare(String(bv));
+        return sort.dir === 'asc' ? cmp : -cmp;
+      })
+    : filtered;
+
+  let rows = sorted;
+  if (frozenOrder) {
+    const pos = new Map(frozenOrder.map((id, i) => [id, i]));
+    // New connections go after the frozen ones, in their sorted order.
+    rows = [...sorted].sort((a, b) => (pos.get(a.id) ?? pos.size) - (pos.get(b.id) ?? pos.size));
+  }
+
+  function toggleSort(key: SortKey) {
+    setFrozenOrder(null);
+    setSort((prev) => {
+      const firstDir: SortDir = NUMERIC_SORT_KEYS.includes(key) ? 'desc' : 'asc';
+      if (prev?.key !== key) return { key, dir: firstDir };
+      if (prev.dir === firstDir) return { key, dir: firstDir === 'asc' ? 'desc' : 'asc' };
+      return null; // third click restores the original order
+    });
+  }
+
+  const columns: { key: SortKey; label: string; width: string; align: 'left' | 'right' }[] = [
+    { key: 'host', label: t('connections.colHost'), width: 'w-52', align: 'left' },
+    { key: 'asn', label: 'ASN', width: 'w-32', align: 'left' },
+    { key: 'network', label: t('connections.colNetwork'), width: 'w-24', align: 'left' },
+    { key: 'rule', label: t('connections.colRule'), width: 'w-32', align: 'left' },
+    { key: 'chain', label: t('connections.colChain'), width: 'w-36', align: 'left' },
+    { key: 'upload', label: t('common.upload'), width: 'w-20', align: 'right' },
+    { key: 'download', label: t('common.download'), width: 'w-20', align: 'right' },
+    { key: 'duration', label: t('connections.colDuration'), width: 'w-24', align: 'right' },
+  ];
 
   const closeAllMutation = useMutation({ mutationFn: closeAllConnections });
   const closeOneMutation = useMutation({ mutationFn: closeConnection });
@@ -123,7 +195,7 @@ export function Connections() {
           aria-label={t('connections.filterAriaLabel')}
           placeholder={t('connections.filterPlaceholder')}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => { setSearch(e.target.value); setFrozenOrder(null); }}
           className="w-full pl-10 pr-4 py-2.5 rounded-xl text-[15px] focus:outline-none transition-shadow"
           style={{
             background: 'var(--color-input-bg)',
@@ -139,26 +211,45 @@ export function Connections() {
         <table className="table-fixed w-full text-sm">
           <thead>
             <tr style={{ borderBottom: '1px solid var(--color-separator)' }}>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-52" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.colHost')}</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>ASN</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.colNetwork')}</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.colRule')}</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-36" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.colChain')}</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('common.upload')}</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('common.download')}</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.colDuration')}</th>
+              {columns.map((c) => {
+                const active = sort?.key === c.key ? sort : null;
+                return (
+                  <th
+                    key={c.key}
+                    aria-sort={active ? (active.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    className={`${c.align === 'right' ? 'text-right' : 'text-left'} px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] ${c.width}`}
+                    style={{ color: 'var(--color-text-secondary)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort(c.key)}
+                      className="inline-flex items-center gap-1 rounded transition-colors"
+                      style={{ color: active ? 'var(--color-text-primary)' : 'var(--color-text-secondary)', cursor: 'pointer' }}
+                    >
+                      {c.label}
+                      {active
+                        ? (active.dir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)
+                        : <ArrowUpDown size={11} style={{ opacity: 0.35 }} />}
+                    </button>
+                  </th>
+                );
+              })}
               <th className="px-4 py-3 w-10"></th>
             </tr>
           </thead>
-          <tbody>
-            {filtered.length === 0 ? (
+          <tbody
+            ref={tbodyRef}
+            onPointerEnter={() => setFrozenOrder(rows.map((c) => c.id))}
+            onPointerLeave={() => setFrozenOrder(null)}
+          >
+            {rows.length === 0 ? (
               <tr>
                 <td colSpan={9} className="text-center py-10 text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
                   {t('connections.noActive')}
                 </td>
               </tr>
             ) : (
-              filtered.map((conn: Connection) => (
+              rows.map((conn: Connection) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"

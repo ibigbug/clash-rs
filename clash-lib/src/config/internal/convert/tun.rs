@@ -20,6 +20,9 @@ pub fn convert(
             ))
         }
         Some(t) => {
+            if !cfg!(windows) && t.enable && t.strict_route {
+                tracing::warn!("tun.strict-route is only supported on Windows");
+            }
             let shared_defaults = t.uses_shared_profile_defaults();
             let auto_route = t.auto_route.unwrap_or(true);
             let gateway = ipv4_gateway(&t, dns.fake_ip_range.0)?;
@@ -103,6 +106,16 @@ pub fn convert(
                 dns_hijack: dns_interception.is_enabled(),
                 dns_interception,
                 dns_mode,
+                strict_route: cfg!(windows) && auto_route && t.strict_route,
+                #[cfg(windows)]
+                strict_route_ipv6_exclusions: t
+                    .route_exclude_address
+                    .into_iter()
+                    .filter_map(|network| match network {
+                        IpNet::V4(_) => None,
+                        IpNet::V6(network) => Some(network),
+                    })
+                    .collect(),
             })
         }
         None => Ok(config::TunConfig::default()),
@@ -584,6 +597,55 @@ tun: {{enable: true{tun}}}"
             gateway(true, ", stack: mixed, gateway-v6: '2001:db8::1/64'"),
             Some("2001:db8::1/64".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn strict_route_requires_auto_route() {
+        let yaml = include_str!("../../../../tests/data/config/verge-tun.yaml");
+        let yaml = if cfg!(target_os = "macos") {
+            yaml.replace("device: Mihomo", "device: utun1989")
+        } else {
+            yaml.to_owned()
+        };
+        let parse =
+            |yaml: &str| Config::Str(yaml.into()).try_parse_strict().unwrap().tun;
+        assert!(!parse(&yaml).strict_route);
+        let enabled = yaml.replace("strict-route: false", "strict-route: true");
+        assert_eq!(parse(&enabled).strict_route, cfg!(windows));
+        assert!(
+            !parse(&enabled.replace("auto-route: true", "auto-route: false"))
+                .strict_route
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strict_route_keeps_explicit_ipv6_exclusions_without_a_gateway() {
+        let tun = parsed(
+            "strict-route: true, route-exclude-address: ['192.0.2.0/24', \
+             '2001:db8::/32']",
+        );
+        assert!(tun.gateway_v6.is_none());
+        assert_eq!(
+            tun.strict_route_ipv6_exclusions,
+            ["2001:db8::/32".parse::<ipnet::Ipv6Net>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn strict_route_alone_preserves_dns_and_ipv6_defaults() {
+        let tun = Config::Str(
+            "ipv6: true\ndns: {enable: true, nameserver: [127.0.0.1]}\ntun: \
+             {enable: true, strict-route: true}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap()
+        .tun;
+        assert_eq!(tun.strict_route, cfg!(windows));
+        assert!(tun.gateway_v6.is_none());
+        assert!(!tun.dns_interception.is_enabled());
+        assert_eq!(tun.dns_mode, None);
     }
 
     #[test]

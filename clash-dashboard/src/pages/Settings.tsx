@@ -4,6 +4,7 @@ import { getVersion, upgrade, updateGeoData } from '../lib/api';
 import { getApiUrl, getSecret, setApiUrl, setSecret } from '../lib/settings';
 import { Save, AlertTriangle, CheckCircle, XCircle, Globe } from 'lucide-react';
 import { LOCALES, LOCALE_LABELS, useI18n } from '../i18n';
+import { McpSettings } from '../components/McpSettings';
 
 function isDevMode(): boolean {
   const port = window.location.port;
@@ -240,6 +241,8 @@ export function Settings() {
         <Save size={16} />
         {saved ? t('settings.saved') : t('settings.saveAndConnect')}
       </button>
+
+      {isConnected && <McpSettings />}
 
       {/* Language */}
       <div>

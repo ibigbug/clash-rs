@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { getVersion } from '../lib/api';
 import {
   LayoutDashboard, Activity, Filter, Terminal,
-  Server, SlidersHorizontal, GitBranch, Shield,
+  Server, SlidersHorizontal, GitBranch, Shield, Sparkles,
 } from 'lucide-react';
 import logoUrl from '../assets/logo.png';
 import { ThemeToggle } from './ThemeToggle';
@@ -70,6 +70,18 @@ export function Layout() {
               );
             })}
           </nav>
+
+          <NavLink
+            to="/chat"
+            aria-label={t('layout.navChat')}
+            title={t('layout.navChat')}
+            className={({ isActive }) =>
+              `assistant-pill flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[13px] font-semibold whitespace-nowrap flex-shrink-0 text-white ${isActive ? 'is-active' : ''}`
+            }
+          >
+            <Sparkles size={14} />
+            <span>{t('layout.navChat')}</span>
+          </NavLink>
 
           <LanguageToggle />
           <ThemeToggle />

@@ -41,6 +41,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
                 .as_ref()
                 .is_none_or(|cors| cors.allow_private_network),
             external_controller_ipc: c.external_controller_ipc.clone(),
+            mcp: c.mcp.as_ref().is_none_or(|m| m.enable),
         },
         mode: c.mode,
         log_level: c.log_level,
@@ -101,6 +102,19 @@ mod tests {
                 controller.cors_allow_private_network, private_network,
                 "{yaml}"
             );
+        }
+    }
+
+    #[test]
+    fn mcp_is_on_by_default() {
+        for (yaml, enabled) in [
+            ("", true),
+            ("mcp: {}", true),
+            ("mcp: {enable: true}", true),
+            ("mcp: {enable: false}", false),
+        ] {
+            let config = def::check_unknown_fields(yaml).unwrap();
+            assert_eq!(convert(&config).unwrap().controller.mcp, enabled, "{yaml}");
         }
     }
 }

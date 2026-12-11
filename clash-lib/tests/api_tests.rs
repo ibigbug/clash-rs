@@ -113,6 +113,100 @@ async fn test_wildcard_cors_returns_any_origin_header() {
     );
 }
 
+async fn get_version_with(
+    port: u16,
+    host: &str,
+    origin: Option<&str>,
+) -> http::StatusCode {
+    let url = format!("http://127.0.0.1:{port}/version");
+    let mut req = hyper::Request::builder()
+        .uri(&url)
+        .header(http::header::HOST, host);
+    if let Some(origin) = origin {
+        req = req.header(http::header::ORIGIN, origin);
+    }
+    let req = req.body(http_body_util::Empty::<Bytes>::new()).unwrap();
+    send_http_request(url.parse().unwrap(), req)
+        .await
+        .expect("Failed to send request")
+        .status()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_no_secret_controller_rejects_foreign_origins_and_hosts() {
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let config_str =
+        make_client_config_str(port_base).replace("secret: \"clash-rs\"", "");
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config_str),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        client_ports_without_dns(port_base),
+    )
+    .expect("Failed to start client without a secret");
+
+    let local = format!("127.0.0.1:{port_base}");
+    let ok = http::StatusCode::OK;
+    let forbidden = http::StatusCode::FORBIDDEN;
+    assert_eq!(get_version_with(port_base, &local, None).await, ok);
+    assert_eq!(
+        get_version_with(port_base, &local, Some("http://localhost:5173")).await,
+        ok
+    );
+    assert_eq!(
+        get_version_with(port_base, &local, Some("https://evil.example")).await,
+        forbidden
+    );
+    // CORS does not cover WebSocket upgrades; the guard does.
+    let ws_url = format!("http://127.0.0.1:{port_base}/connections");
+    let ws = hyper::Request::get(&ws_url)
+        .header(http::header::HOST, &local)
+        .header(http::header::ORIGIN, "https://evil.example")
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket")
+        .header(http::header::SEC_WEBSOCKET_VERSION, "13")
+        .header(http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let res = send_http_request(ws_url.parse().unwrap(), ws)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), forbidden);
+
+    // Local dashboards may close connections cross-origin.
+    let preflight = hyper::Request::options(&ws_url)
+        .header(http::header::HOST, &local)
+        .header(http::header::ORIGIN, "http://localhost:5173")
+        .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let res = send_http_request(ws_url.parse().unwrap(), preflight)
+        .await
+        .unwrap();
+    assert!(
+        res.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("DELETE")),
+        "{:?}",
+        res.headers()
+    );
+
+    // DNS rebinding: a foreign name resolved to loopback.
+    let rebound = format!("evil.example:{port_base}");
+    assert_eq!(
+        get_version_with(port_base, &rebound, Some(&format!("http://{rebound}")))
+            .await,
+        forbidden
+    );
+}
+
 async fn private_network_preflight(
     port: u16,
     origin: &str,
@@ -1339,23 +1433,26 @@ async fn test_update_proxy_selector() {
 
     // "test 🌏" URL-encoded is "test%20%F0%9F%8C%8F"
     let url = format!("http://127.0.0.1:{}/proxies/test%20%F0%9F%8C%8F", api_port);
-    let body = r#"{"name": "url-test"}"#.to_string();
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PUT)
-        .body(body)
-        .expect("Failed to build request");
+    // metacubexd sends this body as text/plain.
+    for content_type in ["application/json", "text/plain;charset=UTF-8"] {
+        let body = r#"{"name": "url-test"}"#.to_string();
+        let req = hyper::Request::builder()
+            .uri(&url)
+            .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
+            .header(hyper::header::CONTENT_TYPE, content_type)
+            .method(http::method::Method::PUT)
+            .body(body)
+            .expect("Failed to build request");
 
-    let response = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to send request");
-    assert_eq!(
-        response.status(),
-        http::StatusCode::ACCEPTED,
-        "PUT /proxies/test 🌏 should return 202"
-    );
+        let response = send_http_request::<String>(url.parse().unwrap(), req)
+            .await
+            .expect("Failed to send request");
+        assert_eq!(
+            response.status(),
+            http::StatusCode::ACCEPTED,
+            "PUT /proxies/test 🌏 with {content_type} should return 202"
+        );
+    }
 }
 
 /// Helper to start the standard client clash instance.
