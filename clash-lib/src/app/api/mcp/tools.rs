@@ -25,7 +25,7 @@ use super::{
 use crate::{
     RuntimeComponents,
     app::dispatcher::DialFailure,
-    config::def::RunMode,
+    config::{def::RunMode, internal::facts::ConfigFacts},
     session::{Network, Session, SocksAddr, Type},
 };
 
@@ -1152,7 +1152,8 @@ impl ClashMcp {
     )]
     async fn audit_config(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let findings = audit::audit(&c.config_facts, &rule_views(&c));
+        let mode = c.dispatcher.get_mode().await;
+        let findings = audit::audit(&live_facts(&c).await, &rule_views(&c), mode);
         ok(json!({
             "summary": summarize(&findings),
             "findings": to_json(&findings)?,
@@ -1173,9 +1174,11 @@ impl ClashMcp {
         Parameters(args): Parameters<CheckLeaksArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
+        let mode = c.dispatcher.get_mode().await;
         let mut findings = audit::static_leaks(
-            &c.config_facts,
+            &live_facts(&c).await,
             &rule_views(&c),
+            mode,
             host_has_global_v6(),
         );
         let mut probe = Value::Null;
@@ -1213,9 +1216,32 @@ fn rule_views(c: &RuntimeComponents) -> Vec<audit::RuleView> {
             payload: r.payload(),
             target: r.target().to_owned(),
             resolves_ip: r.should_resolve_ip(),
-            src: r.type_name() == "IPCIDR" && r.to_string().contains(" src "),
+            src: r.matches_source(),
         })
         .collect()
+}
+
+/// The loaded config with the settings `PATCH /configs` changes at runtime.
+async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
+    let mut f = (*c.config_facts).clone();
+    let im = &c.inbound_manager;
+    let (allow_lan, listen) =
+        (im.get_allow_lan().await, im.get_bind_address().await);
+    let ports: std::collections::HashMap<_, _> = im
+        .get_listeners()
+        .await
+        .into_iter()
+        .map(|l| (l.name, l.port))
+        .collect();
+    for l in &mut f.listeners {
+        if let Some(port) = ports.get(&l.name) {
+            l.port = *port;
+            l.allow_lan = allow_lan;
+            l.listen = listen.0;
+        }
+    }
+    f.ipv6 = c.dns_resolver.ipv6();
+    f
 }
 
 fn summarize(findings: &[audit::Finding]) -> Value {
@@ -1275,6 +1301,7 @@ async fn leak_probe(
         Some(v) => v,
         None => match c.dispatcher.get_mode().await {
             RunMode::Global => "GLOBAL".to_owned(),
+            RunMode::Direct => "DIRECT".to_owned(),
             _ => c
                 .router
                 .get_all_rules()
@@ -1300,12 +1327,12 @@ async fn leak_probe(
     };
     let dns_egress = tokio::time::timeout(
         Duration::from_secs(10),
-        resolver.resolve(RESOLVER_ECHO, false),
+        resolver.resolve_v4(RESOLVER_ECHO, false),
     )
     .await
     .map_err(|_| "timed out".to_owned())
     .and_then(|r| r.map_err(|e| e.to_string()))
-    .and_then(|ip| ip.ok_or_else(|| "no answer".to_owned()));
+    .and_then(|ip| ip.map(IpAddr::V4).ok_or_else(|| "no answer".to_owned()));
 
     let mut findings = vec![];
     if let (Ok(d), Ok(p)) = (&direct, &proxied)

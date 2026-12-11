@@ -192,6 +192,8 @@ pub struct TunConfig {
     /// Resolved `tun.dns-mode`; drives how the adapter's DNS is configured.
     pub dns_mode: Option<def::TunDnsMode>,
     pub strict_route: bool,
+    /// The core manages routes; off means the user does.
+    pub auto_route: bool,
     /// Physical IPv6 destinations explicitly excluded from TUN routing.
     #[cfg(windows)]
     pub strict_route_ipv6_exclusions: Vec<Ipv6Net>,

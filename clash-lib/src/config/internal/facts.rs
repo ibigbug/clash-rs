@@ -27,6 +27,8 @@ pub struct ControllerFacts {
     pub external_controller: Option<String>,
     pub secret_len: usize,
     pub cors_wildcard: bool,
+    /// `external-controller-cors` is set; unset with a secret allows any.
+    pub cors_configured: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -55,7 +57,7 @@ pub struct NameServerFacts {
 impl NameServerFacts {
     /// Plain DNS (UDP/TCP) whose queries anyone on the path can read.
     pub fn plaintext(&self) -> bool {
-        matches!(self.net.as_str(), "udp" | "tcp")
+        matches!(self.net.as_str(), "udp" | "tcp" | "dhcp")
     }
 
     pub fn ip(&self) -> Option<IpAddr> {
@@ -71,6 +73,7 @@ pub struct TunFacts {
     pub routes: usize,
     pub dns_hijack: bool,
     pub strict_route: bool,
+    pub auto_route: bool,
     pub ipv6: bool,
 }
 
@@ -84,6 +87,8 @@ pub struct ListenerFacts {
     pub allow_lan: bool,
     /// Uses the global `authentication` (HTTP, SOCKS, mixed).
     pub uses_proxy_auth: bool,
+    /// Outbound a tunnel listener sends to.
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -125,10 +130,10 @@ impl From<&Config> for ConfigFacts {
             .iter()
             .map(|opts| {
                 let common = opts.common_opts();
-                let kind = serde_json::to_value(opts)
-                    .ok()
-                    .and_then(|v| v.get("type")?.as_str().map(str::to_owned))
-                    .unwrap_or_default();
+                let v = serde_json::to_value(opts).unwrap_or_default();
+                let text =
+                    |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
+                let kind = text("type").unwrap_or_default();
                 ListenerFacts {
                     name: common.name.clone(),
                     kind,
@@ -141,6 +146,7 @@ impl From<&Config> for ConfigFacts {
                             | InboundOpts::Socks { .. }
                             | InboundOpts::Mixed { .. }
                     ),
+                    proxy: text("proxy"),
                 }
             })
             .collect();
@@ -172,6 +178,10 @@ impl From<&Config> for ConfigFacts {
                     .cors_allow_origins
                     .as_ref()
                     .is_some_and(|o| o.iter().any(|o| o.trim() == "*")),
+                cors_configured: controller
+                    .cors_allow_origins
+                    .as_ref()
+                    .is_some_and(|o| !o.is_empty()),
             },
             dns: DnsFacts {
                 enable: c.dns.enable,
@@ -197,6 +207,7 @@ impl From<&Config> for ConfigFacts {
                 routes: c.tun.routes.len(),
                 dns_hijack: c.tun.dns_hijack,
                 strict_route: c.tun.strict_route,
+                auto_route: c.tun.auto_route,
                 ipv6: c.tun.gateway_v6.is_some(),
             },
             listeners,
