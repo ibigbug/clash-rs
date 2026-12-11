@@ -185,6 +185,7 @@ impl TcpListener {
             }
 
             trace!("Received {n} packets from inbound channel");
+            let mut injected = false;
             for frame in packet_buf.drain(..) {
                 let packet = match IpPacket::new_checked(frame.data()) {
                     Ok(packet) => packet,
@@ -198,19 +199,10 @@ impl TcpListener {
                 if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6)
                 {
                     match device_injector.send(frame) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!("Failed to send packet to device: {err}");
-                            continue;
-                        }
-                    };
-                    match iface_notifier.send(IfaceEvent::Icmp) {
-                        Ok(_) => continue,
-                        Err(err) => {
-                            warn!("Failed to send ICMP event: {err}");
-                            continue;
-                        }
+                        Ok(_) => injected = true,
+                        Err(err) => warn!("Failed to send packet to device: {err}"),
                     }
+                    continue;
                 }
 
                 let src_ip = packet.src_addr();
@@ -248,6 +240,7 @@ impl TcpListener {
                                 "Failed to inject retransmitted SYN packet",
                             )
                         })?;
+                        injected = true;
                         continue;
                     }
 
@@ -297,10 +290,13 @@ impl TcpListener {
                     error!("Failed to send packet to device: {e}");
                     std::io::Error::other("Failed to inject packet to device")
                 })?;
+                injected = true;
             }
 
-            // trigger another poll to drive the socket state machine
-            kick.kick();
+            // The kick also covers ICMP: the stack polls while rx is pending.
+            if injected {
+                kick.kick();
+            }
         }
 
         Ok(())
@@ -338,7 +334,7 @@ impl TcpListener {
             HashMap::new();
         let tx_waiter = device.tx_waiter();
         let mut next_poll = None;
-        // Poll on the next iteration even with no sockets (ICMP, or the TX
+        // Poll on the next iteration even with no sockets (queued rx, or the TX
         // channel regaining room). Going through the normal path drains
         // pending TcpStream events first, so a SYN injected right after its
         // socket was queued is never seen by smoltcp without a listener.
@@ -386,17 +382,11 @@ impl TcpListener {
                 // keeping should_poll_now=true and never
                 // entering the else branch below. Draining here
                 // ensures sockets are always registered in time.
-                loop {
-                    match notifier_rx.try_recv() {
-                        Ok(IfaceEvent::TcpStream(stream)) => {
-                            let socket_handle = sockets.add(stream.0);
-                            socket_maps.insert(socket_handle, stream.1);
-                            added_at
-                                .insert(socket_handle, std::time::Instant::now());
-                        }
-                        Ok(IfaceEvent::Icmp) => {}
-                        Err(_) => break,
-                    }
+                while let Ok(IfaceEvent::TcpStream(stream)) = notifier_rx.try_recv()
+                {
+                    let socket_handle = sockets.add(stream.0);
+                    socket_maps.insert(socket_handle, stream.1);
+                    added_at.insert(socket_handle, std::time::Instant::now());
                 }
                 // Readiness kicked before this point is served by this poll.
                 kick.take();
@@ -759,10 +749,6 @@ impl TcpListener {
                                 socket_maps.insert(socket_handle, stream.1);
                             added_at.insert(socket_handle, std::time::Instant::now());
                                 trace!("Added new TCP socket: {socket_handle:?}");
-                            }
-                            IfaceEvent::Icmp => {
-                                trace!("ICMP packet received, will poll sockets");
-                                force_poll = true;
                             }
                         }
                     }

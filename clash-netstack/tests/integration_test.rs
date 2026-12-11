@@ -400,14 +400,15 @@ async fn test_listener_ends_when_stack_drops() {
     let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
     let (stack_sink, _stack_stream) = stack.split();
 
-    let accept = tokio::spawn(async move { tcp_listener.next().await.is_none() });
-    tokio::task::yield_now().await;
+    // Park accept first: a listener polled only after the drop always ended.
+    let mut accept = std::pin::pin!(tcp_listener.next());
+    assert!(futures::poll!(accept.as_mut()).is_pending());
     drop(stack_sink);
 
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), accept)
         .await
         .expect("accept hung after the stack exited")
-        .unwrap();
+        .is_none();
     assert!(ended, "listener should report end-of-stream");
 }
 
@@ -425,6 +426,10 @@ async fn test_sink_poll_ready_flushes_pending_packet() {
     let mut cx = std::task::Context::from_waker(&waker);
     let mut sink = std::pin::Pin::new(&mut stack_sink);
 
+    assert!(matches!(
+        sink.as_mut().poll_ready(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
     sink.as_mut()
         .start_send(Packet::new(build_udp_packet()))
         .unwrap();
@@ -446,6 +451,50 @@ async fn test_sink_poll_ready_flushes_pending_packet() {
             .await
             .expect("SYN flushed by poll_ready never reached the stack");
     assert!(stream.is_some());
+}
+
+/// `close` flushes a packet buffered by `feed`.
+#[tokio::test]
+async fn test_sink_close_flushes_pending_packet() {
+    init();
+
+    let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
+    let (mut stack_sink, _stack_stream) = stack.split();
+
+    stack_sink
+        .feed(Packet::new(build_tcp_syn_packet()))
+        .await
+        .unwrap();
+    stack_sink.close().await.unwrap();
+
+    let stream =
+        tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
+            .await
+            .expect("SYN flushed by close never reached the stack");
+    assert!(stream.is_some());
+}
+
+/// A stray segment with no socket at all is answered with RST right away
+/// rather than left queued until the next SYN or ICMP packet.
+#[tokio::test]
+async fn test_stray_segment_without_sockets_gets_rst() {
+    init();
+
+    let (stack, _tcp_listener, _udp_socket) = NetStack::new();
+    let (mut stack_sink, mut stack_stream) = stack.split();
+
+    stack_sink
+        .send(Packet::new(build_tcp_ack(1000, 2000, 65535)))
+        .await
+        .unwrap();
+
+    let reply =
+        tokio::time::timeout(std::time::Duration::from_secs(5), stack_stream.next())
+            .await
+            .expect("no RST for a stray segment")
+            .expect("stack stream ended")
+            .expect("error receiving packet");
+    assert!(is_rst(reply.data()), "expected RST");
 }
 
 #[tokio::test]

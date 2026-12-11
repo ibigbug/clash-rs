@@ -76,16 +76,62 @@ mod tests {
 
     #[tokio::test]
     async fn kick_wakes_a_waiting_task() {
-        let kick = std::sync::Arc::new(StackKick::default());
-        let waiter = tokio::spawn({
-            let kick = kick.clone();
-            async move { kick.kicked().await }
-        });
-        tokio::task::yield_now().await;
+        let kick = StackKick::default();
+        let mut waiter = std::pin::pin!(kick.kicked());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
         kick.kick();
         tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
             .await
-            .expect("kick must wake the waiter")
+            .expect("kick must wake the waiter");
+    }
+
+    /// A `select!` arm that loses after being woken must not lose the kick.
+    #[tokio::test]
+    async fn kick_survives_a_cancelled_waiter() {
+        let kick = StackKick::default();
+        {
+            let mut waiter = std::pin::pin!(kick.kicked());
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            kick.kick();
+        }
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    /// Cross-thread kicks racing the consumer's `take` must still lead it
+    /// to observe the last write made before a kick.
+    #[test]
+    fn kicks_racing_take_are_never_lost() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        const N: usize = 20_000;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
             .unwrap();
+        let kick = Arc::new(StackKick::default());
+        let seq = Arc::new(AtomicUsize::new(0));
+        let producer = std::thread::spawn({
+            let (kick, seq) = (kick.clone(), seq.clone());
+            move || {
+                for i in 1..=N {
+                    seq.store(i, Ordering::Relaxed);
+                    kick.kick();
+                }
+            }
+        });
+        rt.block_on(async {
+            loop {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    kick.kicked(),
+                )
+                .await
+                .expect("kick lost");
+                kick.take();
+                if seq.load(Ordering::Relaxed) == N {
+                    break;
+                }
+            }
+        });
+        producer.join().unwrap();
     }
 }

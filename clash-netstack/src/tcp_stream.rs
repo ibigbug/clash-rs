@@ -297,6 +297,23 @@ mod tests {
     }
 
     #[test]
+    fn poll_flush_kicks_the_stack() {
+        let (mut stream, kick) = build_stream();
+        let result = Pin::new(&mut stream).poll_flush(&mut noop_cx());
+        assert!(matches!(result, Poll::Ready(Ok(()))));
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    #[test]
+    fn drop_marks_app_dropped_and_kicks() {
+        let (stream, kick) = build_stream();
+        let handle = stream.handle.clone();
+        drop(stream);
+        assert!(handle.close.is_app_dropped());
+        assert!(kick.kicked().now_or_never().is_some());
+    }
+
+    #[test]
     fn many_writes_coalesce_into_one_kick() {
         let (mut stream, kick) = build_stream();
         let mut cx = noop_cx();

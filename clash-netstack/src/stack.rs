@@ -31,16 +31,14 @@ impl Stream for ReceiverStream {
     }
 }
 
-/// Events that carry data or need a forced poll; plain readiness goes
-/// through [`crate::kick::StackKick`].
+/// Events that carry data; plain readiness goes through
+/// [`crate::kick::StackKick`].
 pub(crate) enum IfaceEvent<'a> {
-    Icmp, // ICMP packet received
     TcpStream(Box<(smoltcp::socket::tcp::Socket<'a>, Arc<TcpStreamHandle>)>), /* new TCP stream created */
 }
 impl std::fmt::Debug for IfaceEvent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            IfaceEvent::Icmp => write!(f, "IfaceEvent::Icmp"),
             IfaceEvent::TcpStream(_) => write!(f, "IfaceEvent::TcpStream"),
         }
     }
