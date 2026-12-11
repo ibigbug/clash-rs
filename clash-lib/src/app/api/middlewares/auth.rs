@@ -4,6 +4,8 @@ use http::Method;
 use serde::Deserialize;
 use tower::{Layer, Service};
 
+use crate::app::api::handlers::utils::is_request_websocket;
+
 #[derive(Debug, Clone, Deserialize)]
 struct AuthQuery {
     token: String,
@@ -40,11 +42,16 @@ impl<S> AuthMiddleware<S> {
     }
 
     fn is_websocket(&self, req: &Request<Body>) -> bool {
-        req.headers()
-            .get("upgrade")
-            .map(|upgrade| upgrade == "websocket")
-            .unwrap_or(false)
+        is_request_websocket(req.headers())
     }
+
+    fn token_matches(&self, candidate: &str) -> bool {
+        constant_time_eq(candidate.as_bytes(), self.token.as_bytes())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -90,19 +97,19 @@ where
         if self.is_websocket(&req) {
             let q = Query::<AuthQuery>::try_from_uri(req.uri()).ok();
             if let Some(q) = q
-                && q.token == self.token
+                && self.token_matches(&q.token)
             {
                 return Box::pin(self.inner.call(req));
             }
         }
 
-        let header = req
+        let bearer = req
             .headers()
-            .get("authorization")
-            .map(|x| x.to_str().unwrap_or_default())
-            .unwrap_or_default();
+            .get(http::header::AUTHORIZATION)
+            .and_then(|x| x.to_str().ok())
+            .and_then(|x| x.strip_prefix("Bearer "));
 
-        if header == format!("Bearer {}", self.token) {
+        if bearer.is_some_and(|t| self.token_matches(t)) {
             return Box::pin(self.inner.call(req));
         }
 

@@ -11,12 +11,8 @@ use axum::{
 use http::{Method, header};
 use tokio::sync::{Mutex, broadcast::Sender};
 use tower::ServiceBuilder;
-use tower_http::{
-    cors::{AllowOrigin, Any, CorsLayer},
-    services::ServeDir,
-    trace::TraceLayer,
-};
-use tracing::{debug, error, info, warn};
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use tracing::{debug, error, info};
 
 use crate::{
     GlobalState, RuntimeComponents,
@@ -78,39 +74,26 @@ impl Runner for ApiRunner {
         let ipc_addr = controller_cfg.external_controller_ipc;
         let tcp_addr = controller_cfg.external_controller;
 
-        let origins: AllowOrigin =
-            if let Some(origins) = &controller_cfg.cors_allow_origins {
-                let has_wildcard = origins.iter().any(|origin| origin.trim() == "*");
-                if has_wildcard {
-                    if origins.iter().any(|origin| origin.trim() != "*") {
-                        warn!(
-                            "CORS origin '*' enables all origins; ignoring \
-                             additional configured origins"
-                        );
-                    }
-                    Any.into()
-                } else {
-                    origins
-                        .iter()
-                        .filter_map(|v| match v.parse() {
-                            Ok(origin) => Some(origin),
-                            Err(e) => {
-                                warn!("ignored invalid CORS origin '{}': {}", v, e);
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .into()
-                }
-            } else {
-                Any.into()
-            };
+        let has_secret = controller_cfg
+            .secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let origin_policy = Arc::new(middlewares::origin::OriginPolicy::new(
+            controller_cfg.cors_allow_origins.as_deref(),
+            has_secret,
+        ));
 
         let cors = CorsLayer::new()
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
             .allow_private_network(controller_cfg.cors_allow_private_network)
-            .allow_origin(origins);
+            .allow_origin(origin_policy.cors_allow_origin());
 
         let app_state = Arc::new(AppState {
             log_source_tx: self.log_source.clone(),
@@ -197,7 +180,7 @@ impl Runner for ApiRunner {
                     }
                     #[cfg(not(feature = "dashboard"))]
                     {
-                        warn!(
+                        tracing::warn!(
                             "external-ui directory '{}' is empty or missing and \
                              dashboard feature is not compiled in; UI will not be \
                              available",
@@ -238,6 +221,7 @@ impl Runner for ApiRunner {
                     router.clone(),
                     auth_secret,
                     cors_allow_origins,
+                    origin_policy,
                 )
             });
             // Handle IPC listening

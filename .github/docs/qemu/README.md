@@ -30,8 +30,10 @@ Cargo builds only the artifacts needed by the selected tests. Install the Rust t
 
 Use `-k test_windows_reload` to run the Windows x64 lifecycle test by itself or `-k test_macos_clashrs` for the two macOS lifecycle and DNS tests. Use `--collect-only` to list the selected cases and `--junitxml` to save pytest results.
 
+Run `uv run pytest guest -s --target windows-x64 -k test_windows_strict_route` to check strict routing in isolation. The test checks loopback traffic, native and hijacked DNS, replies from an off-TUN peer, and Windows Filtering Platform cleanup across reload, TUN disable, and process termination. Cargo builds the peer probe and ClashRS executable. Use `--probe` and `--clash-bin` to supply binaries built from the current checkout.
+
 ## Check guest results
 
-- **Windows x64** runs the external DLL, embedded DLL, embedded first install, and ClashRS reload cases. The reload case checks for leftover IPv4 addresses and routes on `reload-*` interfaces. Read each overlay's `result.json` and `session.json` under the profile's `share/runs`. Each overlay should report `shutdown` as `stopped`.
+- **Windows x64** runs the external DLL, embedded DLL, embedded first install, ClashRS reload, and strict routing cases. The reload case checks for leftover IPv4 addresses and routes on `reload-*` interfaces. Read each overlay's `result.json` and `session.json` under the profile's `share/runs`. Each overlay should report `shutdown` as `stopped`.
 - **Windows ARM64** reports first boot with driver installation and ClashRS reload, then reboots with the installed driver to repeat the embedded echo test. Check both phases in `result.json` under `runs/` or the directory passed to `--results`.
 - **macOS x64** shares one SSH session across the echo, reload, and DNS cases. The DNS case checks both UDP and TCP and verifies route restoration. Read each `result.json` and the shared `session.json` under `runs/` or the directory passed to `--results`. By default `shutdown` is `not-requested`. With `--shutdown` and a container-backed profile, check for `exited` or `stopped` and `container_exitcode` of `0`.

@@ -8,6 +8,8 @@ pub mod runner;
 pub(crate) use runner::TunReload;
 pub use runner::TunRunner;
 mod stream;
+#[cfg(windows)]
+mod strict_route;
 
 #[cfg(test)]
 mod tests {
