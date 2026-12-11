@@ -12,15 +12,12 @@ use rand::seq::IndexedRandom;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::Device,
-    socket::{
-        tcp::{self, RecvError},
-        udp,
-    },
+    socket::{tcp, udp},
     time::Instant,
     wire::IpCidr,
 };
 use tokio::sync::{
-    Mutex,
+    Mutex, Notify,
     mpsc::{Receiver, Sender},
 };
 use tracing::{Instrument, debug, error, trace, trace_span, warn};
@@ -50,13 +47,119 @@ enum Socket {
 }
 
 enum Transfer {
-    Tcp(SocketHandle, Bytes, bool),
     Udp(SocketHandle, UdpPacket, bool),
 }
 
 enum SenderType {
-    Tcp(Sender<Bytes>),
+    Tcp(TcpPipe),
     Udp(Sender<UdpPacket>),
+}
+
+/// The device end of a TCP `SocketPair`.
+struct TcpPipe {
+    /// Taken once the remote's FIN is delivered, which reads as EOF.
+    to_local: Option<Sender<Bytes>>,
+    from_local: Receiver<Bytes>,
+    /// Received but not yet accepted by the smoltcp send buffer.
+    pending: Option<Bytes>,
+    fin_sent: bool,
+}
+
+impl TcpPipe {
+    fn new(to_local: Sender<Bytes>, from_local: Receiver<Bytes>) -> Self {
+        Self {
+            to_local: Some(to_local),
+            from_local,
+            pending: None,
+            fin_sent: false,
+        }
+    }
+
+    /// Move data between `socket` and the channels as far as both allow.
+    fn pump(&mut self, socket: &mut tcp::Socket<'static>) {
+        use tcp::State;
+
+        let mut reader_gone = false;
+        if let Some(tx) = &self.to_local {
+            while socket.can_recv() {
+                // A full channel leaves data in the socket, closing the TCP
+                // window; the reader kicks the device once it makes room.
+                let permit = match tx.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(())) => break,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                        reader_gone = true;
+                        break;
+                    }
+                };
+                match socket.recv(|data| (data.len(), Bytes::copy_from_slice(data)))
+                {
+                    Ok(data) => permit.send(data),
+                    Err(e) => {
+                        warn!("failed to receive tcp packet: {:?}", e);
+                        break;
+                    }
+                }
+            }
+            reader_gone |= tx.is_closed();
+            let remote_fin = matches!(
+                socket.state(),
+                State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+            );
+            if remote_fin && !socket.can_recv() {
+                self.to_local = None;
+            }
+        }
+
+        loop {
+            if self.pending.is_none() {
+                match self.from_local.try_recv() {
+                    Ok(data) => self.pending = Some(data),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        // Closing before the handshake ends would drop the
+                        // connection instead of half-closing it.
+                        let connecting = matches!(
+                            socket.state(),
+                            State::SynSent | State::SynReceived
+                        );
+                        if !self.fin_sent && !connecting {
+                            trace!("local side shut down, sending FIN");
+                            socket.close();
+                            self.fin_sent = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !socket.can_send() {
+                break;
+            }
+            let Some(data) = self.pending.take() else {
+                break;
+            };
+            match socket.send_slice(&data) {
+                Ok(sent) if sent < data.len() => {
+                    self.pending = Some(data.slice(sent..));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(
+                        "Failed to send slice via virtual client socket: {:?}",
+                        e
+                    );
+                    break;
+                }
+            }
+        }
+
+        // Nobody will read the rest and everything we sent was acknowledged.
+        if reader_gone && self.fin_sent && socket.state() == State::FinWait2 {
+            trace!("tcp reader gone after FIN, aborting");
+            socket.abort();
+        }
+    }
 }
 
 pub struct DeviceManager {
@@ -75,6 +178,9 @@ pub struct DeviceManager {
 
     socket_notifier: Sender<Socket>,
     socket_notifier_receiver: Arc<Mutex<Receiver<Socket>>>,
+
+    /// Woken by TCP sockets with new data, a shutdown, or room to read.
+    kick: Arc<Notify>,
 }
 
 impl DeviceManager {
@@ -111,6 +217,8 @@ impl DeviceManager {
 
             socket_notifier,
             socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
+
+            kick: Arc::new(Notify::new()),
         }
     }
 
@@ -124,7 +232,7 @@ impl DeviceManager {
             .socket_notifier
             .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
             .await;
-        SocketPair::new(read_pair.1, write_pair.0)
+        SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
     }
 
     pub async fn new_udp_socket(&self) -> UdpPair {
@@ -280,8 +388,6 @@ impl DeviceManager {
 
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
-        let mut tcp_queue: HashMap<SocketHandle, VecDeque<(Bytes, bool)>> =
-            HashMap::new();
         let mut udp_queue: HashMap<SocketHandle, VecDeque<(UdpPacket, bool)>> =
             HashMap::new();
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
@@ -306,7 +412,7 @@ impl DeviceManager {
                     // pre-empting the poll that existing sockets are due.
 
                     match socket {
-                        Socket::Tcp(mut socket, remote, sender, mut receiver) => {
+                        Socket::Tcp(mut socket, remote, sender, receiver) => {
                             // Dropping `sender`/`receiver` on failure closes the
                             // pair, so the caller sees a reset instead of the
                             // whole process aborting.
@@ -334,29 +440,8 @@ impl DeviceManager {
                             let handle = sockets.add(socket);
                             bound_ports.insert(handle, local_port);
 
-                            let device_sender = device_sender.clone();
-                            tokio::spawn(async move {
-                                loop {
-                                    let data = match receiver.recv().await {
-                                        Some(data) => data,
-                                        None => {
-                                            break;
-                                        }
-                                    };
-                                    trace!("sending {} bytes", data.len());
-                                    // Fails once the tunnel stopped.
-                                    if device_sender.send(Transfer::Tcp(handle, data, true)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                trace!("socket {} closed, sending close signal", handle);
-                                let _ = device_sender
-                                    .send(Transfer::Tcp(handle, Vec::new().into(), false))
-                                    .await;
-                            });
+                            socket_pairs.insert(handle, SenderType::Tcp(TcpPipe::new(sender, receiver)));
 
-                            socket_pairs.insert(handle, SenderType::Tcp(sender));
-                            tcp_queue.insert(handle, VecDeque::new());
                         }
                         Socket::Udp(socket, sender, mut receiver) => {
                             let handle = sockets.add(socket);
@@ -396,6 +481,10 @@ impl DeviceManager {
                     next_poll = None;
                 }
 
+                _ = self.kick.notified() => {
+                    next_poll = None;
+                }
+
                 _ = packet_notifier.recv() => {
                     trace!("lower layer packet received, polling sockets");
                     next_poll = None;
@@ -403,13 +492,6 @@ impl DeviceManager {
 
                 Some(transfer) = device_receiver.recv() => {
                     match transfer {
-                        Transfer::Tcp(handle, data, active) => {
-                            if let Some(queue) = tcp_queue.get_mut(&handle) {
-                                queue.push_back((data, active));
-                                next_poll = None;
-                            }
-                        }
-
                         Transfer::Udp(handle, data, active) => {
                             if let Some(queue) = udp_queue.get_mut(&handle) {
                                 queue.push_back((data, active));
@@ -440,59 +522,8 @@ impl DeviceManager {
 
                     for (handle, sender) in socket_pairs.iter_mut() {
                         match sender {
-                            SenderType::Tcp(sender) => {
-                                let socket = sockets.get_mut::<tcp::Socket>(*handle);
-                                if socket.may_recv() {
-                                    match socket.recv(|data| (data.len(), data.to_owned())) {
-                                        Ok(data) if !data.is_empty() => match sender.try_send(data.into()) {
-                                            Ok(_) => {}
-                                            Err(_) => {
-                                                trace!("socket {} closed from remote(?), aboring connection", handle);
-                                                socket.abort();
-                                            }
-                                        },
-                                        Ok(_) => {}
-                                        Err(RecvError::Finished) => {
-                                            warn!("tcp socket finished");
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            warn!("failed to receive tcp packet: {:?}", e);
-                                        }
-                                    }
-                                }
-
-                                if socket.may_send()
-                                    && let Some(queue) = tcp_queue.get_mut(handle) {
-                                        let data = queue.pop_front();
-                                        match data { Some((to_transfer_slice, active)) => {
-                                            if !active {
-                                                trace!("socket {} closed from local(?), aboring socket", handle);
-                                                socket.abort();
-                                            } else {
-                                                let total = to_transfer_slice.len();
-                                                trace!("socket {} sending {} bytes", handle, total);
-                                                match socket.send_slice(&to_transfer_slice) {
-                                                    Ok(sent) => {
-                                                        if sent < total {
-                                                            // Sometimes only a subset is sent, so the rest needs to be sent on the next poll
-                                                            let tx_extra = Vec::from(&to_transfer_slice[sent..total]);
-                                                            queue.push_front((tx_extra.into(), true));
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        error!(
-                                                            "Failed to send slice via virtual client socket: {:?}",
-                                                            e
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        } _ => {
-                                            // the local side has closed, but we don't know if the remote should be closed
-                                            // let the dispatcher timeout to close the connection
-                                        }}
-                                    }
+                            SenderType::Tcp(pipe) => {
+                                pipe.pump(sockets.get_mut::<tcp::Socket>(*handle));
                             }
                             SenderType::Udp(sender) => {
                                 let socket = sockets.get_mut::<udp::Socket>(*handle);
@@ -623,7 +654,6 @@ impl DeviceManager {
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
                                     sockets.remove(*handle);
-                                    tcp_queue.remove(handle);
                                     false
 
                                 }
