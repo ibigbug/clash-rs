@@ -37,6 +37,11 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
         false
     }
 
+    /// Matches the source address rather than the destination.
+    fn matches_source(&self) -> bool {
+        false
+    }
+
     fn should_find_process(&self) -> bool {
         false
     }

@@ -652,6 +652,8 @@ pub struct RuntimeComponents {
     pub inbound_manager: Arc<InboundManager>,
     pub dns_listen: DNSListenAddr,
     pub dns_enabled: bool,
+    /// Summary of the loaded config, for config and leak checks.
+    pub config_facts: Arc<config::internal::facts::ConfigFacts>,
 }
 
 impl RuntimeComponents {
@@ -760,6 +762,7 @@ async fn create_components(
     config: InternalConfig,
     active_dispatcher: Option<Arc<Dispatcher>>,
 ) -> Result<RuntimeComponents> {
+    let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     let (selection, default_interface) = if config.tun.enable {
         let selection = tun_interface_selection(&config)?;
         let interface = resolve_interface_selection(&selection)?;
@@ -1042,6 +1045,7 @@ async fn create_components(
         dns_listener,
         dns_listen,
         dns_enabled: dns_enable,
+        config_facts,
     })
 }
 

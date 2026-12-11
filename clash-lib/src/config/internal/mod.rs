@@ -1,4 +1,5 @@
 pub mod config;
+pub mod facts;
 pub mod listener;
 pub mod proxy;
 pub mod rule;

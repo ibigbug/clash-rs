@@ -2,6 +2,7 @@
 //! controller secret; AI agents on this machine use OAuth 2.1 with Client ID
 //! Metadata Documents.
 
+mod audit;
 mod fetch;
 mod logs;
 mod oauth;
