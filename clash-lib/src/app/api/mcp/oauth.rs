@@ -207,10 +207,17 @@ fn www_authenticate(base: &str, scope: &str, error: Option<&str>) -> HeaderValue
 
 /// Every route on the agent listener answers only to loopback Host names.
 pub async fn require_loopback_host(req: Request, next: Next) -> Response {
-    if base_url(req.headers()).is_none() || !local_peer(&req) {
+    let Some(base) = base_url(req.headers()).filter(|_| local_peer(&req)) else {
         return bad_host();
-    }
+    };
     if !loopback_origin(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Only the consent page itself may read or submit consent.
+    let origin = req.headers().get(header::ORIGIN);
+    if req.uri().path() == "/oauth/authorize"
+        && origin.is_some_and(|o| o.as_bytes() != base.as_bytes())
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await

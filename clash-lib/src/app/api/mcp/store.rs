@@ -110,8 +110,11 @@ impl Store {
         tmp.write_all(s.as_bytes())?;
         tmp.as_file().sync_all()?;
         tmp.persist(&self.path).map_err(|e| e.error)?;
+        // The new file is already visible, so memory must follow it either way.
         #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!("MCP: syncing {} failed: {e}", dir.display());
+        }
         Ok(())
     }
 
