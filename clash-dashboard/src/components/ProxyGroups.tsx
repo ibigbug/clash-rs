@@ -4,20 +4,11 @@ import { getProxies, getProxyProviders, selectProxy, getGroupDelay, getProxyDela
 import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
+import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
 const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
-
-// Meets 4.5:1 on proxy cards in both themes, unlike the latency red.
-const DOWN_COLOR = 'var(--color-text-danger)';
-
-function getLatencyColor(delay: number | undefined): string {
-  if (!delay || delay === 0) return '#8e8e93';
-  if (delay < 200) return '#34c759';
-  if (delay < 500) return '#ff9500';
-  return '#ff3b30';
-}
 
 function getGroupAccentColor(type: string): string {
   if (type === 'Selector') return '#0071e3';
@@ -33,11 +24,6 @@ function getTypeBadgeStyle(type: string): { background: string; color: string } 
   if (type === 'Fallback') return { background: 'rgba(255,149,0,0.1)', color: '#ff9500' };
   if (type === 'LoadBalance') return { background: 'rgba(175,82,222,0.1)', color: '#af52de' };
   return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
-}
-
-function getLastDelay(history: Proxy['history']): number | undefined {
-  if (!history || history.length === 0) return undefined;
-  return history[history.length - 1]?.delay;
 }
 
 interface ProxyGroupsProps {
@@ -293,7 +279,15 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                                 {proxyName}
                               </div>
                             </div>
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1.5">
+                              {proxy?.type && (
+                                <span
+                                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0"
+                                  style={isSelected ? { background: 'rgba(255,255,255,0.18)', color: 'white' } : getProxyTypeBadgeStyle(proxy.type)}
+                                >
+                                  {proxy.type}
+                                </span>
+                              )}
                               <span
                                 role="button"
                                 tabIndex={0}
