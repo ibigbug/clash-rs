@@ -145,7 +145,7 @@ fn add_routes(
     if cfg.route_all {
         return platform::setup_policy_routing(cfg, tun_iface);
     }
-    for r in &cfg.routes {
+    for r in &distinct(cfg.routes.clone()) {
         add_route(tun_iface, r)?;
     }
     // FreeBSD has no socket marks: our own DIRECT traffic to the listed
@@ -174,10 +174,17 @@ fn add_routes(
     };
     #[cfg(target_os = "macos")]
     let routes = spare_unspecified(&routes);
-    for r in &routes {
+    for r in &distinct(routes) {
         add_route(tun_iface, r)?;
     }
     Ok(())
+}
+
+/// `routes` without repeats: adding a route twice fails.
+fn distinct(mut routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+    routes.sort();
+    routes.dedup();
+    routes
 }
 
 #[allow(dead_code)]
@@ -210,11 +217,19 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
 mod tests {
     use std::net::IpAddr;
 
-    use super::{all_traffic_routes, spare_unspecified};
+    use super::{all_traffic_routes, distinct, spare_unspecified};
 
     fn covered(routes: &[ipnet::IpNet], ip: &str) -> bool {
         let ip: IpAddr = ip.parse().unwrap();
         routes.iter().any(|r| r.contains(&ip))
+    }
+
+    #[test]
+    fn repeated_routes_are_added_once() {
+        let routes: Vec<ipnet::IpNet> = ["10.0.0.0/8", "192.0.2.0/24", "10.0.0.0/8"]
+            .map(|r| r.parse().unwrap())
+            .to_vec();
+        assert_eq!(distinct(routes).len(), 2);
     }
 
     #[test]
