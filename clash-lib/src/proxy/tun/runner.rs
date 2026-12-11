@@ -31,12 +31,18 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+#[cfg(windows)]
+use super::{device::Opened, strict_route::Policy};
+
 use crate::{
     Error,
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
+        net::{
+            InterfaceSelection, OutboundInterface, ReceivingTun,
+            SharedOutboundInterface,
+        },
     },
     config::config::{TunConfig, TunDnsHijack},
     proxy::tun::{
@@ -53,19 +59,30 @@ struct ForwardingTask {
     /// The device was created by this process, so closing it removes it.
     created: bool,
     /// Kept until its routes are gone.
-    receiving: Option<crate::app::net::ReceivingTun>,
+    receiving: Option<ReceivingTun>,
     task: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
 enum TunState {
     Disabled,
     Stopped,
+    #[cfg(windows)]
+    InstallingPolicy {
+        opened: Opened,
+        task: tokio::task::JoinHandle<std::io::Result<Policy>>,
+    },
     Forwarding(ForwardingTask),
     Stopping(ForwardingTask),
+    CleaningUp(tokio::task::JoinHandle<bool>),
 }
 
 impl TunState {
     async fn stop(&mut self, cfg: &TunConfig) {
+        #[cfg(windows)]
+        if let Some((opened, policy)) = self.finish_policy().await {
+            drop(policy);
+            self.discard_opened(cfg, opened);
+        }
         *self = match std::mem::replace(self, Self::Stopped) {
             Self::Forwarding(task) => {
                 task.cancel.cancel();
@@ -80,34 +97,87 @@ impl TunState {
             ..
         }) = self
         {
-            #[cfg(windows)]
             let created = *created;
-            #[cfg(not(windows))]
-            let _ = created;
             if let Err(e) = task.await {
                 error!("TUN task failed: {e}");
             }
-            // Held by the cleanup, which goes on if this stop is dropped.
             let receiving = receiving.take();
+            self.begin_cleanup(cfg, created, receiving);
+        }
+        if let Self::CleaningUp(cleanup) = self {
+            match cleanup.await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!("TUN device {} still pending removal", cfg.device_id);
+                }
+                Err(e) => error!("TUN cleanup task failed: {e}"),
+            }
             *self = Self::Stopped;
-            // Route commands block, and may hang.
-            let cfg = cfg.clone();
-            let cleanup = tokio::task::spawn_blocking(move || {
-                if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
-                    error!("failed to clean up routes: {e}");
-                }
-                // Wintun removes the adapter in the background. Opening the
-                // same name before it is gone would reuse the dying adapter.
-                #[cfg(windows)]
-                if created {
-                    super::device::wait_until_removed(&cfg);
-                }
-                drop(receiving);
-            });
-            if let Err(e) = cleanup.await {
+        }
+    }
+
+    #[cfg(windows)]
+    async fn finish_policy(&mut self) -> Option<(Opened, std::io::Result<Policy>)> {
+        let Self::InstallingPolicy { task, .. } = self else {
+            return None;
+        };
+        // Wait without taking the task or device out of the state. A retry or
+        // stop can join the same installation if this caller is cancelled.
+        let policy = task
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+        let Self::InstallingPolicy { opened, .. } =
+            std::mem::replace(self, Self::Stopped)
+        else {
+            unreachable!("installing policy completed while holding the state lock");
+        };
+        Some((opened, policy))
+    }
+
+    #[cfg(windows)]
+    fn discard_opened(&mut self, cfg: &TunConfig, opened: Opened) {
+        // No forwarding task has started, so there are no device I/O workers.
+        drop(opened.device);
+        if opened.created {
+            self.begin_cleanup(cfg, opened.created, opened.receiving);
+        }
+    }
+
+    fn begin_cleanup(
+        &mut self,
+        cfg: &TunConfig,
+        created: bool,
+        receiving: Option<ReceivingTun>,
+    ) {
+        #[cfg(not(windows))]
+        let _ = created;
+        #[cfg(windows)]
+        let pending = if created {
+            super::device::mark_pending_removal(cfg)
+        } else {
+            None
+        };
+        // Keep the task in the state so another start or stop still waits if
+        // this caller is cancelled while cleanup runs.
+        let cfg = cfg.clone();
+        *self = Self::CleaningUp(tokio::task::spawn_blocking(move || {
+            if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
                 error!("failed to clean up routes: {e}");
             }
-        }
+            // Opening the same name before Wintun removes it would reuse the
+            // dying adapter.
+            #[cfg(windows)]
+            let removed = !created || super::device::wait_until_removed(&cfg);
+            #[cfg(not(windows))]
+            let removed = true;
+            #[cfg(windows)]
+            if removed && let Some(pending) = pending {
+                super::device::clear_pending_removal(&pending);
+            }
+            drop(receiving);
+            removed
+        }));
     }
 }
 
@@ -161,11 +231,18 @@ impl TunRunner {
             TunState::Forwarding(task) if !task.task.is_finished() => {
                 return Ok(());
             }
-            TunState::Forwarding(_) | TunState::Stopping(_) => {
+            TunState::Forwarding(_)
+            | TunState::Stopping(_)
+            | TunState::CleaningUp(_) => {
                 state.stop(&self.cfg).await;
             }
+            #[cfg(windows)]
+            TunState::InstallingPolicy { .. } => {}
             TunState::Stopped => {}
         }
+        #[cfg(windows)]
+        let (opened, policy) = self.prepare_windows(&mut state).await?;
+        #[cfg(not(windows))]
         let opened = open_device(
             &self.cfg,
             #[cfg(unix)]
@@ -195,6 +272,14 @@ impl TunRunner {
             self.resolver.clone(),
             cancel.clone(),
         );
+        #[cfg(windows)]
+        let runner = async move {
+            // This task owns the dynamic WFP session. Windows removes the
+            // filters when forwarding exits, including on error, or when the
+            // process exits. A new forwarding task installs its own policy.
+            let _policy = policy;
+            runner.await
+        };
         let task = tokio::spawn(runner);
         *state = TunState::Forwarding(ForwardingTask {
             cancel,
@@ -203,6 +288,39 @@ impl TunRunner {
             task,
         });
         Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn prepare_windows(
+        &self,
+        state: &mut TunState,
+    ) -> Result<(Opened, Option<Policy>), Error> {
+        if !matches!(state, TunState::InstallingPolicy { .. }) {
+            let opened = open_device(&self.cfg).await.inspect_err(log_init_error)?;
+            if !self.cfg.strict_route {
+                return Ok((opened, None));
+            }
+            let cfg = self.cfg.clone();
+            let index = opened
+                .index
+                .as_ref()
+                .copied()
+                .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
+            let task =
+                tokio::task::spawn_blocking(move || Policy::install(index?, &cfg));
+            *state = TunState::InstallingPolicy { opened, task };
+        }
+        let Some((opened, policy)) = state.finish_policy().await else {
+            unreachable!("strict routing requires a pending policy installation");
+        };
+        match policy {
+            Ok(policy) => Ok((opened, Some(policy))),
+            Err(e) => {
+                state.discard_opened(&self.cfg, opened);
+                state.stop(&self.cfg).await;
+                Err(e.into())
+            }
+        }
     }
 
     pub(crate) async fn stop(&self) {
@@ -603,6 +721,30 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
     assert!(
         restart.await.is_err(),
         "must reopen the device after joining"
+    );
+    assert!(matches!(*runner.state.lock().await, TunState::Stopped));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn interrupted_tun_cleanup_is_completed_before_reopening() {
+    let runner = invalid_tun_runner().await;
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    *runner.state.lock().await = TunState::CleaningUp(tokio::spawn(async {
+        wait_for_release.await.unwrap();
+        true
+    }));
+
+    {
+        let mut stop = std::pin::pin!(runner.stop());
+        assert!(futures::poll!(&mut stop).is_pending());
+    }
+    let mut restart = std::pin::pin!(runner.start());
+    assert!(futures::poll!(&mut restart).is_pending());
+    release.send(()).unwrap();
+    assert!(
+        restart.await.is_err(),
+        "must reopen the device after cleanup"
     );
     assert!(matches!(*runner.state.lock().await, TunState::Stopped));
 }

@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import pytest
+from qemu_test import Profile, profile
 
-from artifacts import TARGETS
+from artifacts import TARGETS, artifact
 from windows_arm import DEFAULT_VOLUME
 
 
@@ -17,6 +18,11 @@ def pytest_addoption(parser):
     group.addoption("--ssh-host", help="OpenSSH alias for macOS without a profile")
     group.addoption("--probe", type=Path, help="use a prebuilt native echo probe")
     group.addoption("--reload", type=Path, help="use a prebuilt tun_reload executable")
+    group.addoption(
+        "--clash-bin",
+        type=Path,
+        help="use a prebuilt ClashRS executable for strict routing",
+    )
     group.addoption("--dll", type=Path, help="Wintun 0.14.1 DLL for the external case")
     group.addoption(
         "--results",
@@ -40,6 +46,39 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "guest(platform): runs on the specified QEMU guest"
     )
+
+
+@pytest.fixture(scope="session")
+def options(pytestconfig):
+    return pytestconfig.option
+
+
+@pytest.fixture(scope="session")
+def probe(options):
+    return artifact(options.probe, options.target)
+
+
+@pytest.fixture(scope="session")
+def reload_binary(options):
+    return artifact(options.reload, options.target, name="tun_reload")
+
+
+@pytest.fixture(scope="session")
+def clash_binary(options):
+    return artifact(options.clash_bin, options.target, name="clash-rs")
+
+
+@pytest.fixture(scope="session")
+def guest_profile(options):
+    backend = {"windows-x64": "windows-overlay", "macos-x64": "ssh"}[options.target]
+    target = (
+        Profile(options.ssh_host, "ssh", {"host": options.ssh_host}, Path.cwd())
+        if options.ssh_host
+        else profile(options.profile or options.target)
+    )
+    if target.backend != backend:
+        raise ValueError(f"{options.target} requires a {backend} profile")
+    return target
 
 
 @pytest.hookimpl(tryfirst=True)

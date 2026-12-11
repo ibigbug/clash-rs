@@ -14,6 +14,8 @@ use crate::{Error, app::net::ReceivingTun, config::config::TunConfig};
 /// An open TUN device.
 pub(super) struct Opened {
     pub device: Arc<tun_rs::AsyncDevice>,
+    #[cfg(windows)]
+    pub index: std::io::Result<u32>,
     /// Created by this process, so closing it removes it.
     pub created: bool,
     /// Registered before any route leads into it.
@@ -22,25 +24,19 @@ pub(super) struct Opened {
 
 impl Opened {
     fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
-        let receiving = register(&device);
+        // A device handed over as a file descriptor may not tell its index.
+        let index = device.if_index().inspect_err(|e| {
+            tracing::warn!("cannot tell the TUN's interface index: {e}");
+        });
+        let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
         Self {
             device,
+            #[cfg(windows)]
+            index,
             created,
             receiving,
         }
     }
-}
-
-/// Registers the device as one of our TUNs, if it can tell its index (a
-/// device handed over as a file descriptor may not).
-fn register(device: &tun_rs::AsyncDevice) -> Option<ReceivingTun> {
-    device
-        .if_index()
-        .inspect_err(|e| {
-            tracing::warn!("cannot tell the TUN's interface index: {e}")
-        })
-        .ok()
-        .map(ReceivingTun::register)
 }
 
 /// Where the TUN device comes from, parsed from `tun.device-id`.
@@ -169,22 +165,82 @@ pub(super) async fn close_device(
 /// whether it is.
 #[cfg(windows)]
 pub(super) fn wait_until_removed(cfg: &TunConfig) -> bool {
-    const ATTEMPTS: u32 = 50;
-    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
         return true;
     };
+    wait_until_name_removed(&dev.name)
+}
+
+#[cfg(windows)]
+fn wait_until_name_removed(name: &str) -> bool {
+    const ATTEMPTS: u32 = 50;
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
     for _ in 0..ATTEMPTS {
         // A failed listing proves nothing: it can fail while the adapter is
         // being removed.
-        if desktop::interface_exists(&dev.name) == Ok(false) {
+        if desktop::interface_exists(name) == Ok(false) {
             return true;
         }
         std::thread::sleep(INTERVAL);
     }
-    tracing::warn!("tun device {} still present after closing it", dev.name);
+    tracing::warn!("tun device {name} still present after closing it");
     false
+}
+
+/// Keep unconfirmed removals visible to replacement runners, even across
+/// reloads that disable TUN or select a different name.
+#[cfg(windows)]
+static PENDING_REMOVALS: std::sync::Mutex<Vec<Arc<str>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub(super) fn mark_pending_removal(cfg: &TunConfig) -> Option<Arc<str>> {
+    let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
+        return None;
+    };
+    let name: Arc<str> = dev.name.into();
+    let mut pending = PENDING_REMOVALS.lock().unwrap();
+    pending.retain(|entry| !entry.eq_ignore_ascii_case(&name));
+    pending.push(name.clone());
+    Some(name)
+}
+
+#[cfg(windows)]
+pub(super) fn clear_pending_removal(name: &Arc<str>) {
+    PENDING_REMOVALS
+        .lock()
+        .unwrap()
+        .retain(|entry| !Arc::ptr_eq(entry, name));
+}
+
+#[cfg(windows)]
+fn pending_removal(name: &str) -> Option<Arc<str>> {
+    PENDING_REMOVALS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.eq_ignore_ascii_case(name))
+        .cloned()
+}
+
+#[cfg(windows)]
+async fn wait_for_pending_removal(name: &str) -> std::io::Result<()> {
+    while let Some(pending) = pending_removal(name) {
+        tokio::task::spawn_blocking(move || {
+            if !wait_until_name_removed(&pending) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("cannot confirm removal of TUN device {pending}"),
+                ));
+            }
+            clear_pending_removal(&pending);
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -232,6 +288,8 @@ mod desktop {
         dev: &NamedDevice,
     ) -> Result<Opened, Error> {
         let name = dev.name.as_str();
+        #[cfg(windows)]
+        super::wait_for_pending_removal(name).await?;
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
@@ -495,5 +553,32 @@ mod tests {
         assert_eq!(dev.name, "clash");
         assert!(dev.guid.is_some());
         assert!(DeviceSource::parse("dev://clash?guid=nope").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn older_cleanup_cannot_clear_a_new_pending_removal() {
+        use super::{
+            Arc, TunConfig, clear_pending_removal, mark_pending_removal,
+            pending_removal,
+        };
+
+        let cfg = TunConfig {
+            device_id: "Pending-removal-test".into(),
+            ..Default::default()
+        };
+        let first = mark_pending_removal(&cfg).unwrap();
+        let second = mark_pending_removal(&TunConfig {
+            device_id: "dev://pending-removal-test".into(),
+            ..cfg
+        })
+        .unwrap();
+        clear_pending_removal(&first);
+        assert!(Arc::ptr_eq(
+            &pending_removal("PENDING-REMOVAL-TEST").unwrap(),
+            &second
+        ));
+        clear_pending_removal(&second);
+        assert!(pending_removal("pending-removal-test").is_none());
     }
 }

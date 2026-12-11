@@ -20,7 +20,7 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         AnyOutboundDatagram, AnyOutboundHandler, AnyStream,
-        direct::datagram::OutboundDatagramImpl,
+        direct::datagram::DirectUdpIo, packet_datagram::PacketDatagram,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -118,7 +118,7 @@ impl RemoteConnector for DirectConnector {
                 .map(|ip| SocketAddr::new(ip, destination.port())),
         )
         .await
-        .map(|x| OutboundDatagramImpl::new(x, resolver))?;
+        .map(|x| PacketDatagram::new(DirectUdpIo::new(x, resolver)))?;
 
         let dgram = InstrumentedDatagramWrapper::new(dgram);
         Ok(Box::new(dgram))
