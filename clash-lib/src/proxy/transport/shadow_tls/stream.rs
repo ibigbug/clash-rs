@@ -135,7 +135,7 @@ impl<S> ProxyTlsStream<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ProxyTlsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ProxyTlsStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -317,8 +317,14 @@ mod tests {
         assert_eq!(off, wire.len());
 
         // the peer verifies with the same chained HMAC
-        let mut r =
-            verified_stream(&wire[..], BytesMut::new(), cert(), cert(), None);
+        use std::io::Cursor;
+        let mut r = verified_stream(
+            Cursor::new(wire),
+            BytesMut::new(),
+            cert(),
+            cert(),
+            None,
+        );
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, data);

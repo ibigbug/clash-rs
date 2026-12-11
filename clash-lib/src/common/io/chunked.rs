@@ -75,6 +75,8 @@ pub struct ChunkedStream<S, C> {
     wbuf: BytesMut,
     /// Write error deferred because the failing write had accepted data.
     write_err: Option<io::Error>,
+    /// A write, flush or shutdown returned Pending and drives `wbuf` itself.
+    write_parked: bool,
 }
 
 impl<S, C> ChunkedStream<S, C> {
@@ -97,6 +99,7 @@ impl<S, C> ChunkedStream<S, C> {
             read_err: None,
             wbuf: BytesMut::new(),
             write_err: None,
+            write_parked: false,
         }
     }
 
@@ -179,7 +182,7 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder> ChunkedStream<S, C> {
     }
 }
 
-impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
+impl<S: AsyncRead + AsyncWrite + Unpin, C: ChunkDecoder + Unpin> AsyncRead
     for ChunkedStream<S, C>
 {
     fn poll_read(
@@ -190,6 +193,15 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
         let this = self.get_mut();
         if let Some(e) = this.read_err.take() {
             return Poll::Ready(Err(e));
+        }
+        // Push out a write the caller didn't flush, e.g. a request before
+        // reading its reply. A parked writer drives it on its own waker.
+        if !this.wbuf.is_empty()
+            && !this.write_parked
+            && this.write_err.is_none()
+            && let Poll::Ready(Err(e)) = this.poll_drain(cx)
+        {
+            this.write_err = Some(e);
         }
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -266,6 +278,11 @@ impl<S: AsyncRead + Unpin, C: ChunkDecoder + Unpin> AsyncRead
 }
 
 impl<S: AsyncWrite + Unpin, C> ChunkedStream<S, C> {
+    fn park<T>(&mut self, p: Poll<T>) -> Poll<T> {
+        self.write_parked = p.is_pending();
+        p
+    }
+
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(e) = self.write_err.take() {
             return Poll::Ready(Err(e));
@@ -295,14 +312,15 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         let this = self.get_mut();
         // Nothing of `buf` is taken until earlier output is out, so Pending
         // here is honest; an empty write must not emit an (EOF) chunk.
-        ready!(this.poll_drain(cx))?;
+        let drained = this.poll_drain(cx);
+        ready!(this.park(drained))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
         // From here the encoded chunk is owned by `wbuf` and reported as
         // written; whatever the inner stream doesn't take yet is drained by
-        // the next write, flush or shutdown.
+        // the next read, write, flush or shutdown.
         let n = buf.len().min(this.codec.max_payload());
         if let Err(e) = this.codec.encode(&buf[..n], &mut this.wbuf) {
             this.wbuf.clear();
@@ -319,7 +337,8 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
+        let drained = this.poll_drain(cx);
+        ready!(this.park(drained))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -328,7 +347,8 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
+        let drained = this.poll_drain(cx);
+        ready!(this.park(drained))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -716,6 +736,67 @@ pub(crate) mod tests {
         assert_eq!(s.write(b"abc").await.unwrap(), 3);
         let err = s.flush().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn read_drains_unflushed_write() {
+        let mut inner = Scripted::new(vec![Step::Pending]);
+        inner.pending_every = 1;
+        let mut s = ChunkedStream::new(inner, toy());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b"abc"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(s.get_mut().written.is_empty());
+        s.get_mut().pending_every = 0;
+        let mut mem = [0u8; 8];
+        assert!(poll_once(&mut s, &mut ReadBuf::new(&mut mem)).is_pending());
+        assert_eq!(s.get_mut().written, wire(&[b"abc"]));
+    }
+
+    #[tokio::test]
+    async fn write_then_read_without_flush() {
+        // the peer answers only after the whole request arrives
+        let (client, mut server) = tokio::io::duplex(4);
+        let peer = tokio::spawn(async move {
+            let mut req = vec![0u8; 1 + 64];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, wire(&[&[9u8; 64]]));
+            server.write_all(&wire(&[b"ok"])).await.unwrap();
+        });
+        let mut s = ChunkedStream::new(client, toy());
+        s.write_all(&[9u8; 64]).await.unwrap();
+        let mut resp = [0u8; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            s.read_exact(&mut resp),
+        )
+        .await
+        .expect("request stuck in the write buffer")
+        .unwrap();
+        assert_eq!(&resp, b"ok");
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn read_leaves_a_parked_writer_alone() {
+        let mut inner = Scripted::new(vec![Step::Pending]);
+        inner.pending_every = 1;
+        let mut s = ChunkedStream::new(inner, toy());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut s).poll_write(&mut cx, b"abc"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(Pin::new(&mut s).poll_flush(&mut cx).is_pending());
+        // a write from the reader would replace the writer's waker
+        let writes = s.get_mut().writes;
+        let mut mem = [0u8; 8];
+        assert!(poll_once(&mut s, &mut ReadBuf::new(&mut mem)).is_pending());
+        assert_eq!(s.get_mut().writes, writes);
     }
 
     #[tokio::test]

@@ -69,6 +69,11 @@ impl ChunkDecoder for TlsObfsCodec {
         self.first_response = false;
         Ok(Frame::Data(start..frame.len()))
     }
+
+    // the server must answer with the ServerHello preamble first
+    fn eof_ok(&self) -> bool {
+        !self.first_response
+    }
 }
 
 impl ChunkEncoder for TlsObfsCodec {
@@ -220,6 +225,13 @@ mod tests {
         );
         let mut out = Vec::new();
         let err = s.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn eof_before_preamble_is_error() {
+        let mut s = ChunkedStream::new(Scripted::new(vec![]), codec());
+        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 

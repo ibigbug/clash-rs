@@ -222,6 +222,16 @@ pub(crate) async fn connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // the header carries the domain length in one byte
+    if let SocksAddr::Domain(domain, _) = dst
+        && domain.len() > u8::MAX as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vmess: domain name longer than 255 bytes",
+        ));
+    }
+
     let mut rand_bytes = [0u8; 33];
     utils::rand_fill(&mut rand_bytes[..]);
     let req_body_iv = &rand_bytes[0..16];
@@ -760,6 +770,34 @@ mod tests {
             let mut out = Vec::new();
             r.read_to_end(&mut out).await.unwrap();
             assert_eq!(out, data);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_domain_longer_than_255_bytes() {
+        let id = super::super::user::new_id(&uuid::Uuid::nil());
+        for (len, ok) in [(255usize, true), (256, false)] {
+            let dst = SocksAddr::Domain("a".repeat(len), 443);
+            for aead in [true, false] {
+                let mut inner = Scripted::new(vec![]);
+                let res = connect(
+                    &mut inner,
+                    &id,
+                    &dst,
+                    &SECURITY_AES_128_GCM,
+                    aead,
+                    false,
+                )
+                .await;
+                if ok {
+                    res.unwrap();
+                    assert!(!inner.written.is_empty());
+                } else {
+                    let err = res.err().unwrap();
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                    assert!(inner.written.is_empty());
+                }
+            }
         }
     }
 
