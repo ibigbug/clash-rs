@@ -626,25 +626,21 @@ impl InboundManager {
         let listeners: HashMap<InboundOpts, StaticHandleEntry> = guard
             .extract_if(|opts, _| match &opts {
                 InboundOpts::Http { common_opts } => {
-                    ports.port.is_some() && Some(common_opts.port) == ports.port
+                    ports.port.is_some_and(|p| p != common_opts.port)
                 }
                 InboundOpts::Socks { common_opts, .. } => {
-                    ports.socks_port.is_some()
-                        && Some(common_opts.port) == ports.socks_port
+                    ports.socks_port.is_some_and(|p| p != common_opts.port)
                 }
                 InboundOpts::Mixed { common_opts, .. } => {
-                    ports.mixed_port.is_some()
-                        && Some(common_opts.port) == ports.mixed_port
+                    ports.mixed_port.is_some_and(|p| p != common_opts.port)
                 }
                 #[cfg(feature = "tproxy")]
                 InboundOpts::TProxy { common_opts, .. } => {
-                    ports.tproxy_port.is_some()
-                        && Some(common_opts.port) == ports.tproxy_port
+                    ports.tproxy_port.is_some_and(|p| p != common_opts.port)
                 }
                 #[cfg(feature = "redir")]
                 InboundOpts::Redir { common_opts } => {
-                    ports.redir_port.is_some()
-                        && Some(common_opts.port) == ports.redir_port
+                    ports.redir_port.is_some_and(|p| p != common_opts.port)
                 }
                 _ => false,
             })

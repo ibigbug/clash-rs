@@ -199,6 +199,9 @@ pub async fn require_loopback_host(req: Request, next: Next) -> Response {
     if base_url(req.headers()).is_none() {
         return bad_host();
     }
+    if !loopback_origin(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     next.run(req).await
 }
 
@@ -221,7 +224,8 @@ pub async fn require_token(
         (Some(secret), Some(token)) => {
             constant_time_eq(token.as_bytes(), secret.as_bytes())
         }
-        (None, None) => base.is_some(),
+        // Without a secret, only this machine's own pages and native clients.
+        (None, None) => base.is_some() && loopback_origin(req.headers()),
         _ => false,
     };
     if controller {
@@ -634,6 +638,19 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// True when there is no `Origin` (native clients, navigation) or it is a
+/// loopback page.
+fn loopback_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|o| url::Url::parse(o).ok())
+        .is_some_and(|u| u.host_str().is_some_and(is_loopback_host))
+}
+
 /// Exact match, except loopback http redirects may use any port (RFC 8252).
 fn redirect_matches(registered: &str, given: &str) -> bool {
     if registered == given {
@@ -734,6 +751,24 @@ fn consent_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_must_be_loopback() {
+        let check = |origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            loopback_origin(&h)
+        };
+        assert!(check(None));
+        assert!(check(Some("http://127.0.0.1:9090")));
+        assert!(check(Some("http://localhost:5173")));
+        assert!(check(Some("http://[::1]:9090")));
+        assert!(!check(Some("https://evil.example")));
+        assert!(!check(Some("http://127.0.0.1.evil.example")));
+        assert!(!check(Some("null")));
+    }
 
     #[test]
     fn base_url_accepts_only_loopback() {

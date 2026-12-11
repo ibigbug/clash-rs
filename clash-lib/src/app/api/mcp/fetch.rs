@@ -48,12 +48,13 @@ pub fn is_public(ip: IpAddr) -> bool {
                 let [c, d] = s[7].to_be_bytes();
                 return is_public_v4(Ipv4Addr::new(a, b, c, d));
             }
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // unique local
-                || (s[0] & 0xffc0) == 0xfe80 // link local
-                || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
+            // Global unicast only, minus special-purpose 2001::/23, 6to4 and
+            // documentation.
+            (s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x0200)
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && !(s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
         }
     }
 }
@@ -173,10 +174,22 @@ mod tests {
             "fe80::1",
             "::ffff:192.168.1.1",
             "64:ff9b::a00:1",
+            "fec0::1",
+            "2001::1",
+            "2002:a00:1::1",
+            "2001:db8::1",
+            "3fff::1",
+            "100::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be blocked");
         }
-        for ip in ["1.1.1.1", "160.79.104.10", "2606:4700::1111"] {
+        for ip in [
+            "1.1.1.1",
+            "160.79.104.10",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "64:ff9b::101:101",
+        ] {
             assert!(is_public(ip.parse().unwrap()), "{ip} must be allowed");
         }
     }

@@ -22,13 +22,27 @@ type Item =
   | { kind: 'tool'; id: string; name: string; input: unknown; state: ToolState; output?: string }
   | { kind: 'notice'; text: string; error?: boolean };
 
-// Survives navigating to other pages.
-const session: { provider: Provider; anthropic: AnthropicMessage[]; openai: OpenAIMessage[]; items: Item[] } = {
+// Survives navigating to other pages, but belongs to one controller.
+const session: {
+  controller: string;
+  provider: Provider;
+  anthropic: AnthropicMessage[];
+  openai: OpenAIMessage[];
+  items: Item[];
+} = {
+  controller: getApiUrl(),
   provider: getChatConfig().provider,
   anthropic: [],
   openai: [],
   items: [],
 };
+
+function sessionFor(controller: string) {
+  if (session.controller !== controller) {
+    Object.assign(session, { controller, anthropic: [], openai: [], items: [] });
+  }
+  return session;
+}
 
 function modelLabel(config: ChatConfig): string {
   const model = config[config.provider].model;
@@ -102,7 +116,7 @@ function ToolCard({ item, onDecide }: {
 
 export function Chat() {
   const { t } = useI18n();
-  const [items, setItemsState] = useState<Item[]>(session.items);
+  const [items, setItemsState] = useState<Item[]>(() => sessionFor(getApiUrl()).items);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [config, setConfig] = useState(getChatConfig);

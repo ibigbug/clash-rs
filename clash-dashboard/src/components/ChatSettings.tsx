@@ -28,11 +28,12 @@ export function ChatSettings({ config, onSave }: {
   };
 
   function save() {
-    // An empty key field keeps the saved key.
+    const baseUrl = draft.baseUrl.trim();
+    // An empty key field keeps the saved key, but only for the same endpoint.
     const next: ProviderConfig = {
-      baseUrl: draft.baseUrl.trim(),
+      baseUrl,
       model: draft.model.trim(),
-      apiKey: draft.apiKey.trim() || saved.apiKey,
+      apiKey: draft.apiKey.trim() || (baseUrl === saved.baseUrl ? saved.apiKey : ''),
     };
     if (provider === 'anthropic' && !next.baseUrl && next.apiKey && !next.apiKey.startsWith('sk-ant-')) {
       return setError(t('chat.apiKeyInvalid'));
@@ -80,7 +81,9 @@ export function ChatSettings({ config, onSave }: {
           value={draft.apiKey}
           onChange={(e) => patch({ apiKey: e.target.value })}
           onKeyDown={(e) => e.key === 'Enter' && save()}
-          placeholder={saved.apiKey ? '••••••••' : provider === 'anthropic' ? 'sk-ant-…' : t('chat.keyOptional')}
+          placeholder={saved.apiKey && draft.baseUrl.trim() === saved.baseUrl
+            ? '••••••••'
+            : provider === 'anthropic' ? 'sk-ant-…' : t('chat.keyOptional')}
           autoComplete="off"
           className={inputClass}
           style={inputStyle}

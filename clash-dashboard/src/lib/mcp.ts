@@ -25,7 +25,12 @@ export class McpError extends Error {
 
 let nextId = 1;
 
-async function rpc<T>(method: string, params: Record<string, unknown>, name?: string): Promise<T> {
+async function rpc<T>(
+  method: string,
+  params: Record<string, unknown>,
+  name?: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
@@ -39,6 +44,7 @@ async function rpc<T>(method: string, params: Record<string, unknown>, name?: st
   const res = await fetch(`${getApiUrl()}/mcp`, {
     method: 'POST',
     headers,
+    signal,
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: nextId++,
@@ -61,8 +67,8 @@ async function rpc<T>(method: string, params: Record<string, unknown>, name?: st
 
 export const listTools = async () => (await rpc<{ tools: McpTool[] }>('tools/list', {})).tools;
 
-export const callTool = (name: string, args: unknown) =>
-  rpc<McpCallResult>('tools/call', { name, arguments: args ?? {} }, name);
+export const callTool = (name: string, args: unknown, signal?: AbortSignal) =>
+  rpc<McpCallResult>('tools/call', { name, arguments: args ?? {} }, name, signal);
 
 /** Text of a tool result as the model should see it. */
 export function resultText(result: McpCallResult): string {

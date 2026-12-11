@@ -116,12 +116,15 @@ export async function executeCall(
     return { content: 'The user declined this action.', isError: true };
   }
   try {
-    const out = await callTool(name, input);
+    const out = await callTool(name, input, signal);
     const text = resultText(out);
     hooks.onToolDone(id, text, out.isError ? 'error' : 'done');
     return { content: text, isError: !!out.isError };
   } catch (err) {
-    const text = err instanceof Error ? err.message : String(err);
+    // A stopped call may still have been applied by the core.
+    const text = signal.aborted
+      ? 'Stopped by the user before the result arrived.'
+      : err instanceof Error ? err.message : String(err);
     hooks.onToolDone(id, text, 'error');
     return { content: text, isError: true };
   }
