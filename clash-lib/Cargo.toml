@@ -25,6 +25,8 @@ tproxy = [
 ]
 tun = [
     "dep:tun-rs",
+    "dep:netlink-packet-core",
+    "dep:netlink-packet-route",
     "dep:watfaq-netstack",
     "dep:smoltcp",
 ]
@@ -250,8 +252,8 @@ anyhow = "1"
 sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
 [target.'cfg(target_os="linux")'.dependencies]
 # The versions tun-rs already uses, through route_manager.
-netlink-packet-core = "0.8"
-netlink-packet-route = "0.28"
+netlink-packet-core = { version = "0.8", optional = true }
+netlink-packet-route = { version = "0.28", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 hyperlocal = { version = "0.9", features = ["client"] }

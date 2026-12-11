@@ -29,7 +29,7 @@ const MAIN_TABLE: u32 = 254;
 
 /// Sends `dest` through `via`, in the main table.
 pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> io::Result<()> {
-    PolicyEntry::route(Some(*dest), via.index, MAIN_TABLE).add()
+    PolicyEntry::route(Some(dest.trunc()), via.index, MAIN_TABLE).add()
 }
 
 /// A route or rule of ours, with how `ip` would show it.
@@ -72,7 +72,12 @@ impl PolicyEntry {
             dest.map_or(0, |d| d.prefix_len());
         message.header.table = u8::try_from(table).unwrap_or(0);
         message.header.protocol = RouteProtocol::Boot;
-        message.header.scope = RouteScope::Link;
+        // As `ip` sends them: the kernel ignores an IPv6 route's scope.
+        message.header.scope = if v6 {
+            RouteScope::Universe
+        } else {
+            RouteScope::Link
+        };
         message.header.kind = RouteType::Unicast;
         if let Some(dest) = dest {
             message
@@ -659,9 +664,14 @@ fn setup_replaces_rules_left_by_a_crash() {
     };
     // The same rule from another program (wg-quick) must be left alone.
     ip_rule(&["add", "table", "main", "suppress_prefixlength", "0"]);
+    // And one netlink-packet-route cannot decode must not stop the cleanup.
+    ip_rule(&["add", "tun_id", "7", "table", "100"]);
     crate::defer! {
         let _ = std::process::Command::new("ip")
             .args(["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args(["-4", "rule", "del", "tun_id", "7", "table", "100"])
             .output();
     }
     let before = ip_rule(&["show"]);
