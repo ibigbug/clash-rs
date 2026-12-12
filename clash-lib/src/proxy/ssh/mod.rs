@@ -7,9 +7,14 @@ use erased_serde::Serialize as ErasedSerialize;
 
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
+const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Bounds connect + auth; must stay below SSH_KEEPALIVE_INTERVAL.
+const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod auth;
+mod closable;
 mod connector;
+use closable::{Closable, Closer};
 use connector::Client;
 use russh::{
     ChannelStream, Preferred,
@@ -274,11 +279,12 @@ impl OutboundHandler for Handler {
             // every handshake, so fall back to russh's defaults.
             None => Preferred::DEFAULT.key,
         };
-        // Keepalives keep idle tunnels open and detect a dead server in ~60s;
-        // the inactivity timeout still bounds the handshake.
+        // Keepalives keep idle tunnels open and detect a dead server in ~60s.
+        // russh spins if the keepalive timer fires before authentication, so
+        // the handshake is bounded by SSH_HANDSHAKE_TIMEOUT, which is shorter.
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(60)),
-            keepalive_interval: Some(Duration::from_secs(15)),
+            inactivity_timeout: None,
+            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
             keepalive_max: 3,
             preferred: Preferred {
                 kex,
@@ -303,12 +309,30 @@ impl OutboundHandler for Handler {
         // russh reads each packet's length and body with separate unbuffered
         // reads; buffer them so a 32 KiB packet costs well under one syscall.
         // BufReader passes writes straight through.
-        let stream = tokio::io::BufReader::with_capacity(SSH_READ_BUFFER, stream);
-        let mut session = client::connect_stream(config, stream, sh)
-            .await
-            .map_err(io::Error::other)?;
-
-        auth0(&mut session, &self.opts).await?;
+        let closer = Arc::new(Closer::default());
+        let stream = tokio::io::BufReader::with_capacity(
+            SSH_READ_BUFFER,
+            Closable::new(stream, closer.clone()),
+        );
+        let handshake = async {
+            let mut session = client::connect_stream(config, stream, sh)
+                .await
+                .map_err(io::Error::other)?;
+            auth0(&mut session, &self.opts).await?;
+            Ok::<_, io::Error>(session)
+        };
+        let session =
+            match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
+                Ok(session) => session?,
+                Err(_) => {
+                    // The session task russh already spawned owns the stream.
+                    closer.close();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ssh handshake timed out",
+                    ));
+                }
+            };
 
         let dst = sess.destination.clone();
         let channel = session
