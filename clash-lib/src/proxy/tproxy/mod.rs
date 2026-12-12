@@ -15,16 +15,21 @@ use crate::{
 
 use async_trait::async_trait;
 use etherparse::PacketBuilder;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::net::TcpListener;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use udp::UdpReceiver;
 
 use crate::app::dns::ThreadSafeDNSResolver;
 
 pub struct TproxyInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    sources: Arc<SourceFilter>,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     dns_resolver: Option<ThreadSafeDNSResolver>,
@@ -48,7 +53,7 @@ impl TproxyInbound {
     ) -> Self {
         Self {
             addr,
-            allow_lan,
+            sources: Arc::new(SourceFilter::new(allow_lan)),
             dispatcher,
             fw_mark,
             dns_resolver,
@@ -98,15 +103,10 @@ impl InboundHandlerTrait for TproxyInbound {
                     continue;
                 }
             };
-            // for dualstack socket src_addr may be ipv4 or ipv6;
-            // tcpstream.local_addr() is the proxy destination
-            // listener.local_addr() is [::]:port for dualstack
-            // No simple way to implement allow lan logic
-            // TODO
-            // if !self.allow_lan && !src_addr.ip().is_loopback() {
-            //     warn!("Connection from {} is not allowed localaddr:{}",
-            // src_addr,listener.local_addr()?);     continue;
-            // }
+            if !self.sources.allows(src_addr.ip()) {
+                warn!("Connection from {} is not allowed", src_addr);
+                continue;
+            }
 
             if let Err(e) = apply_tcp_options(&socket) {
                 warn!("tproxy apply_tcp_options failed: {e}");
@@ -171,7 +171,7 @@ impl InboundHandlerTrait for TproxyInbound {
         info!("TPROXY UDP listening at: {}", listener.local_addr);
 
         handle_inbound_datagram(
-            self.allow_lan,
+            self.sources.clone(),
             Arc::new(replies),
             self.fw_mark,
             listener,
@@ -276,7 +276,7 @@ async fn sendto_with_src(
 }
 
 async fn handle_inbound_datagram(
-    _allow_lan: bool,
+    sources: Arc<SourceFilter>,
     reply_sockets: Arc<ReplySockets>,
     fw_mark: Option<SocketMark>,
     mut socket: UdpReceiver,
@@ -310,6 +310,10 @@ async fn handle_inbound_datagram(
         let mut buf = vec![0_u8; 1024 * 64];
         loop {
             let meta = socket.recv_msg(&mut buf).await?;
+            if !sources.allows(meta.addr.ip()) {
+                debug!("dropping UDP packet from {}: not allowed", meta.addr);
+                continue;
+            }
             match meta.orig_dst {
                 Some(orig_dst) => {
                     if orig_dst.ip().is_multicast()
@@ -419,6 +423,85 @@ async fn handle_packet_from_dispatcher(
     ))
 }
 
+/// How often the host's addresses may be listed again when an unknown
+/// source shows up.
+const LOCAL_ADDRS_REFRESH: Duration = Duration::from_secs(5);
+
+/// With allow-lan off, only this host may use the inbound. TPROXY also takes
+/// the host's own traffic (mangle OUTPUT), whose source is one of its
+/// interface addresses rather than loopback, and the socket's local address
+/// is the original destination, so the usual local-address check can't work.
+struct SourceFilter {
+    allow_lan: bool,
+    local: Mutex<LocalAddrs>,
+}
+
+#[derive(Default)]
+struct LocalAddrs {
+    ips: Vec<IpAddr>,
+    listed_at: Option<Instant>,
+}
+
+impl SourceFilter {
+    fn new(allow_lan: bool) -> Self {
+        Self {
+            allow_lan,
+            local: Default::default(),
+        }
+    }
+
+    fn allows(&self, src: IpAddr) -> bool {
+        if self.allow_lan {
+            return true;
+        }
+        let src = src.to_canonical();
+        {
+            let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            if is_allowed_source(false, src, &local.ips) {
+                return true;
+            }
+            if local
+                .listed_at
+                .is_some_and(|t| t.elapsed() < LOCAL_ADDRS_REFRESH)
+            {
+                return false;
+            }
+        }
+        let ips = list_local_ips();
+        let allowed = is_allowed_source(false, src, &ips);
+        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = LocalAddrs {
+            ips,
+            listed_at: Some(Instant::now()),
+        };
+        allowed
+    }
+}
+
+fn list_local_ips() -> Vec<IpAddr> {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    match NetworkInterface::show() {
+        Ok(ifaces) => ifaces
+            .into_iter()
+            .flat_map(|i| i.addr)
+            .map(|addr| match addr {
+                Addr::V4(v4) => IpAddr::V4(v4.ip),
+                Addr::V6(v6) => IpAddr::V6(v6.ip).to_canonical(),
+            })
+            .collect(),
+        Err(e) => {
+            warn!("failed to list local addresses for tproxy allow-lan: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Whether `src` may use the inbound: anyone with allow-lan, otherwise only
+/// loopback and this host's own addresses (`local`, canonical).
+fn is_allowed_source(allow_lan: bool, src: IpAddr, local: &[IpAddr]) -> bool {
+    let src = src.to_canonical();
+    allow_lan || src.is_loopback() || local.contains(&src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -472,5 +555,49 @@ mod tests {
         assert_eq!(&buf[..len], b"reply");
         assert_eq!(peer, "127.0.0.1:32188".parse::<SocketAddr>().unwrap());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::{SourceFilter, is_allowed_source};
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn without_allow_lan_only_this_host_is_allowed() {
+        let local = [ip("192.168.1.10"), ip("2001:db8::10")];
+        for src in [
+            "127.0.0.1",
+            "::1",
+            "192.168.1.10",
+            "::ffff:192.168.1.10",
+            "::ffff:127.0.0.1",
+            "2001:db8::10",
+        ] {
+            assert!(is_allowed_source(false, ip(src), &local), "{src}");
+        }
+        for src in ["192.168.1.20", "::ffff:192.168.1.20", "2001:db8::20"] {
+            assert!(!is_allowed_source(false, ip(src), &local), "{src}");
+        }
+    }
+
+    #[test]
+    fn with_allow_lan_anyone_is_allowed() {
+        assert!(is_allowed_source(true, ip("192.168.1.20"), &[]));
+        assert!(is_allowed_source(true, ip("::ffff:10.0.0.1"), &[]));
+    }
+
+    #[test]
+    fn filter_accepts_loopback_and_rejects_foreign_sources() {
+        let filter = SourceFilter::new(false);
+        assert!(filter.allows(ip("127.0.0.1")));
+        // TEST-NET-3 is never a local address.
+        assert!(!filter.allows(ip("203.0.113.7")));
+        assert!(!filter.allows(ip("203.0.113.8")));
+        assert!(SourceFilter::new(true).allows(ip("203.0.113.7")));
     }
 }
