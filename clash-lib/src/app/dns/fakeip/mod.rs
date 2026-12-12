@@ -14,9 +14,9 @@ pub use mem_store::InMemStore;
 #[async_trait]
 pub trait Store: Sync + Send {
     async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr>;
-    async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String>;
+    async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String>;
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
-    async fn exist(&mut self, ip: net::IpAddr) -> bool;
+    async fn exist(&self, ip: net::IpAddr) -> bool;
     #[allow(dead_code)]
     async fn copy_to(&self, store: &mut Box<dyn Store>);
     async fn flush(&mut self);
@@ -66,6 +66,8 @@ pub struct Pool {
     first: u128,
     last: u128,
     next: u128,
+    /// Set once a scan finds no free lease; new hosts then recycle `next`.
+    full: bool,
     reserved: Vec<net::IpAddr>,
     store: Box<dyn Store>,
 }
@@ -94,6 +96,7 @@ impl Pool {
             first,
             last,
             next: first,
+            full: false,
             reserved: Vec::new(),
             store,
         }
@@ -147,30 +150,34 @@ impl Pool {
     }
 
     pub async fn lookup(&mut self, host: &str) -> net::IpAddr {
+        let host = &crate::app::dns::normalize_domain(host);
         if let Some(ip) = self.store.get_by_host(host).await
             && self.allocatable(ip)
         {
             return ip;
         }
 
-        let start = self.next;
-        loop {
-            let ip = self.take_next();
-            if !self.store.exist(ip).await {
-                self.store.put_by_ip(ip, host).await;
-                return ip;
-            }
-            if self.next == start {
-                // The pool is full. Reuse the oldest address in allocation
-                // order.
+        if !self.full {
+            let start = self.next;
+            loop {
                 let ip = self.take_next();
-                self.store.put_by_ip(ip, host).await;
-                return ip;
+                if !self.store.exist(ip).await {
+                    self.store.put_by_ip(ip, host).await;
+                    return ip;
+                }
+                if self.next == start {
+                    self.full = true;
+                    break;
+                }
             }
         }
+        // The pool is full. Reuse the oldest address in allocation order.
+        let ip = self.take_next();
+        self.store.put_by_ip(ip, host).await;
+        ip
     }
 
-    pub async fn reverse_lookup(&mut self, ip: net::IpAddr) -> Option<String> {
+    pub async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         if self.allocatable(ip) {
             self.store.get_by_ip(ip).await
         } else {
@@ -180,10 +187,11 @@ impl Pool {
 
     pub async fn flush(&mut self) {
         self.next = self.first;
+        self.full = false;
         self.store.flush().await;
     }
 
-    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
+    pub async fn is_fake_ip(&self, ip: net::IpAddr) -> bool {
         if ip.is_multicast()
             || matches!(ip, net::IpAddr::V4(ip) if ip.is_broadcast())
         {
@@ -359,6 +367,102 @@ mod tests {
         let next = pool.lookup("foo.com").await;
         assert_eq!(foo, baz);
         assert_eq!(next, bar);
+    }
+
+    #[tokio::test]
+    async fn lookup_is_case_insensitive() {
+        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
+        let mut pool = Pool::new(ipnet, Box::new(InMemStore::new(10)));
+        let ip = pool.lookup("Example.COM").await;
+        assert_eq!(pool.lookup("example.com.").await, ip);
+        assert_eq!(pool.lookup("EXAMPLE.com").await, ip);
+        assert_eq!(
+            pool.reverse_lookup(ip).await.as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn full_pool_recycles_without_rescanning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        struct Counting(InMemStore, Arc<AtomicUsize>);
+        #[async_trait]
+        impl super::Store for Counting {
+            async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr> {
+                self.0.get_by_host(host).await
+            }
+
+            async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String> {
+                self.0.get_by_ip(ip).await
+            }
+
+            async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str) {
+                self.0.put_by_ip(ip, host).await
+            }
+
+            async fn exist(&self, ip: net::IpAddr) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.exist(ip).await
+            }
+
+            async fn copy_to(&self, _: &mut Box<dyn super::Store>) {}
+
+            async fn flush(&mut self) {
+                self.0.flush().await
+            }
+        }
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ipnet = "192.168.0.0/28".parse::<ipnet::IpNet>().unwrap();
+        let store = Counting(InMemStore::new(64), probes.clone());
+        let mut pool = Pool::new(ipnet, Box::new(store));
+        // 14 leases: .2 through .15.
+        let mut first = Vec::new();
+        for i in 0..14 {
+            first.push(pool.lookup(&format!("{i}.test")).await);
+        }
+        // The first lookup on a full pool scans it once.
+        assert_eq!(pool.lookup("a.test").await, first[0]);
+        let before = probes.load(Ordering::Relaxed);
+        for (i, ip) in first.iter().enumerate().skip(1).take(5) {
+            assert_eq!(pool.lookup(&format!("new{i}.test")).await, *ip);
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), before);
+
+        pool.flush().await;
+        assert_eq!(pool.lookup("after.test").await, first[0]);
+        assert!(probes.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn reverse_lookup_keeps_a_mapping_recent() {
+        // A pool far larger than the store, as with IPv6 ranges.
+        let ipnet = "fd00::/64".parse::<ipnet::IpNet>().unwrap();
+        let mut pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
+        let used = pool.lookup("used.test").await;
+        pool.lookup("a.test").await;
+        pool.lookup("b.test").await;
+        // Connections to the fake IP keep it in use without a new DNS query.
+        assert_eq!(
+            pool.reverse_lookup(used).await.as_deref(),
+            Some("used.test")
+        );
+        pool.lookup("c.test").await;
+        assert_eq!(
+            pool.reverse_lookup(used).await.as_deref(),
+            Some("used.test")
+        );
+    }
+
+    #[test]
+    fn inmem_store_covers_the_pool() {
+        let size = |net: &str| InMemStore::size_for(net.parse().unwrap());
+        assert_eq!(size("198.18.0.1/16"), 65534);
+        assert_eq!(size("192.168.0.0/29"), 6);
+        assert_eq!(size("fd00::/64"), 1 << 18);
     }
 
     #[tokio::test]

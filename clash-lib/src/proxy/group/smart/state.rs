@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::{app::remote_content_manager::TrafficStats, session::Session};
+use crate::{
+    app::remote_content_manager::TrafficStats,
+    common::utils::current_timestamp_secs, session::Session,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -34,6 +37,8 @@ pub struct SmartState {
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
     /// Real-time traffic statistics collector
     traffic_collector: TrafficStatsCollector,
+    /// Unix second of the last [`Self::cleanup_stale_if_due`] run.
+    last_cleanup_secs: Option<u64>,
 }
 
 impl SmartState {
@@ -46,6 +51,7 @@ impl SmartState {
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
             traffic_collector: TrafficStatsCollector::new(),
+            last_cleanup_secs: None,
         }
     }
 
@@ -62,6 +68,7 @@ impl SmartState {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
                 traffic_collector: TrafficStatsCollector::new(),
+                last_cleanup_secs: None,
             }
         } else {
             Self::new() // Use default constructor
@@ -222,6 +229,20 @@ impl SmartState {
         self.traffic_collector.get_stats(&session_id)
     }
 
+    /// [`Self::cleanup_stale`], at most once per whole Unix second. Penalty
+    /// decay counts whole seconds, so a second run within one changes nothing.
+    pub fn cleanup_stale_if_due(&mut self) {
+        self.cleanup_stale_if_due_at(current_timestamp_secs());
+    }
+
+    fn cleanup_stale_if_due_at(&mut self, now: u64) {
+        if self.last_cleanup_secs == Some(now) {
+            return;
+        }
+        self.last_cleanup_secs = Some(now);
+        self.cleanup_stale();
+    }
+
     /// Clean up stale data to prevent memory leaks
     ///
     /// Removes outdated statistics, preferences, and other data
@@ -268,6 +289,46 @@ mod tests {
         let state = SmartState::new();
         assert!(state.penalty.is_empty());
         assert!(state.site_stats.is_empty());
+    }
+
+    #[test]
+    fn cleanup_runs_at_most_once_per_interval() {
+        let mut state = SmartState::new();
+        // A zero penalty is negligible, so a cleanup drops it.
+        state.get_penalty_mut("a");
+        state.cleanup_stale_if_due_at(100);
+        assert!(state.get_penalty("a").is_none());
+
+        state.get_penalty_mut("b");
+        state.cleanup_stale_if_due_at(100);
+        assert!(state.get_penalty("b").is_some());
+
+        state.cleanup_stale_if_due_at(101);
+        assert!(state.get_penalty("b").is_none());
+    }
+
+    /// A pick in a new whole second must decay penalties even if the last
+    /// cleanup was under a second ago, or a following `add_penalty` resets
+    /// the timestamp and the decay is lost.
+    #[test]
+    fn cleanup_decays_after_a_second_boundary() {
+        let mut state = SmartState::new();
+        let now = current_timestamp_secs();
+        state.penalty.insert(
+            "p".into(),
+            serde_json::from_value(
+                serde_json::json!({"value": 10.0, "last_update_secs": now - 1}),
+            )
+            .unwrap(),
+        );
+        // The previous cleanup ran in the previous second, possibly just
+        // before the boundary.
+        state.last_cleanup_secs = Some(now - 1);
+        state.cleanup_stale_if_due();
+        let decayed = state.get_penalty("p").unwrap().value();
+        assert!(decayed < 10.0, "decay skipped: {decayed}");
+        state.get_penalty_mut("p").add_penalty();
+        assert!(state.get_penalty("p").unwrap().value() < 21.0);
     }
 
     #[test]

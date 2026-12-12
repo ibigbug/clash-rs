@@ -1,4 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use portable_atomic::AtomicU64;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -9,9 +14,37 @@ use crate::proxy::AnyOutboundHandler;
 use super::ProxyManager;
 
 struct HealCheckInner {
-    /// When a group last used this provider. `None` until first use.
-    last_touch: Option<Instant>,
     proxies: Vec<AnyOutboundHandler>,
+}
+
+/// When a group last used this provider, lock-free since every connection
+/// through the group touches it.
+struct LastTouch {
+    base: Instant,
+    /// Nanoseconds after `base`, plus one; 0 until first use.
+    offset: AtomicU64,
+}
+
+impl LastTouch {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let nanos =
+            u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+        self.offset.store(nanos + 1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Option<Instant> {
+        match self.offset.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(self.base + Duration::from_nanos(n - 1)),
+        }
+    }
 }
 
 pub struct HealthCheck {
@@ -20,6 +53,7 @@ pub struct HealthCheck {
     lazy: bool,
     proxy_manager: ProxyManager,
     inner: Arc<tokio::sync::RwLock<HealCheckInner>>,
+    last_touch: Arc<LastTouch>,
     /// Stops the background ticker. Cancelled when the `HealthCheck` is
     /// dropped, or when the [`ProxyManager`] is stopped (config reload).
     cancel: CancellationToken,
@@ -58,10 +92,8 @@ impl HealthCheck {
             lazy,
             cancel: proxy_manager.shutdown_token().child_token(),
             proxy_manager,
-            inner: Arc::new(tokio::sync::RwLock::new(HealCheckInner {
-                last_touch: None,
-                proxies,
-            })),
+            inner: Arc::new(tokio::sync::RwLock::new(HealCheckInner { proxies })),
+            last_touch: Arc::new(LastTouch::new()),
         }
     }
 
@@ -79,6 +111,7 @@ impl HealthCheck {
         let interval = Duration::from_secs(self.interval);
         let lazy = self.lazy;
         let inner = self.inner.clone();
+        let last_touch = self.last_touch.clone();
         let proxy_manager = self.proxy_manager.clone();
         let url = self.url.clone();
         let cancel = self.cancel.clone();
@@ -93,8 +126,8 @@ impl HealthCheck {
                 loop {
                     ticker.tick().await;
                     debug!("healthcheck ticking: {}, lazy: {}", url, lazy);
-                    let last_touch = inner.read().await.last_touch;
-                    if should_check(lazy, last_touch, Instant::now(), interval) {
+                    if should_check(lazy, last_touch.get(), Instant::now(), interval)
+                    {
                         let proxies = inner.read().await.proxies.clone();
                         // Other groups testing the same proxies reuse results.
                         proxy_manager
@@ -118,7 +151,7 @@ impl HealthCheck {
 
     /// Mark the provider as in use, so a lazy health check keeps running.
     pub async fn touch(&self) {
-        self.inner.write().await.last_touch = Some(Instant::now());
+        self.last_touch.touch();
     }
 
     /// Run a health check pass.
@@ -212,9 +245,9 @@ mod tests {
     #[tokio::test]
     async fn touch_keeps_lazy_check_running() {
         let hc = hc(true);
-        assert!(hc.inner.read().await.last_touch.is_none());
+        assert!(hc.last_touch.get().is_none());
         hc.touch().await;
-        let touched = hc.inner.read().await.last_touch;
+        let touched = hc.last_touch.get();
         assert!(should_check(true, touched, Instant::now(), INTERVAL));
     }
 

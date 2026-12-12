@@ -23,7 +23,7 @@ impl Store for FileStore {
         self.cache.fake_ip_for(host, self.ipv6).await
     }
 
-    async fn get_by_ip(&mut self, ip: IpAddr) -> Option<String> {
+    async fn get_by_ip(&self, ip: IpAddr) -> Option<String> {
         self.cache.fake_host_for(ip).await
     }
 
@@ -31,7 +31,7 @@ impl Store for FileStore {
         self.cache.set_fake_ip(ip, host).await;
     }
 
-    async fn exist(&mut self, ip: IpAddr) -> bool {
+    async fn exist(&self, ip: IpAddr) -> bool {
         self.cache.fake_host_for(ip).await.is_some()
     }
 

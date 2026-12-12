@@ -88,21 +88,33 @@ impl ThreadSafeCacheFile {
                     let Some(store) = weak_store.upgrade() else {
                         break;
                     };
-                    let r = store.read().await;
-                    let db = r.db.clone();
-                    drop(r);
-
-                    let s = match serde_yaml::to_string(&db) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            error!("failed to serialize cache file: {}", e);
+                    let db = {
+                        let mut w = store.write().await;
+                        if !std::mem::take(&mut w.dirty) {
                             continue;
                         }
+                        w.db.clone()
                     };
+                    drop(store);
 
-                    match tokio::fs::write(&path, s).await {
+                    let p = path.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        let s = serde_yaml::to_string(&db)
+                            .map_err(std::io::Error::other)?;
+                        crate::common::utils::write_atomic(
+                            std::path::Path::new(&p),
+                            s.as_bytes(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    match r {
                         Err(e) => {
                             error!("failed to write cache file: {}", e);
+                            // Retry on the next tick.
+                            if let Some(store) = weak_store.upgrade() {
+                                store.write().await.dirty = true;
+                            }
                         }
                         _ => {
                             trace!("cache file flushed to {}", path);
@@ -113,6 +125,14 @@ impl ThreadSafeCacheFile {
         }
 
         Self(store)
+    }
+
+    /// Write access to the db that marks it for the next flush.
+    async fn db_mut(&self) -> tokio::sync::RwLockMappedWriteGuard<'_, Db> {
+        tokio::sync::RwLockWriteGuard::map(self.0.write().await, |c| {
+            c.dirty = true;
+            &mut c.db
+        })
     }
 
     pub async fn set_selected(&self, group: &str, server: &str) {
@@ -142,18 +162,16 @@ impl ThreadSafeCacheFile {
     }
 
     pub async fn set_ip_to_host(&self, ip: &str, host: &str) {
-        let mut cache = self.0.write().await;
-        cache
-            .db
+        self.db_mut()
+            .await
             .fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok())
             .ip_to_host
             .insert(ip.into(), host.into());
     }
 
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
-        let mut cache = self.0.write().await;
-        cache
-            .db
+        self.db_mut()
+            .await
             .fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok())
             .host_to_ip
             .insert(host.into(), ip.into());
@@ -174,25 +192,21 @@ impl ThreadSafeCacheFile {
     }
 
     pub async fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
-        let mut cache = self.0.write().await;
-        let maps = cache
-            .db
-            .fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok());
+        let mut db = self.db_mut().await;
+        let maps = db.fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok());
         maps.ip_to_host.remove(ip);
         maps.host_to_ip.remove(host);
     }
 
     pub async fn flush_fake_ip(&self) {
-        let mut cache = self.0.write().await;
-        cache.db.fake_ipv4 = FakeIpMappings::default();
-        cache.db.fake_ipv6 = FakeIpMappings::default();
+        let mut db = self.db_mut().await;
+        db.fake_ipv4 = FakeIpMappings::default();
+        db.fake_ipv6 = FakeIpMappings::default();
     }
 
     pub(crate) async fn set_fake_ip(&self, ip: std::net::IpAddr, host: &str) {
-        self.0
-            .write()
+        self.db_mut()
             .await
-            .db
             .fake_ips_mut(ip.is_ipv6())
             .insert(&ip.to_string(), host);
     }
@@ -223,7 +237,7 @@ impl ThreadSafeCacheFile {
     }
 
     pub(crate) async fn flush_fake_ip_family(&self, ipv6: bool) {
-        *self.0.write().await.db.fake_ips_mut(ipv6) = FakeIpMappings::default();
+        *self.db_mut().await.fake_ips_mut(ipv6) = FakeIpMappings::default();
     }
 
     /// Store smart proxy group statistics
@@ -248,30 +262,38 @@ impl ThreadSafeCacheFile {
 
 struct CacheFile {
     db: Db,
+    /// Changed since the last flush.
+    dirty: bool,
 
     store_selected: bool,
 }
 
 impl CacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        let db = match std::fs::read_to_string(path) {
+        // A corrupt file is replaced on the first flush.
+        let (db, dirty) = match std::fs::read_to_string(path) {
             Ok(s) => match serde_yaml::from_str(&s) {
-                Ok(db) => db,
+                Ok(db) => (db, false),
                 Err(e) => {
                     error!(
                         "failed to parse cache file: {}, initializing a new one",
                         e
                     );
-                    Db::default()
+                    (Db::default(), true)
                 }
             },
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
-                Db::default()
+                // e.g. invalid UTF-8; a missing file stays unwritten until used
+                (Db::default(), e.kind() == std::io::ErrorKind::InvalidData)
             }
         };
 
-        Self { db, store_selected }
+        Self {
+            db,
+            dirty,
+            store_selected,
+        }
     }
 
     pub fn store_selected(&self) -> bool {
@@ -279,6 +301,7 @@ impl CacheFile {
     }
 
     pub fn set_selected(&mut self, group: &str, server: &str) {
+        self.dirty = true;
         self.db
             .selected
             .insert(group.to_string(), server.to_string());
@@ -293,6 +316,7 @@ impl CacheFile {
         group_name: &str,
         stats: crate::proxy::group::smart::state::SmartStateData,
     ) {
+        self.dirty = true;
         self.db.smart_stats.insert(group_name.to_string(), stats);
     }
 
@@ -307,6 +331,35 @@ impl CacheFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cache_writer_skips_clean_db_and_replaces_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.yaml");
+        let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true);
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!path.exists(), "unchanged cache must not be written");
+
+        cache.set_selected("group", "server").await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::time::resume();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while ThreadSafeCacheFile::new(path.to_str().unwrap(), true)
+                .get_selected("group")
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fake_ip_cache_reopens_legacy_and_dual_stack_leases() {

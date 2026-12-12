@@ -48,6 +48,20 @@ impl<U, P> Drop for Fetcher<U, P> {
     }
 }
 
+/// Atomically replaces an http provider's cache file off the async runtime.
+async fn save_cache(path: String, content: Vec<u8>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let path = Path::new(&path);
+        if let Some(prefix) = path.parent()
+            && !prefix.as_os_str().is_empty()
+        {
+            fs::create_dir_all(prefix)?;
+        }
+        utils::write_atomic(path, &content)
+    })
+    .await?
+}
+
 impl<T, U, P> Fetcher<U, P>
 where
     T: Send + Sync + 'static,
@@ -147,26 +161,22 @@ where
             }
         };
 
+        let hash = utils::md5(&content)[..16]
+            .try_into()
+            .expect("md5 must be 16 bytes");
+
         if downloaded {
             // Fresh content: record when we got it and skip the immediate
             // refresh meant for a stale cache.
             inner.updated_at = SystemTime::now();
             immediately_update = false;
             if self.vehicle_type() != ProviderVehicleType::File {
-                let p = self.vehicle.path().to_owned();
-                let path = Path::new(p.as_str());
-                if let Some(prefix) = path.parent()
-                    && !prefix.exists()
-                {
-                    fs::create_dir_all(prefix)?;
-                }
-                fs::write(self.vehicle.path(), &content)?;
+                save_cache(self.vehicle.path().to_owned(), content).await?;
             }
         }
 
-        inner.hash = utils::md5(&content)[..16]
-            .try_into()
-            .expect("md5 must be 16 bytes");
+        // Commit only once the cache write succeeded.
+        inner.hash = hash;
         inner.stale = immediately_update;
 
         Ok(items)
@@ -181,8 +191,13 @@ where
             return;
         }
         let stale = self.state.inner.read().await.stale;
-        self.pull_loop(stale, tokio::time::interval(self.ticker_interval))
-            .await;
+        // The first tick is one interval out: `initial` just loaded the
+        // content, and a stale cache is refreshed by `pull_loop` directly.
+        let ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.ticker_interval,
+            self.ticker_interval,
+        );
+        self.pull_loop(stale, ticker).await;
     }
 
     pub async fn update(&self) -> anyhow::Result<(T, bool)> {
@@ -215,23 +230,20 @@ where
             // check). Doing it to a watched `File` vehicle would re-trigger the
             // watcher in an endless read→touch→event loop.
             if vehicle.typ() != ProviderVehicleType::File {
-                fs::set_times(
-                    vehicle.path(),
-                    fs::FileTimes::new().set_accessed(now).set_modified(now),
-                )?;
+                let path = vehicle.path().to_owned();
+                tokio::task::spawn_blocking(move || {
+                    fs::set_times(
+                        path,
+                        fs::FileTimes::new().set_accessed(now).set_modified(now),
+                    )
+                })
+                .await??;
             }
             return Ok((proxies, true));
         }
 
         if vehicle.typ() != ProviderVehicleType::File {
-            let p = vehicle.path().to_owned();
-            let path = Path::new(p.as_str());
-            let prefix = path.parent().unwrap();
-            if !prefix.exists() {
-                fs::create_dir_all(prefix)?;
-            }
-
-            fs::write(vehicle.path(), &content)?;
+            save_cache(vehicle.path().to_owned(), content).await?;
         }
 
         this.hash = hash;
@@ -606,6 +618,82 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(*installed.lock().unwrap(), ["old", "new"]);
+    }
+
+    /// Polling must not download again right after `initial`: once for a
+    /// fresh cache would be wasted, and a stale cache already refreshes
+    /// immediately.
+    #[tokio::test]
+    async fn first_poll_waits_one_interval() {
+        for stale in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache.yaml");
+            std::fs::write(&cache, "old").unwrap();
+            if stale {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&cache)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - Duration::from_secs(3600),
+                    )
+                    .unwrap();
+            }
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut vehicle = MockProviderVehicle::new();
+            vehicle
+                .expect_path()
+                .return_const(cache.to_str().unwrap().to_owned());
+            let r = reads.clone();
+            vehicle.expect_read().returning(move || {
+                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(b"new".to_vec())
+            });
+            vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+            let f = Fetcher::new(
+                "poll".to_string(),
+                Duration::from_secs(1),
+                Arc::new(vehicle),
+                |i: &[u8]| -> anyhow::Result<String> {
+                    Ok(String::from_utf8_lossy(i).into_owned())
+                },
+                None::<fn(String) -> BoxFuture<'static, ()>>,
+            );
+            f.initial().await.unwrap();
+            f.start_polling().await;
+            sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(stale)
+            );
+            sleep(Duration::from_millis(1000)).await;
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(stale) + 1
+            );
+        }
+    }
+
+    /// An http cache is replaced atomically, leaving no temp file behind.
+    #[tokio::test]
+    async fn update_replaces_http_cache_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache.yaml");
+        std::fs::write(&cache, "old").unwrap();
+        let f = Fetcher::new(
+            "atomic".to_string(),
+            Duration::from_secs(60),
+            Arc::new(http_vehicle(&cache, b"new")),
+            |i: &[u8]| -> anyhow::Result<String> {
+                Ok(String::from_utf8_lossy(i).into_owned())
+            },
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+        assert_eq!(f.initial().await.unwrap(), "old");
+        assert!(!f.update().await.unwrap().1);
+        assert_eq!(std::fs::read(&cache).unwrap(), b"new");
+        assert!(f.update().await.unwrap().1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
