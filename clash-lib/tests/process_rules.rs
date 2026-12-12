@@ -23,6 +23,10 @@ async fn process_rules_for_http_connect_and_socks_udp() {
     let mixed = mixed_socket.local_addr().unwrap().port();
     let exe = std::env::current_exe().unwrap();
     let path = exe.to_str().unwrap();
+    // Linux reports the process leader's comm, which can differ from the
+    // executable name under qemu-user and can also be truncated.
+    #[cfg(target_os = "linux")]
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
     let rule = format!("PROCESS-PATH,{path},DIRECT");
     let dir = tempfile::tempdir().unwrap();
     let config = format!(
@@ -89,12 +93,12 @@ rules: [{rule:?}, "MATCH,REJECT"]
                 .unwrap_or_else(|| panic!("missing {network} flow in {json}"));
             assert_eq!(conn["rule"], "ProcessPath");
             assert_eq!(conn["metadata"]["processPath"], path);
-            // Linux may truncate the process name in /proc/<pid>/stat.
             let name = conn["metadata"]["process"].as_str().unwrap();
-            assert!(
-                !name.is_empty()
-                    && exe.file_name().unwrap().to_str().unwrap().starts_with(name)
-            );
+            assert!(!name.is_empty());
+            #[cfg(target_os = "linux")]
+            assert_eq!(name, comm.trim_end_matches('\n'));
+            #[cfg(not(target_os = "linux"))]
+            assert!(exe.file_name().unwrap().to_str().unwrap().starts_with(name));
         }
     })
     .await
