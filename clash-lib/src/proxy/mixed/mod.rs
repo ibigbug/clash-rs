@@ -18,7 +18,7 @@ const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on connections still waiting for their first byte, so silent
 /// connections can't pile up and exhaust file descriptors.
 const MAX_PENDING_SNIFFS: usize = 1024;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub struct MixedInbound {
     addr: SocketAddr,
@@ -30,7 +30,7 @@ pub struct MixedInbound {
 
 impl Drop for MixedInbound {
     fn drop(&mut self) {
-        warn!("MixedPort inbound listener on {} stopped", self.addr);
+        info!("MixedPort inbound listener on {} stopped", self.addr);
     }
 }
 

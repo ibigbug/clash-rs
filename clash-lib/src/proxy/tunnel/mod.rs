@@ -33,7 +33,7 @@ pub struct TunnelInbound {
 
 impl Drop for TunnelInbound {
     fn drop(&mut self) {
-        warn!("Tunnel inbound listener on {} stopped", self.listen);
+        info!("Tunnel inbound listener on {} stopped", self.listen);
     }
 }
 

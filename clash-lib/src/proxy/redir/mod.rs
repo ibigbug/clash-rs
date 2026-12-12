@@ -11,7 +11,7 @@ use crate::{
 use async_trait::async_trait;
 use std::{io, net::SocketAddr, os::fd::AsRawFd, sync::Arc};
 use tokio::net::TcpStream;
-use tracing::{trace, warn};
+use tracing::{info, trace, warn};
 
 pub struct RedirInbound {
     addr: SocketAddr,
@@ -22,7 +22,7 @@ pub struct RedirInbound {
 
 impl Drop for RedirInbound {
     fn drop(&mut self) {
-        warn!("Redir inbound listener on {} stopped", self.addr);
+        info!("Redir inbound listener on {} stopped", self.addr);
     }
 }
 

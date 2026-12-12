@@ -56,7 +56,7 @@ pub struct AnytlsInbound {
 
 impl Drop for AnytlsInbound {
     fn drop(&mut self) {
-        warn!("AnyTLS inbound listener on {} stopped", self.addr);
+        info!("AnyTLS inbound listener on {} stopped", self.addr);
     }
 }
 
