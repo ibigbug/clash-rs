@@ -29,6 +29,27 @@ impl Closer {
     }
 }
 
+/// Closes its [`Closer`] when dropped, unless disarmed.
+pub(super) struct CloseGuard(Option<Arc<Closer>>);
+
+impl CloseGuard {
+    pub(super) fn new(closer: Arc<Closer>) -> Self {
+        Self(Some(closer))
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        if let Some(closer) = self.0.take() {
+            closer.close();
+        }
+    }
+}
+
 /// A stream whose reads and writes fail once its [`Closer`] is closed, waking
 /// a pending reader. russh spawns the session task, which owns the stream,
 /// before the handshake finishes; this lets a handshake timeout end it.
@@ -133,6 +154,37 @@ mod tests {
             .unwrap();
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(s.write_all(b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropped_guard_closes_a_pending_read_unless_disarmed() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let closer = Arc::new(Closer::default());
+        let mut s = Closable::new(stream, closer.clone());
+        let guard = CloseGuard::new(closer);
+        // Stands for the setup future: dropping it drops the guard.
+        let setup = async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        };
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 8];
+            s.read(&mut buf).await
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(20), setup).await;
+        let res = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let closer = Arc::new(Closer::default());
+        let mut s = Closable::new(stream, closer.clone());
+        CloseGuard::new(closer).disarm();
+        peer.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).await.unwrap();
     }
 
     #[tokio::test]
