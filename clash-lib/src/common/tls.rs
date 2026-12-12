@@ -172,8 +172,8 @@ pub struct DefaultTlsVerifier {
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
         let fingerprint = fingerprint
-            .map(|x| x.trim().replace(':', "").to_ascii_lowercase())
-            .filter(|x| !x.is_empty());
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
         Self {
             // A pin is worthless unless the server proves it has the key.
             skip: skip && fingerprint.is_none(),
@@ -406,7 +406,8 @@ mod tests {
             handshake(key.clone(), &pin, skip).unwrap();
             assert!(handshake(other_key.clone(), &pin, skip).is_err());
         }
-        // An empty fingerprint is no pin.
+        // A malformed pin never matches; an empty one is no pin.
+        assert!(handshake(key.clone(), ":", true).is_err());
         handshake(key.clone(), "", true).unwrap();
         assert!(handshake(key, "", false).is_err());
     }

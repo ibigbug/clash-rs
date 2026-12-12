@@ -284,15 +284,23 @@ async fn update_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
+    let (router, dns_resolver) = {
+        let components = state.components.read().unwrap();
+        (components.router.clone(), components.dns_resolver.clone())
+    };
+    match router.get_rule_providers().get(&provider_name) {
         Some(p) => match p.update().await {
-            Ok(_) => (
-                StatusCode::ACCEPTED,
-                axum::response::Json(
-                    json!({"message": "rule provider update started"}),
-                ),
-            )
-                .into_response(),
+            Ok(_) => {
+                // This may be the first load, if the one at startup failed.
+                dns_resolver.rule_set_loaded(&provider_name).await;
+                (
+                    StatusCode::ACCEPTED,
+                    axum::response::Json(
+                        json!({"message": "rule provider update started"}),
+                    ),
+                )
+                    .into_response()
+            }
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("update rule provider {provider_name} failed: {err}"),
@@ -358,13 +366,14 @@ async fn match_rule_provider(
         }
     };
 
-    let sess = Session {
+    let mut sess = Session {
         network: Network::Tcp,
         typ: Type::Http,
         source: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         destination,
         ..Default::default()
     };
+    router.populate_geo(&mut sess);
 
     axum::response::Json(MatchResponse {
         matched: p.search(&sess),

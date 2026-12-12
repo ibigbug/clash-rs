@@ -135,20 +135,17 @@ impl Router {
             {
                 resolve_attempted = true;
                 if let Ok(Some(ip)) = self.dns_resolver.resolve(domain, false).await
+                    && sess.resolved_ip.replace(ip).is_some_and(|old| old != ip)
                 {
-                    sess.resolved_ip = Some(ip);
+                    // These describe the previous address.
+                    sess.country = None;
+                    sess.asn = None;
+                    sess.asn_number = None;
                 }
             }
 
             // Lookup geo information with guard clause
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-                Self::populate_geo_for_ip(
-                    ip,
-                    &self.country_mmdb,
-                    &self.asn_mmdb,
-                    sess,
-                );
-            }
+            self.populate_geo(sess);
 
             if !process_attempted && r.matcher.should_find_process() {
                 process_attempted = true;
@@ -167,6 +164,13 @@ impl Router {
         }
 
         (MATCH, None)
+    }
+
+    /// Attach the country and ASN of the session's IP, if it has one.
+    pub(crate) fn populate_geo(&self, sess: &mut Session) {
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
+            Self::populate_geo_for_ip(ip, &self.country_mmdb, &self.asn_mmdb, sess);
+        }
     }
 
     /// Look up country code and ASN for an IP address.
@@ -631,7 +635,12 @@ mod tests {
         };
         use std::collections::HashMap;
 
-        async fn route(rule: &str, host: &str, has_mmdb: bool) -> String {
+        async fn route_from(
+            resolved_ip: Option<std::net::IpAddr>,
+            rule: &str,
+            host: &str,
+            has_mmdb: bool,
+        ) -> String {
             let mut resolver = MockClashResolver::new();
             resolver
                 .expect_resolve()
@@ -646,7 +655,11 @@ mod tests {
                 })
             });
             let router = super::Router::new(
-                vec![rule.parse().unwrap(), "MATCH,DIRECT".parse().unwrap()],
+                vec![
+                    "DOMAIN,other.test,OTHER".parse().unwrap(),
+                    rule.parse().unwrap(),
+                    "MATCH,DIRECT".parse().unwrap(),
+                ],
                 HashMap::new(),
                 Arc::new(resolver),
                 None,
@@ -657,12 +670,19 @@ mod tests {
             .await;
             let mut sess = Session {
                 destination: SocksAddr::try_from((host.to_owned(), 443)).unwrap(),
+                resolved_ip,
                 ..Default::default()
             };
             router.match_route(&mut sess).await.0.to_owned()
         }
+        async fn route(rule: &str, host: &str, has_mmdb: bool) -> String {
+            route_from(None, rule, host, has_mmdb).await
+        }
 
         let rule = "IP-ASN,62041,PROXY";
+        // The ASN follows the address when the domain resolves to another one.
+        let packet_ip = "192.0.2.2".parse().ok();
+        assert_eq!(route_from(packet_ip, rule, "a.test", true).await, "PROXY");
         assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
         assert_eq!(route(rule, "192.0.2.2", true).await, "DIRECT");
         assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
