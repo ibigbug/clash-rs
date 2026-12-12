@@ -12,7 +12,7 @@ use hyper::{Method, Request, Response, Uri, body::Incoming, server::conn::http1}
 
 use hyper_util::{
     client::legacy::Client,
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 
 type HttpClient = Client<Connector, Incoming>;
@@ -156,7 +156,9 @@ pub async fn handle(
         .http1_preserve_header_case(true)
         .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
+    // The timer enables hyper's default 30s header_read_timeout.
     let result = http1::Builder::new()
+        .timer(TokioTimer::new())
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(

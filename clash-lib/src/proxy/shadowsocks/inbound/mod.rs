@@ -23,8 +23,11 @@ use shadowsocks::{
     context::Context,
     relay::{Address, tcprelay::proxy_stream::server::ProxyServerStream},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tracing::{debug, info, warn};
+
+// Lenient: some clients send the header only with the first payload.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Shadowsocks-encrypted server stream, not a raw socket: inherits the `None`
 // capability default.
@@ -149,6 +152,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                         Ok(s) => s,
                         Err(e) => {
                             warn!("Failed to accept Shadowsocks TCP connection: {}", e);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         }
                     };
@@ -185,7 +189,10 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                                 mgr.clone(),
                             );
 
-                        let Ok(target) = socket.handshake().await else {
+                        let Ok(Ok(target)) =
+                            tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.handshake())
+                                .await
+                        else {
                             warn!("Failed to perform Shadowsocks handshake");
                             return;
                         };
