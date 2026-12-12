@@ -7,10 +7,13 @@ use std::{
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio::net::UdpSocket;
 use tokio_util::udp::UdpFramed;
-use tracing::{error, trace};
+use tracing::{debug, trace};
 
 use crate::{
-    proxy::{AnyStream, datagram::UdpPacket, socks::inbound::Socks5UDPCodec},
+    proxy::{
+        AnyStream, datagram::UdpPacket, socks::inbound::Socks5UDPCodec,
+        utils::ToCanonical,
+    },
     session::SocksAddr,
 };
 
@@ -97,27 +100,58 @@ impl Stream for Socks5Datagram {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
-        pin.inner.poll_next_unpin(cx).map(|opt| {
-            opt.map(|res| match res {
-                Ok(((src, data), dst)) => {
+        loop {
+            match std::task::ready!(pin.inner.poll_next_unpin(cx)) {
+                None => return Poll::Ready(None),
+                Some(Ok(((src, data), dst))) => {
+                    if dst.to_canonical() != pin.remote.to_canonical() {
+                        trace!("dropping UDP packet from {dst}: not the relay");
+                        continue;
+                    }
                     trace!("received UDP packet from {} to {}", src, dst,);
-                    UdpPacket {
+                    return Poll::Ready(Some(UdpPacket {
                         src_addr: src,
                         dst_addr: SocksAddr::Ip(dst),
-                        data: data.into(),
+                        data,
                         inbound_user: None,
-                    }
+                    }));
                 }
-                Err(_) => {
-                    error!("failed to decode UDP packet from remote");
-                    UdpPacket {
-                        src_addr: SocksAddr::any_ipv4(),
-                        dst_addr: SocksAddr::any_ipv4(),
-                        data: Vec::new(),
-                        inbound_user: None,
-                    }
+                Some(Err(e)) => {
+                    debug!("dropping malformed UDP packet from relay: {e}");
                 }
-            })
-        })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn skips_bad_and_non_relay_packets() {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local.local_addr().unwrap();
+
+        let mut d = Socks5Datagram::new(
+            Box::new(tokio::io::duplex(1).0),
+            relay.local_addr().unwrap(),
+            local,
+        );
+
+        let good = [0u8, 0, 0, 0x01, 1, 2, 3, 4, 0, 53, b'o', b'k'];
+        other.send_to(&good, local_addr).await.unwrap();
+        relay.send_to(&[0, 0, 1], local_addr).await.unwrap();
+        relay.send_to(&good, local_addr).await.unwrap();
+
+        let pkt = tokio::time::timeout(Duration::from_secs(5), d.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.data, b"ok");
+        assert_eq!(pkt.src_addr, SocksAddr::Ip("1.2.3.4:53".parse().unwrap()));
     }
 }

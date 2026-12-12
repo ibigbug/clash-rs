@@ -186,11 +186,17 @@ pub async fn handle_tcp(
                 ..Default::default()
             };
 
+            // RFC 1928: accept datagrams only from the client's IP, and from
+            // the port it announced unless that is 0.
+            let client_ip = s.peer_addr()?.ip();
+            let client_port = Some(dst.port()).filter(|p| *p != 0);
+            let udp = InboundUdp::new(framed, client_ip, client_port);
+
             let dispatcher_cloned = dispatcher.clone();
 
             tokio::spawn(async move {
                 let handle = dispatcher_cloned
-                    .dispatch_datagram(sess, Box::new(InboundUdp::new(framed)))
+                    .dispatch_datagram(sess, Box::new(udp))
                     .await;
                 close_listener.await.ok();
                 handle.send(0).ok();
