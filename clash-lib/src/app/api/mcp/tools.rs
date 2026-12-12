@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     RuntimeComponents,
-    app::dispatcher::DialFailure,
+    app::{api::handlers::flows::build_flow_records, dispatcher::DialFailure},
     config::{
         def::RunMode,
         internal::{facts::ConfigFacts, rule::composite_leaves},
@@ -65,13 +65,16 @@ fn mcp_connection(mut conn: Value) -> Value {
         meta.remove("processPath");
     }
     // The matching rule can repeat the executable name or path.
-    if is_process_rule(
-        conn["rule"].as_str().unwrap_or_default(),
-        conn["rulePayload"].as_str().unwrap_or_default(),
-    ) {
-        conn["rulePayload"] = json!("");
-    }
+    redact_rule(&mut conn, "rule", "rulePayload");
     conn
+}
+
+fn redact_rule(row: &mut Value, kind: &str, payload: &str) {
+    if let (Some(ty), Some(value)) = (row[kind].as_str(), row[payload].as_str())
+        && is_process_rule(ty, value)
+    {
+        row[payload] = json!("");
+    }
 }
 
 fn is_process_rule(kind: &str, payload: &str) -> bool {
@@ -525,6 +528,7 @@ impl ClashMcp {
             .take(limit)
             .map(|(i, r)| {
                 let mut v = to_json(&r.as_map()).unwrap_or_default();
+                redact_rule(&mut v, "type", "payload");
                 v["index"] = i.into();
                 v
             })
@@ -573,7 +577,11 @@ impl ClashMcp {
             RunMode::Rule => {
                 let (t, r) = c.router.match_route(&mut sess).await;
                 let rule = match r {
-                    Some(r) => to_json(&r.as_map())?,
+                    Some(r) => {
+                        let mut rule = to_json(&r.as_map())?;
+                        redact_rule(&mut rule, "type", "payload");
+                        rule
+                    }
                     None => Value::Null,
                 };
                 (t.to_owned(), rule)
@@ -1001,12 +1009,18 @@ impl ClashMcp {
         &self,
         Parameters(a): Parameters<FlowsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let uri = format!(
-            "/flows?top={}&include_closed={}",
-            a.top.unwrap_or(20),
-            a.include_closed.unwrap_or(true)
-        );
-        self.call_api(http::Method::GET, &uri, None).await
+        let mut flows = build_flow_records(
+            &self.comps().statistics_manager,
+            a.top.unwrap_or(20).clamp(1, 500),
+            a.include_closed.unwrap_or(true),
+        )
+        .await;
+        for flow in &mut flows {
+            if is_process_rule(&flow.rule, &flow.rule_payload) {
+                flow.rule_payload.clear();
+            }
+        }
+        ok(to_json(&flows)?)
     }
 
     #[tool(
@@ -1062,7 +1076,12 @@ impl ClashMcp {
             .collect();
         let total = failures.len();
         let skip = total.saturating_sub(a.limit.unwrap_or(50));
-        let recent: Vec<_> = failures.drain(skip..).rev().collect();
+        let mut recent: Vec<_> = failures.drain(skip..).rev().collect();
+        for failure in &mut recent {
+            if is_process_rule(&failure.rule, &failure.rule_payload) {
+                failure.rule_payload.clear();
+            }
+        }
         ok(json!({ "total": total, "failures": to_json(&recent)? }))
     }
 
@@ -1157,7 +1176,11 @@ impl ClashMcp {
                 "failures": cl.count,
                 "signals": to_json(&cl.signals)?,
                 "currentOutbound": cl.outbound,
-                "matchedRule": format!("{},{}", cl.rule, cl.rule_payload),
+                "matchedRule": if is_process_rule(&cl.rule, &cl.rule_payload) {
+                    format!("{},", cl.rule)
+                } else {
+                    format!("{},{}", cl.rule, cl.rule_payload)
+                },
                 "insertBeforeIndex": rule_index(&cl.rule, &cl.rule_payload),
                 "suggestedRule": suggested.as_deref().map(|t| suggest::rule_line(&cl, t)),
                 "reason": reason,
@@ -1449,6 +1472,17 @@ impl ServerHandler for ClashMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_rule_views_hide_process_conditions_only() {
+        let mut rule =
+            json!({"type": "ProcessPath", "payload": "/home/alice/bin/client"});
+        redact_rule(&mut rule, "type", "payload");
+        assert_eq!(rule, json!({"type": "ProcessPath", "payload": ""}));
+        let mut domain = json!({"type": "Domain", "payload": "example.org"});
+        redact_rule(&mut domain, "type", "payload");
+        assert_eq!(domain["payload"], "example.org");
+    }
 
     #[test]
     fn composite_redaction_uses_leaf_types_only() {
