@@ -48,7 +48,17 @@ enum Socket {
 }
 
 enum Transfer {
-    Udp(SocketHandle, UdpPacket, bool),
+    /// Handle, generation, packet, still open.
+    Udp(SocketHandle, u64, UdpPacket, bool),
+}
+
+/// Device-side state of a UDP socket. smoltcp reuses handles, so transfers
+/// carry the generation of the socket they were sent for.
+struct UdpLocal {
+    generation: u64,
+    queue: VecDeque<(UdpPacket, bool)>,
+    forwarder: tokio::task::AbortHandle,
+    closed_by_local: bool,
 }
 
 enum SenderType {
@@ -282,6 +292,188 @@ enum NextPoll {
 const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
 
+async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> UdpPair {
+    let socket = DeviceManager::new_client_datagram();
+    let read_pair = tokio::sync::mpsc::channel(1024);
+    let write_pair = tokio::sync::mpsc::channel(1024);
+
+    // Refused once the tunnel is closed: the pair is then closed too.
+    let _ = socket_notifier
+        .send(Socket::Udp(socket, read_pair.0, write_pair.1))
+        .await;
+    UdpPair::new(write_pair.0, read_pair.1)
+}
+
+/// Hands a received datagram to the reader. Drops it if the reader is behind;
+/// returns false once the reader is gone.
+fn deliver_udp(sender: &Sender<UdpPacket>, pkt: UdpPacket) -> bool {
+    match sender.try_send(pkt) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            debug!("wireguard: udp reader is behind, dropping packet");
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Resolves UDP destinations outside the poll loop: a lookup over the tunnel
+/// needs that loop to run.
+#[derive(Clone)]
+struct UdpDns {
+    addr_v6: Option<Ipv6Addr>,
+    resolver: ThreadSafeDNSResolver,
+    dns_servers: Vec<SocketAddr>,
+    socket_notifier: Sender<Socket>,
+}
+
+impl UdpDns {
+    async fn new_udp_socket(&self) -> UdpPair {
+        new_udp_socket(&self.socket_notifier).await
+    }
+
+    async fn resolve(&self, domain: &str) -> Option<IpAddr> {
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Some(ip);
+        }
+        let dns_server = self.dns_servers.choose(&mut rand::rng());
+        if let Some(dns_server) = dns_server {
+            let ip = self.look_up_dns(domain, *dns_server).await;
+            if let Some(ip) = ip {
+                debug!("host {} resolved to {} on wg stack", domain, ip);
+            }
+            ip
+        } else {
+            match self.resolver.resolve(domain, false).await {
+                Ok(Some(ip)) => {
+                    debug!("host {} resolved to {} on local", domain, ip);
+                    Some(ip)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    async fn look_up_dns(&self, host: &str, server: SocketAddr) -> Option<IpAddr> {
+        debug!("looking up {} on {}", host, server);
+
+        async fn query(
+            rtype: hickory_proto::rr::RecordType,
+            host: &str,
+            server: SocketAddr,
+            mut socket: UdpPair,
+        ) -> Option<IpAddr> {
+            let mut host = host.to_string();
+            'outer: loop {
+                let mut msg = hickory_proto::op::Message::query();
+
+                // `host` comes from the session destination (and from CNAME
+                // targets below), so an invalid name must fail the lookup
+                // rather than abort the process.
+                let name = hickory_proto::rr::Name::from_str_relaxed(&host)
+                    .ok()?
+                    .append_domain(&hickory_proto::rr::Name::root())
+                    .ok()?;
+                msg.add_query({
+                    let mut q = hickory_proto::op::Query::new();
+                    q.set_name(name);
+                    q.set_query_type(rtype);
+                    q
+                });
+
+                msg.metadata.recursion_desired = true;
+                msg.metadata.id = rand::random();
+                let id = msg.metadata.id;
+
+                let pkt = UdpPacket::new(
+                    msg.to_vec().ok()?,
+                    SocksAddr::any_ipv4(),
+                    server.into(),
+                );
+
+                socket.feed(pkt).await.ok()?;
+                socket.flush().await.ok()?;
+                trace!("sent dns query: {:?}", msg);
+
+                // Only the queried server's answer to this query counts.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let msg = loop {
+                    let pkt = match tokio::time::timeout_at(deadline, socket.next())
+                        .await
+                    {
+                        Ok(Some(pkt)) => pkt,
+                        _ => {
+                            warn!("wg dns query timed out with server {server}");
+                            return None;
+                        }
+                    };
+                    if pkt.src_addr != SocksAddr::Ip(server) {
+                        continue;
+                    }
+                    match hickory_proto::op::Message::from_vec(&pkt.data) {
+                        Ok(msg) if msg.metadata.id == id => break msg,
+                        _ => continue,
+                    }
+                };
+                trace!("got dns response: {:?}", msg);
+                for ans in msg.answers.iter() {
+                    if ans.record_type() == rtype {
+                        match (rtype, &ans.data) {
+                            (_, hickory_proto::rr::RData::CNAME(cname)) => {
+                                debug!(
+                                    "{} resolved to CNAME {}, asking recursively",
+                                    host, cname.0
+                                );
+                                host = cname.0.to_ascii();
+                                continue 'outer;
+                            }
+                            (
+                                hickory_proto::rr::RecordType::A,
+                                hickory_proto::rr::RData::A(addr),
+                            ) => {
+                                return Some(std::net::IpAddr::V4(addr.0));
+                            }
+                            (
+                                hickory_proto::rr::RecordType::AAAA,
+                                hickory_proto::rr::RData::AAAA(addr),
+                            ) => {
+                                return Some(std::net::IpAddr::V6(addr.0));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+
+        let socket = self.new_udp_socket().await;
+        let v4_query = query(hickory_proto::rr::RecordType::A, host, server, socket);
+        if self.addr_v6.is_some() {
+            let socket = self.new_udp_socket().await;
+            let v6_query =
+                query(hickory_proto::rr::RecordType::AAAA, host, server, socket);
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                futures::future::join(v4_query, v6_query),
+            )
+            .await
+            {
+                Ok((_, Some(v6))) => Some(v6),
+                Ok((v4, _)) => v4,
+                _ => {
+                    warn!("wg dns query timed out with server {server}");
+                    None
+                }
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), v4_query)
+                .await
+                .ok()?
+        }
+    }
+}
+
 pub struct DeviceManager {
     addr: Ipv4Addr,
     addr_v6: Option<Ipv6Addr>,
@@ -362,16 +554,7 @@ impl DeviceManager {
     }
 
     pub async fn new_udp_socket(&self) -> UdpPair {
-        let socket = Self::new_client_datagram();
-        let read_pair = tokio::sync::mpsc::channel(1024);
-        let write_pair = tokio::sync::mpsc::channel(1024);
-
-        // Refused once the tunnel is closed: the pair is then closed too.
-        let _ = self
-            .socket_notifier
-            .send(Socket::Udp(socket, read_pair.0, write_pair.1))
-            .await;
-        UdpPair::new(write_pair.0, read_pair.1)
+        new_udp_socket(&self.socket_notifier).await
     }
 
     /// Ends every socket and refuses new ones. For a tunnel that was replaced
@@ -389,113 +572,15 @@ impl DeviceManager {
         host: &str,
         server: SocketAddr,
     ) -> Option<IpAddr> {
-        debug!("looking up {} on {}", host, server);
+        self.udp_dns().look_up_dns(host, server).await
+    }
 
-        async fn query(
-            rtype: hickory_proto::rr::RecordType,
-            host: &str,
-            server: SocketAddr,
-            mut socket: UdpPair,
-        ) -> Option<IpAddr> {
-            let mut host = host.to_string();
-            'outer: loop {
-                let mut msg = hickory_proto::op::Message::query();
-
-                // `host` comes from the session destination (and from CNAME
-                // targets below), so an invalid name must fail the lookup
-                // rather than abort the process.
-                let name = hickory_proto::rr::Name::from_str_relaxed(&host)
-                    .ok()?
-                    .append_domain(&hickory_proto::rr::Name::root())
-                    .ok()?;
-                msg.add_query({
-                    let mut q = hickory_proto::op::Query::new();
-                    q.set_name(name);
-                    q.set_query_type(rtype);
-                    q
-                });
-
-                msg.metadata.recursion_desired = true;
-
-                let pkt = UdpPacket::new(
-                    msg.to_vec().ok()?,
-                    SocksAddr::any_ipv4(),
-                    server.into(),
-                );
-
-                socket.feed(pkt).await.ok()?;
-                socket.flush().await.ok()?;
-                trace!("sent dns query: {:?}", msg);
-
-                let pkt = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    socket.next(),
-                )
-                .await
-                {
-                    Ok(Some(pkt)) => pkt,
-                    _ => {
-                        warn!("wg dns query timed out with server {server}");
-                        return None;
-                    }
-                };
-
-                let msg = hickory_proto::op::Message::from_vec(&pkt.data).ok()?;
-                trace!("got dns response: {:?}", msg);
-                for ans in msg.answers.iter() {
-                    if ans.record_type() == rtype {
-                        match (rtype, &ans.data) {
-                            (_, hickory_proto::rr::RData::CNAME(cname)) => {
-                                debug!(
-                                    "{} resolved to CNAME {}, asking recursively",
-                                    host, cname.0
-                                );
-                                host = cname.0.to_ascii();
-                                continue 'outer;
-                            }
-                            (
-                                hickory_proto::rr::RecordType::A,
-                                hickory_proto::rr::RData::A(addr),
-                            ) => {
-                                return Some(std::net::IpAddr::V4(addr.0));
-                            }
-                            (
-                                hickory_proto::rr::RecordType::AAAA,
-                                hickory_proto::rr::RData::AAAA(addr),
-                            ) => {
-                                return Some(std::net::IpAddr::V6(addr.0));
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                return None;
-            }
-        }
-
-        let socket = self.new_udp_socket().await;
-        let v4_query = query(hickory_proto::rr::RecordType::A, host, server, socket);
-        if self.addr_v6.is_some() {
-            let socket = self.new_udp_socket().await;
-            let v6_query =
-                query(hickory_proto::rr::RecordType::AAAA, host, server, socket);
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                futures::future::join(v4_query, v6_query),
-            )
-            .await
-            {
-                Ok((_, Some(v6))) => Some(v6),
-                Ok((v4, _)) => v4,
-                _ => {
-                    warn!("wg dns query timed out with server {server}");
-                    None
-                }
-            }
-        } else {
-            tokio::time::timeout(Duration::from_secs(5), v4_query)
-                .await
-                .ok()?
+    fn udp_dns(&self) -> UdpDns {
+        UdpDns {
+            addr_v6: self.addr_v6,
+            resolver: self.resolver.clone(),
+            dns_servers: self.dns_servers.clone(),
+            socket_notifier: self.socket_notifier.clone(),
         }
     }
 
@@ -514,8 +599,8 @@ impl DeviceManager {
 
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
-        let mut udp_queue: HashMap<SocketHandle, VecDeque<(UdpPacket, bool)>> =
-            HashMap::new();
+        let mut udp_queue: HashMap<SocketHandle, UdpLocal> = HashMap::new();
+        let mut next_generation: u64 = 0;
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
         // when it closes, so the port must be remembered here to be released.
         let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
@@ -573,18 +658,33 @@ impl DeviceManager {
                             let handle = sockets.add(socket);
 
                             let device_sender = device_sender.clone();
-                            tokio::spawn(async move {
+                            let dns = self.udp_dns();
+                            let generation = next_generation;
+                            next_generation += 1;
+                            let forwarder = tokio::spawn(async move {
                                 loop {
-                                    let data = match receiver.recv().await {
+                                    let mut data = match receiver.recv().await {
                                         Some(data) => data,
                                         None => {
                                             break;
                                         }
                                     };
+                                    if let SocksAddr::Domain(domain, port) = &data.dst_addr {
+                                        // Ends with the poller, e.g. when the tunnel is replaced.
+                                        let resolved = tokio::select! {
+                                            ip = dns.resolve(domain) => ip,
+                                            _ = device_sender.closed() => return,
+                                        };
+                                        let Some(ip) = resolved else {
+                                            warn!("failed to resolve domain on wireguard: {}", domain);
+                                            continue;
+                                        };
+                                        data.dst_addr = SocksAddr::Ip(SocketAddr::new(ip, *port));
+                                    }
 
                                     // Fails once the tunnel stopped.
                                     if device_sender
-                                        .send(Transfer::Udp(handle, data, true))
+                                        .send(Transfer::Udp(handle, generation, data, true))
                                         .await
                                         .is_err()
                                     {
@@ -594,12 +694,17 @@ impl DeviceManager {
 
                                 trace!("socket {} closed, sending close signal", handle);
                                 let _ = device_sender
-                                    .send(Transfer::Udp(handle, UdpPacket::default() , false))
+                                    .send(Transfer::Udp(handle, generation, UdpPacket::default(), false))
                                     .await;
                             });
 
                             socket_pairs.insert(handle, SenderType::Udp(sender));
-                            udp_queue.insert(handle, VecDeque::new());
+                            udp_queue.insert(handle, UdpLocal {
+                                generation,
+                                queue: VecDeque::new(),
+                                forwarder: forwarder.abort_handle(),
+                                closed_by_local: false,
+                            });
                         }
                     };
 
@@ -618,9 +723,11 @@ impl DeviceManager {
 
                 Some(transfer) = device_receiver.recv() => {
                     match transfer {
-                        Transfer::Udp(handle, data, active) => {
-                            if let Some(queue) = udp_queue.get_mut(&handle) {
-                                queue.push_back((data, active));
+                        Transfer::Udp(handle, generation, data, active) => {
+                            if let Some(local) = udp_queue.get_mut(&handle)
+                                && local.generation == generation
+                            {
+                                local.queue.push_back((data, active));
                                 next_poll = NextPoll::Now;
                             }
                         }
@@ -663,14 +770,14 @@ impl DeviceManager {
                                 // Drain it all: nothing re-polls an idle device.
                                 while socket.can_recv() {
                                     match socket.recv() {
-                                        Ok((data, md)) if !data.is_empty() => match sender.try_send(UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4())) {
-                                            Ok(_) => {}
-                                            Err(_) => {
+                                        Ok((data, md)) if !data.is_empty() => {
+                                            let pkt = UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4());
+                                            if !deliver_udp(sender, pkt) {
                                                 trace!("socket {} closed from remote(?), aboring connection", handle);
                                                 socket.close();
                                                 break;
                                             }
-                                        },
+                                        }
                                         Ok(_) => {}
                                         Err(udp::RecvError::Exhausted) => {
                                             trace!("no more data");
@@ -685,44 +792,23 @@ impl DeviceManager {
                                     continue;
                                 }
 
-                                if let Some(queue) = udp_queue.get_mut(handle) {
+                                if let Some(local) = udp_queue.get_mut(handle) {
                                     while socket.can_send() {
-                                        let data = queue.pop_front();
+                                        let data = local.queue.pop_front();
                                         if let Some((pkt, active)) = data {
                                             if !active {
                                                 trace!("socket {} closed from local(?), aboring socket", handle);
+                                                // close() is a no-op on an unbound socket.
+                                                local.closed_by_local = true;
                                                 socket.close();
                                                 break;
                                             } else {
                                                 let ip = match &pkt.dst_addr {
                                                     SocksAddr::Ip(addr) => addr.ip(),
+                                                    // Resolved by the socket's forwarding task.
                                                     SocksAddr::Domain(domain, _) => {
-                                                        if let Ok(ip) = domain.parse::<IpAddr>() {
-                                                            ip
-                                                        } else {
-                                                            let dns_server = self.dns_servers.choose(&mut rand::rng());
-                                                            if let Some(dns_server) = dns_server {
-                                                                let ip = self.look_up_dns(domain, *dns_server).await;
-                                                                if let Some(ip) = ip {
-                                                                    debug!("host {} resolved to {} on wg stack", domain, ip);
-                                                                    ip
-                                                                } else {
-                                                                    warn!("failed to resolve domain on wireguard: {}", domain);
-                                                                    continue;
-                                                                }
-                                                            } else {
-                                                                match self.resolver.resolve(domain, false).await {
-                                                                    Ok(Some(ip)) => {
-                                                                        debug!("host {} resolved to {} on local", domain, ip);
-                                                                        ip
-                                                                    }
-                                                                    _ => {
-                                                                        warn!("failed to resolve domain on wireguard: {}", domain);
-                                                                        continue;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
+                                                        warn!("wireguard: dropping udp packet to unresolved {}", domain);
+                                                        continue;
                                                     }
                                                 };
 
@@ -798,7 +884,11 @@ impl DeviceManager {
                                 let socket = sockets.get::<udp::Socket>(*handle);
                                 // A new socket is bound by its first packet.
                                 let unbound = !bound_ports.contains_key(handle);
-                                if socket.is_open() || (unbound && !sender.is_closed()) {
+                                let closed_by_local =
+                                    udp_queue.get(handle).is_some_and(|l| l.closed_by_local);
+                                if socket.is_open()
+                                    || (unbound && !sender.is_closed() && !closed_by_local)
+                                {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -808,7 +898,9 @@ impl DeviceManager {
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
                                     sockets.remove(*handle);
 
-                                    udp_queue.remove(handle);
+                                    if let Some(local) = udp_queue.remove(handle) {
+                                        local.forwarder.abort();
+                                    }
                                     false
                                 }
                             }
@@ -1371,7 +1463,61 @@ mod tests {
         }
     }
 
-    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1.
+    enum DnsReply {
+        NotDns,
+        Silent,
+        Answer(Vec<u8>),
+        /// A reply with the wrong transaction ID first, then the real one.
+        Spoofed(Vec<u8>, Vec<u8>),
+    }
+
+    /// Answers an A query with 10.0.0.1, `fail.*` with no records, and never
+    /// answers `slow.*`. `spoof.*` first gets a reply with another ID pointing
+    /// at 10.0.0.9.
+    fn dns_reply(data: &[u8]) -> DnsReply {
+        use hickory_proto::{
+            op::{Message, MessageType},
+            rr::{RData, Record, RecordType, rdata::A},
+        };
+        let Ok(mut msg) = Message::from_vec(data) else {
+            return DnsReply::NotDns;
+        };
+        let Some(q) = msg.queries.first().cloned() else {
+            return DnsReply::NotDns;
+        };
+        if msg.metadata.message_type != MessageType::Query {
+            return DnsReply::NotDns;
+        }
+        let name = q.name().to_ascii();
+        if name.starts_with("slow.") {
+            return DnsReply::Silent;
+        }
+        msg.metadata.message_type = MessageType::Response;
+        if q.query_type() == RecordType::A && !name.starts_with("fail.") {
+            msg.add_answer(Record::from_rdata(
+                q.name().clone(),
+                60,
+                RData::A(A::new(10, 0, 0, 1)),
+            ));
+        }
+        let Ok(answer) = msg.to_vec() else {
+            return DnsReply::NotDns;
+        };
+        if !name.starts_with("spoof.") {
+            return DnsReply::Answer(answer);
+        }
+        msg.metadata.id = msg.metadata.id.wrapping_add(1);
+        msg.answers.clear();
+        msg.add_answer(Record::from_rdata(
+            q.name().clone(),
+            60,
+            RData::A(A::new(10, 0, 0, 9)),
+        ));
+        DnsReply::Spoofed(msg.to_vec().unwrap(), answer)
+    }
+
+    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers DNS
+    /// queries on port 53 as [`dns_reply`] says.
     async fn echo_peer(
         mut from_device: Receiver<Bytes>,
         to_device: Sender<(PortProtocol, Bytes)>,
@@ -1416,7 +1562,15 @@ mod tests {
             }
             let socket = sockets.get_mut::<udp::Socket>(udp);
             while let Ok((data, meta)) = socket.recv() {
-                let data = data.to_vec();
+                let data = match dns_reply(data) {
+                    DnsReply::NotDns => data.to_vec(),
+                    DnsReply::Silent => continue,
+                    DnsReply::Answer(answer) => answer,
+                    DnsReply::Spoofed(forged, answer) => {
+                        socket.send_slice(&forged, meta.endpoint).unwrap();
+                        answer
+                    }
+                };
                 socket.send_slice(&data, meta.endpoint).unwrap();
             }
             iface.poll(Instant::now(), &mut device, &mut sockets);
@@ -1477,6 +1631,217 @@ mod tests {
         assert!(idle < 10, "{idle} poll passes while idle");
 
         echo(&mut tcp, &mut udp, b"after idle").await;
+        poller.abort();
+        peer.abort();
+    }
+
+    #[test]
+    fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let pkt = |b: u8| {
+            UdpPacket::new(vec![b], SocksAddr::any_ipv4(), SocksAddr::any_ipv4())
+        };
+        assert!(deliver_udp(&tx, pkt(1)));
+        assert!(deliver_udp(&tx, pkt(2)), "full reader keeps the socket");
+        assert_eq!(rx.try_recv().unwrap().data, [1]);
+        assert!(rx.try_recv().is_err(), "second packet was dropped");
+        assert!(deliver_udp(&tx, pkt(3)), "delivers again once drained");
+        assert_eq!(rx.try_recv().unwrap().data, [3]);
+        drop(rx);
+        assert!(!deliver_udp(&tx, pkt(4)), "gone reader ends the socket");
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
+        use futures::{SinkExt, StreamExt};
+
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec!["10.0.0.1:53".parse().unwrap()],
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"hello".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("echo.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        // The lookup over the tunnel used to wait out its 5s timeout.
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("udp echo via a resolved domain")
+            .unwrap();
+        assert_eq!(reply.data, b"hello");
+        assert_eq!(
+            reply.src_addr,
+            SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
+        );
+        poller.abort();
+        peer.abort();
+    }
+
+    async fn tunnel_with_dns() -> (
+        Arc<DeviceManager>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        tunnel(
+            MockClashResolver::new(),
+            vec!["10.0.0.1:53".parse().unwrap()],
+        )
+        .await
+    }
+
+    async fn tunnel(
+        resolver: MockClashResolver,
+        dns_servers: Vec<SocketAddr>,
+    ) -> (
+        Arc<DeviceManager>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(resolver),
+            dns_servers,
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+        (manager, poller, peer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let echo = SocksAddr::Ip("10.0.0.1:53".parse().unwrap());
+        let ping = |b: &[u8]| {
+            UdpPacket::new(b.to_vec(), SocksAddr::any_ipv4(), echo.clone())
+        };
+
+        let mut stale = manager.new_udp_socket().await;
+        let slow = UdpPacket::new(
+            b"stale".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("slow.test".into(), 53),
+        );
+        stale.send(slow).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stale);
+        // Registering a socket runs a poll pass, which removes the dropped
+        // one; the next socket then reuses its handle.
+        let _spacer = manager.new_udp_socket().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut fresh = manager.new_udp_socket().await;
+        fresh.send(ping(b"one")).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+            .await
+            .expect("first echo")
+            .unwrap();
+        assert_eq!(reply.data, b"one");
+
+        // Past the stale lookup's 5s timeout and its close signal.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        fresh.send(ping(b"two")).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+            .await
+            .expect("socket still open after the stale lookup ended")
+            .unwrap();
+        assert_eq!(reply.data, b"two");
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_an_unbound_socket_ends_its_reader() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let mut udp = manager.new_udp_socket().await;
+        let unresolvable = UdpPacket::new(
+            b"x".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("fail.test".into(), 53),
+        );
+        udp.send(unresolvable).await.unwrap();
+        udp.close().await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("reader ended");
+        assert!(end.is_none());
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dns_reply_with_another_id_is_ignored() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"hello".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("spoof.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("echo from the real answer, not the forged 10.0.0.9")
+            .unwrap();
+        assert_eq!(
+            reply.src_addr,
+            SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
+        );
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
+        use futures::{SinkExt, StreamExt};
+
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .withf(|host, _| host == "echo.test")
+            .returning(|_, _| Ok(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))));
+        let (manager, poller, peer) = tunnel(resolver, vec![]).await;
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"local".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("echo.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("echo via the local resolver")
+            .unwrap();
+        assert_eq!(reply.data, b"local");
         poller.abort();
         peer.abort();
     }
