@@ -156,6 +156,39 @@ fn split_rule_tokens(line: &str) -> Vec<&str> {
     tokens
 }
 
+/// Inspect leaf types without constructing matchers or loading rule providers.
+/// Skip each leaf's entire payload, including balanced regex groups.
+pub(crate) fn composite_leaves(
+    mut expression: &str,
+) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            let inner = expression.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '(' | ')' | ',')
+            });
+            let (kind, rest) = inner.split_once(',')?;
+            let kind = kind.trim();
+            expression = rest;
+            if matches!(kind, "AND" | "OR" | "NOT") {
+                continue;
+            }
+            let mut depth = 0;
+            for (end, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => {
+                        expression = &rest[end + 1..];
+                        return Some((kind, rest[..end].trim()));
+                    }
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    })
+}
+
 // Profiles can be shared across platforms. Recognize both Unix and Windows
 // paths regardless of the host running the configuration check.
 fn process_path_warning(path: &str) -> Option<String> {

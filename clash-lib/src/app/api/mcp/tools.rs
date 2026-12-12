@@ -26,7 +26,10 @@ use super::{
 use crate::{
     RuntimeComponents,
     app::dispatcher::DialFailure,
-    config::{def::RunMode, internal::facts::ConfigFacts},
+    config::{
+        def::RunMode,
+        internal::{facts::ConfigFacts, rule::composite_leaves},
+    },
     session::{Network, Session, SocksAddr, Type},
 };
 
@@ -62,19 +65,22 @@ fn mcp_connection(mut conn: Value) -> Value {
         meta.remove("processPath");
     }
     // The matching rule can repeat the executable name or path.
-    let process_rule = match conn["rule"].as_str() {
-        Some("ProcessName" | "ProcessPath") => true,
-        Some("AND" | "OR" | "NOT") => {
-            conn["rulePayload"].as_str().is_some_and(|s| {
-                s.contains("PROCESS-NAME") || s.contains("PROCESS-PATH")
-            })
-        }
-        _ => false,
-    };
-    if process_rule {
+    if is_process_rule(
+        conn["rule"].as_str().unwrap_or_default(),
+        conn["rulePayload"].as_str().unwrap_or_default(),
+    ) {
         conn["rulePayload"] = json!("");
     }
     conn
+}
+
+fn is_process_rule(kind: &str, payload: &str) -> bool {
+    match kind {
+        "ProcessName" | "ProcessPath" => true,
+        "AND" | "OR" | "NOT" => composite_leaves(payload)
+            .any(|(ty, _)| matches!(ty, "PROCESS-NAME" | "PROCESS-PATH")),
+        _ => false,
+    }
 }
 
 /// URL and timeout for a latency probe. A custom URL makes the core fetch
@@ -1443,6 +1449,19 @@ impl ServerHandler for ClashMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composite_redaction_uses_leaf_types_only() {
+        assert!(!is_process_rule("NOT", "((DOMAIN,PROCESS-PATH.example))"));
+        assert!(!is_process_rule(
+            "NOT",
+            "((DOMAIN-REGEX,(PROCESS-NAME,test)))"
+        ));
+        assert!(is_process_rule(
+            "AND",
+            "((NETWORK,TCP),(NOT,(( PROCESS-PATH ,/bin/app))))"
+        ));
+    }
 
     #[test]
     fn mcp_connections_omit_process_details_and_matching_payloads() {
