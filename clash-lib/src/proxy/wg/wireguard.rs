@@ -124,7 +124,7 @@ impl WireguardTunnel {
         })
     }
 
-    async fn udp_send(&self, packet: &mut [u8]) -> Result<(), std::io::Error> {
+    async fn udp_send(&self, mut packet: Vec<u8>) -> Result<(), std::io::Error> {
         if packet.len() > 3 {
             packet[1] = self.reserved_bits[0];
             packet[2] = self.reserved_bits[1];
@@ -134,7 +134,7 @@ impl WireguardTunnel {
             .lock()
             .await
             .send(UdpPacket {
-                data: packet.to_vec(),
+                data: packet,
                 src_addr: SocksAddr::any_ipv4(),
                 dst_addr: self.endpoint.into(),
                 inbound_user: None,
@@ -142,23 +142,28 @@ impl WireguardTunnel {
             .await
     }
 
-    pub async fn send_ip_packet(&self, packet: &[u8]) -> Result<(), Error> {
+    pub async fn send_ip_packet(
+        &self,
+        packet: &[u8],
+        send_buf: &mut [u8],
+    ) -> Result<(), Error> {
         trace_ip_packet("Sending IP packet", packet);
 
-        let mut send_buf = vec![0u8; 65535];
-        let mut peer = self.peer.lock().await;
-        match peer.encapsulate(packet, &mut send_buf) {
-            boringtun::noise::TunnResult::Done => {}
-            boringtun::noise::TunnResult::Err(e) => {
+        // The peer lock is released at the end of this statement, before the
+        // send is awaited.
+        let encrypted = match self.peer.lock().await.encapsulate(packet, send_buf) {
+            TunnResult::Done => return Ok(()),
+            TunnResult::Err(e) => {
                 error!("failed to encapsulate packet: {e:?}");
+                return Ok(());
             }
-            boringtun::noise::TunnResult::WriteToNetwork(packet) => {
-                self.udp_send(packet).await?;
-            }
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
             _ => {
                 error!("unexpected result from encapsulate");
+                return Ok(());
             }
-        }
+        };
+        self.udp_send(encrypted).await?;
         Ok(())
     }
 
@@ -178,10 +183,12 @@ impl WireguardTunnel {
 
     pub async fn start_forwarding(&self) {
         let mut packet_reader = self.packet_reader.lock().await;
+        let mut send_buf = vec![0u8; 65535];
         loop {
             match packet_reader.recv().await {
                 Some(packet) => {
-                    if let Err(e) = self.send_ip_packet(&packet).await {
+                    if let Err(e) = self.send_ip_packet(&packet, &mut send_buf).await
+                    {
                         error!("failed to send packet: {}", e);
                     }
                 }
@@ -223,11 +230,11 @@ impl WireguardTunnel {
             {
                 Some(item) => item,
                 None => {
-                    continue;
+                    trace!("wireguard UDP stream closed, stopping");
+                    break;
                 }
             };
 
-            let mut peer = self.peer.lock().await;
             let data = &mut item.data;
             if data.len() > 3 {
                 data[1] = 0;
@@ -238,45 +245,44 @@ impl WireguardTunnel {
             let _ = trace_span!("wg_decapsulate", endpoint = %self.endpoint, size = data.len())
                 .entered();
 
-            match peer.decapsulate(None, data, &mut send_buf) {
+            // The peer lock is held only while decapsulating, not while
+            // sending.
+            let result =
+                self.peer
+                    .lock()
+                    .await
+                    .decapsulate(None, data, &mut send_buf);
+            match result {
                 TunnResult::Done => {}
                 TunnResult::Err(e) => {
                     error!("failed to decapsulate packet: {e:?}");
                     continue;
                 }
                 TunnResult::WriteToNetwork(packet) => {
-                    let size = packet.len();
-                    match self
-                        .udp_send(packet)
-                        .instrument(trace_span!(
-                            "wg_send",
-                            endpoint = %self.endpoint,
-                            size = size,
-                        ))
-                        .await
+                    let mut outgoing = vec![packet.to_vec()];
                     {
-                        Ok(_) => {}
-                        Err(e) => {
-                            error!("failed to send packet: {}", e);
-                            continue;
+                        let mut peer = self.peer.lock().await;
+                        while let TunnResult::WriteToNetwork(packet) =
+                            peer.decapsulate(None, &[], &mut send_buf)
+                        {
+                            outgoing.push(packet.to_vec());
                         }
                     }
 
-                    let mut send_buf = vec![0u8; 65535];
-                    while let TunnResult::WriteToNetwork(packet) =
-                        peer.decapsulate(None, &[], &mut send_buf)
-                    {
-                        match self.udp_send(packet).await {
-                            Ok(_) => {}
-                            Err(e) => {
-                                error!(
-                                    "Failed to send decapsulation-instructed \
-                                     packet to WireGuard endpoint: {:?}",
-                                    e
-                                );
-                                break;
-                            }
-                        };
+                    for packet in outgoing {
+                        let size = packet.len();
+                        if let Err(e) = self
+                            .udp_send(packet)
+                            .instrument(trace_span!(
+                                "wg_send",
+                                endpoint = %self.endpoint,
+                                size = size,
+                            ))
+                            .await
+                        {
+                            error!("failed to send packet: {}", e);
+                            break;
+                        }
                     }
                 }
 
@@ -355,7 +361,7 @@ impl WireguardTunnel {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     TunnResult::WriteToNetwork(packet) => {
-                        if let Err(e) = self.udp_send(packet).await {
+                        if let Err(e) = self.udp_send(packet.to_vec()).await {
                             error!("failed to send packet: {}", e);
                         }
                     }
@@ -371,7 +377,7 @@ impl WireguardTunnel {
                 error!("wireguard error: {e:?}");
             }
             TunnResult::WriteToNetwork(packet) => {
-                if let Err(e) = self.udp_send(packet).await {
+                if let Err(e) = self.udp_send(packet.to_vec()).await {
                     error!("failed to send packet: {}", e);
                 }
             }
