@@ -437,6 +437,26 @@ mod tests {
         assert!(probes.load(Ordering::Relaxed) > before);
     }
 
+    #[tokio::test]
+    async fn reverse_lookup_keeps_a_mapping_recent() {
+        // A pool far larger than the store, as with IPv6 ranges.
+        let ipnet = "fd00::/64".parse::<ipnet::IpNet>().unwrap();
+        let mut pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
+        let used = pool.lookup("used.test").await;
+        pool.lookup("a.test").await;
+        pool.lookup("b.test").await;
+        // Connections to the fake IP keep it in use without a new DNS query.
+        assert_eq!(
+            pool.reverse_lookup(used).await.as_deref(),
+            Some("used.test")
+        );
+        pool.lookup("c.test").await;
+        assert_eq!(
+            pool.reverse_lookup(used).await.as_deref(),
+            Some("used.test")
+        );
+    }
+
     #[test]
     fn inmem_store_covers_the_pool() {
         let size = |net: &str| InMemStore::size_for(net.parse().unwrap());
