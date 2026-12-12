@@ -189,12 +189,21 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                                 mgr.clone(),
                             );
 
-                        let Ok(Ok(target)) =
-                            tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.handshake())
-                                .await
-                        else {
-                            warn!("Failed to perform Shadowsocks handshake");
-                            return;
+                        let target = match tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            socket.handshake(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(target)) => target,
+                            Ok(Err(e)) => {
+                                warn!("Shadowsocks handshake from {src_addr} failed: {e}");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!("Shadowsocks handshake from {src_addr} timed out");
+                                return;
+                            }
                         };
 
                         // Resolve the authenticated user name from the key
