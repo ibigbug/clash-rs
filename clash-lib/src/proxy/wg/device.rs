@@ -48,7 +48,17 @@ enum Socket {
 }
 
 enum Transfer {
-    Udp(SocketHandle, UdpPacket, bool),
+    /// Handle, generation, packet, still open.
+    Udp(SocketHandle, u64, UdpPacket, bool),
+}
+
+/// Device-side state of a UDP socket. smoltcp reuses handles, so transfers
+/// carry the generation of the socket they were sent for.
+struct UdpLocal {
+    generation: u64,
+    queue: VecDeque<(UdpPacket, bool)>,
+    forwarder: tokio::task::AbortHandle,
+    closed_by_local: bool,
 }
 
 enum SenderType {
@@ -344,11 +354,7 @@ impl UdpDns {
         }
     }
 
-    pub async fn look_up_dns(
-        &self,
-        host: &str,
-        server: SocketAddr,
-    ) -> Option<IpAddr> {
+    async fn look_up_dns(&self, host: &str, server: SocketAddr) -> Option<IpAddr> {
         debug!("looking up {} on {}", host, server);
 
         async fn query(
@@ -585,8 +591,8 @@ impl DeviceManager {
 
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
-        let mut udp_queue: HashMap<SocketHandle, VecDeque<(UdpPacket, bool)>> =
-            HashMap::new();
+        let mut udp_queue: HashMap<SocketHandle, UdpLocal> = HashMap::new();
+        let mut next_generation: u64 = 0;
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
         // when it closes, so the port must be remembered here to be released.
         let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
@@ -645,7 +651,9 @@ impl DeviceManager {
 
                             let device_sender = device_sender.clone();
                             let dns = self.udp_dns();
-                            tokio::spawn(async move {
+                            let generation = next_generation;
+                            next_generation += 1;
+                            let forwarder = tokio::spawn(async move {
                                 loop {
                                     let mut data = match receiver.recv().await {
                                         Some(data) => data,
@@ -654,6 +662,9 @@ impl DeviceManager {
                                         }
                                     };
                                     if let SocksAddr::Domain(domain, port) = &data.dst_addr {
+                                        if device_sender.is_closed() {
+                                            return;
+                                        }
                                         let Some(ip) = dns.resolve(domain).await else {
                                             warn!("failed to resolve domain on wireguard: {}", domain);
                                             continue;
@@ -663,7 +674,7 @@ impl DeviceManager {
 
                                     // Fails once the tunnel stopped.
                                     if device_sender
-                                        .send(Transfer::Udp(handle, data, true))
+                                        .send(Transfer::Udp(handle, generation, data, true))
                                         .await
                                         .is_err()
                                     {
@@ -673,12 +684,17 @@ impl DeviceManager {
 
                                 trace!("socket {} closed, sending close signal", handle);
                                 let _ = device_sender
-                                    .send(Transfer::Udp(handle, UdpPacket::default() , false))
+                                    .send(Transfer::Udp(handle, generation, UdpPacket::default(), false))
                                     .await;
                             });
 
                             socket_pairs.insert(handle, SenderType::Udp(sender));
-                            udp_queue.insert(handle, VecDeque::new());
+                            udp_queue.insert(handle, UdpLocal {
+                                generation,
+                                queue: VecDeque::new(),
+                                forwarder: forwarder.abort_handle(),
+                                closed_by_local: false,
+                            });
                         }
                     };
 
@@ -697,9 +713,11 @@ impl DeviceManager {
 
                 Some(transfer) = device_receiver.recv() => {
                     match transfer {
-                        Transfer::Udp(handle, data, active) => {
-                            if let Some(queue) = udp_queue.get_mut(&handle) {
-                                queue.push_back((data, active));
+                        Transfer::Udp(handle, generation, data, active) => {
+                            if let Some(local) = udp_queue.get_mut(&handle)
+                                && local.generation == generation
+                            {
+                                local.queue.push_back((data, active));
                                 next_poll = NextPoll::Now;
                             }
                         }
@@ -764,12 +782,14 @@ impl DeviceManager {
                                     continue;
                                 }
 
-                                if let Some(queue) = udp_queue.get_mut(handle) {
+                                if let Some(local) = udp_queue.get_mut(handle) {
                                     while socket.can_send() {
-                                        let data = queue.pop_front();
+                                        let data = local.queue.pop_front();
                                         if let Some((pkt, active)) = data {
                                             if !active {
                                                 trace!("socket {} closed from local(?), aboring socket", handle);
+                                                // close() is a no-op on an unbound socket.
+                                                local.closed_by_local = true;
                                                 socket.close();
                                                 break;
                                             } else {
@@ -854,7 +874,11 @@ impl DeviceManager {
                                 let socket = sockets.get::<udp::Socket>(*handle);
                                 // A new socket is bound by its first packet.
                                 let unbound = !bound_ports.contains_key(handle);
-                                if socket.is_open() || (unbound && !sender.is_closed()) {
+                                let closed_by_local =
+                                    udp_queue.get(handle).is_some_and(|l| l.closed_by_local);
+                                if socket.is_open()
+                                    || (unbound && !sender.is_closed() && !closed_by_local)
+                                {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
@@ -864,7 +888,9 @@ impl DeviceManager {
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
                                     sockets.remove(*handle);
 
-                                    udp_queue.remove(handle);
+                                    if let Some(local) = udp_queue.remove(handle) {
+                                        local.forwarder.abort();
+                                    }
                                     false
                                 }
                             }
@@ -1427,30 +1453,45 @@ mod tests {
         }
     }
 
-    /// Answers an A query with 10.0.0.1; `None` for anything else.
-    fn dns_answer(data: &[u8]) -> Option<Vec<u8>> {
+    enum DnsReply {
+        NotDns,
+        Silent,
+        Answer(Vec<u8>),
+    }
+
+    /// Answers an A query with 10.0.0.1, `fail.*` with no records, and never
+    /// answers `slow.*`.
+    fn dns_reply(data: &[u8]) -> DnsReply {
         use hickory_proto::{
             op::{Message, MessageType},
             rr::{RData, Record, RecordType, rdata::A},
         };
-        let mut msg = Message::from_vec(data).ok()?;
-        let q = msg.queries.first()?.clone();
-        if msg.metadata.message_type != MessageType::Query
-            || q.query_type() != RecordType::A
-        {
-            return None;
+        let Ok(mut msg) = Message::from_vec(data) else {
+            return DnsReply::NotDns;
+        };
+        let Some(q) = msg.queries.first().cloned() else {
+            return DnsReply::NotDns;
+        };
+        if msg.metadata.message_type != MessageType::Query {
+            return DnsReply::NotDns;
+        }
+        let name = q.name().to_ascii();
+        if name.starts_with("slow.") {
+            return DnsReply::Silent;
         }
         msg.metadata.message_type = MessageType::Response;
-        msg.add_answer(Record::from_rdata(
-            q.name().clone(),
-            60,
-            RData::A(A::new(10, 0, 0, 1)),
-        ));
-        msg.to_vec().ok()
+        if q.query_type() == RecordType::A && !name.starts_with("fail.") {
+            msg.add_answer(Record::from_rdata(
+                q.name().clone(),
+                60,
+                RData::A(A::new(10, 0, 0, 1)),
+            ));
+        }
+        msg.to_vec().map_or(DnsReply::NotDns, DnsReply::Answer)
     }
 
-    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers A
-    /// queries on port 53 with 10.0.0.1.
+    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers DNS
+    /// queries on port 53 as [`dns_reply`] says.
     async fn echo_peer(
         mut from_device: Receiver<Bytes>,
         to_device: Sender<(PortProtocol, Bytes)>,
@@ -1495,7 +1536,11 @@ mod tests {
             }
             let socket = sockets.get_mut::<udp::Socket>(udp);
             while let Ok((data, meta)) = socket.recv() {
-                let data = dns_answer(data).unwrap_or_else(|| data.to_vec());
+                let data = match dns_reply(data) {
+                    DnsReply::NotDns => data.to_vec(),
+                    DnsReply::Silent => continue,
+                    DnsReply::Answer(answer) => answer,
+                };
                 socket.send_slice(&data, meta.endpoint).unwrap();
             }
             iface.poll(Instant::now(), &mut device, &mut sockets);
@@ -1563,15 +1608,17 @@ mod tests {
     #[test]
     fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let pkt =
-            || UdpPacket::new(vec![1], SocksAddr::any_ipv4(), SocksAddr::any_ipv4());
-        assert!(deliver_udp(&tx, pkt()));
-        assert!(deliver_udp(&tx, pkt()), "full reader keeps the socket");
-        assert!(rx.try_recv().is_ok());
+        let pkt = |b: u8| {
+            UdpPacket::new(vec![b], SocksAddr::any_ipv4(), SocksAddr::any_ipv4())
+        };
+        assert!(deliver_udp(&tx, pkt(1)));
+        assert!(deliver_udp(&tx, pkt(2)), "full reader keeps the socket");
+        assert_eq!(rx.try_recv().unwrap().data, [1]);
         assert!(rx.try_recv().is_err(), "second packet was dropped");
-        assert!(deliver_udp(&tx, pkt()), "delivers again once drained");
+        assert!(deliver_udp(&tx, pkt(3)), "delivers again once drained");
+        assert_eq!(rx.try_recv().unwrap().data, [3]);
         drop(rx);
-        assert!(!deliver_udp(&tx, pkt()), "gone reader ends the socket");
+        assert!(!deliver_udp(&tx, pkt(4)), "gone reader ends the socket");
     }
 
     #[tokio::test]
@@ -1608,6 +1655,98 @@ mod tests {
             .expect("udp echo via a resolved domain")
             .unwrap();
         assert_eq!(reply.data, b"hello");
+        assert_eq!(
+            reply.src_addr,
+            SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
+        );
+        poller.abort();
+        peer.abort();
+    }
+
+    async fn tunnel_with_dns() -> (
+        Arc<DeviceManager>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec!["10.0.0.1:53".parse().unwrap()],
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+        (manager, poller, peer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let echo = SocksAddr::Ip("10.0.0.1:53".parse().unwrap());
+        let ping = |b: &[u8]| {
+            UdpPacket::new(b.to_vec(), SocksAddr::any_ipv4(), echo.clone())
+        };
+
+        let mut stale = manager.new_udp_socket().await;
+        let slow = UdpPacket::new(
+            b"stale".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("slow.test".into(), 53),
+        );
+        stale.send(slow).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stale);
+        // Registering a socket runs a poll pass, which removes the dropped
+        // one; the next socket then reuses its handle.
+        let _spacer = manager.new_udp_socket().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut fresh = manager.new_udp_socket().await;
+        fresh.send(ping(b"one")).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+            .await
+            .expect("first echo")
+            .unwrap();
+        assert_eq!(reply.data, b"one");
+
+        // Past the stale lookup's 5s timeout and its close signal.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        fresh.send(ping(b"two")).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+            .await
+            .expect("socket still open after the stale lookup ended")
+            .unwrap();
+        assert_eq!(reply.data, b"two");
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_an_unbound_socket_ends_its_reader() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let mut udp = manager.new_udp_socket().await;
+        let unresolvable = UdpPacket::new(
+            b"x".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("fail.test".into(), 53),
+        );
+        udp.send(unresolvable).await.unwrap();
+        udp.close().await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("reader ended");
+        assert!(end.is_none());
         poller.abort();
         peer.abort();
     }
