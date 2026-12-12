@@ -1248,6 +1248,8 @@ async fn egress_of(c: &RuntimeComponents, name: &str) -> Option<audit::Egress> {
         match h.proto() {
             OutboundType::Direct => return Some(audit::Egress::Direct),
             OutboundType::Reject => return Some(audit::Egress::Blocked),
+            // A relay always leaves through its chain.
+            OutboundType::Relay => return Some(audit::Egress::Proxied),
             _ => {}
         }
         let Some(g) = h.try_as_group_handler() else {
@@ -1279,7 +1281,8 @@ async fn dns_egress(
                 } else {
                     Network::Udp
                 },
-                typ: Type::Http,
+                // As the DNS runtime dials upstreams.
+                typ: Type::Ignore,
                 destination: SocksAddr::from((ip, n.port)),
                 ..Default::default()
             };
@@ -1356,6 +1359,15 @@ async fn resolver_echo(
     let mut m = Message::query();
     m.add_query(Query::query(name, RecordType::A));
     m.metadata.recursion_desired = true;
+    // The system resolver has no message API; its lookup is the OS's own.
+    if !matches!(resolver.kind(), crate::app::dns::ResolverKind::Clash) {
+        return resolver
+            .resolve_v4(RESOLVER_ECHO, false)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(IpAddr::V4)
+            .ok_or_else(|| "no answer".to_owned());
+    }
     let reply = resolver
         .exchange_uncached(&m)
         .await

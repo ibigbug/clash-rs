@@ -250,7 +250,9 @@ impl From<&Config> for ConfigFacts {
                 OutboundProxy::ProxyServer(p) => serde_json::to_value(p).ok(),
                 OutboundProxy::ProxyGroup(_) => None,
             })
-            .filter_map(|v| find_str(&v, "connect-via"))
+            .filter_map(|v| {
+                find_str(&v, "connect-via").or_else(|| find_str(&v, "dialer-proxy"))
+            })
             .collect();
         connect_via.sort();
         connect_via.dedup();

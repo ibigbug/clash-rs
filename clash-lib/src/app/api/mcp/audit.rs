@@ -26,7 +26,11 @@ pub enum Egress {
 
 /// Key for a nameserver in the egress map.
 pub fn endpoint(n: &NameServerFacts) -> String {
-    format!("{}://{}:{}", n.net, n.host, n.port)
+    let base = format!("{}://{}:{}", n.net, n.host, n.port);
+    match &n.proxy {
+        Some(p) => format!("{base}#{p}"),
+        None => base,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -279,7 +283,10 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
         let domain_rule = matches!(r.kind.as_str(), "Domain" | "DomainSuffix");
         // Whether a no-resolve destination IP rule matches depends on whether
         // a rule in between resolved the name, so leave those out.
-        let ip_rule = matches!(r.kind.as_str(), "IPCIDR" | "GeoIP" | "RuleSet");
+        let ip_rule = matches!(r.kind.as_str(), "IPCIDR" | "GeoIP" | "RuleSet")
+            || ["AND", "OR", "NOT"]
+                .iter()
+                .any(|k| r.kind.eq_ignore_ascii_case(k));
         if ip_rule && !r.src && !r.resolves_ip {
             continue;
         }
@@ -410,7 +417,11 @@ fn group_checks(f: &ConfigFacts, rules: &[RuleView], out: &mut Vec<Finding>) {
             Severity::Low,
             "groups",
             "Proxy groups no rule or group uses",
-            format!("Only reachable through GLOBAL mode: {}.", unused.join(", ")),
+            format!(
+                "Only reachable through GLOBAL mode: {}. A `dialer-proxy` on a \
+                 provider's proxy is not checked.",
+                unused.join(", ")
+            ),
             "Reference them from a rule, or remove them.",
         ));
     }
@@ -700,8 +711,8 @@ pub fn static_leaks(
                 "dns",
                 "Nameservers whose route is REJECT",
                 format!(
-                    "With `dns.respect-rules`, these servers are routed to REJECT, \
-                     so they never answer: {}.",
+                    "These servers are routed to REJECT (by `#proxy` or by \
+                     `dns.respect-rules`), so they never answer: {}.",
                     list(&blocked)
                 ),
                 "Route them through a proxy or DIRECT, or remove them.",
