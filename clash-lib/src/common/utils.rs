@@ -220,11 +220,10 @@ pub async fn download_to_temp(
     Ok(tmp)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod write_atomic_tests {
     use super::write_atomic;
 
-    #[cfg(unix)]
     #[test]
     fn replaces_a_symlink_target_and_keeps_the_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -239,7 +238,6 @@ mod write_atomic_tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_chain_gets_its_target_created() {
         let dir = tempfile::tempdir().unwrap();
@@ -257,7 +255,6 @@ mod write_atomic_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_read_only_file_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt;
