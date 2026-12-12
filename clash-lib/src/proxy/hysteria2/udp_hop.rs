@@ -19,7 +19,9 @@ struct HopState {
     prev_conn: Option<Arc<dyn AsyncUdpSocket>>,
     prev_retire_at: Instant,
     cur_conn: Arc<dyn AsyncUdpSocket>,
-    last_hop_at: Instant,
+    next_hop_at: Instant,
+    // A caller is creating the next socket; others keep the current one.
+    hopping: bool,
     cur_port: u16,
     recv_waker: Option<std::task::Waker>,
 }
@@ -89,7 +91,8 @@ impl UdpHop {
             prev_conn: None,
             prev_retire_at: now,
             cur_conn,
-            last_hop_at: now,
+            next_hop_at: now + interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            hopping: false,
             cur_port,
             recv_waker: None,
         };
@@ -117,7 +120,8 @@ impl UdpHop {
             prev_conn: None,
             prev_retire_at: now,
             cur_conn,
-            last_hop_at: now,
+            next_hop_at: now + interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            hopping: false,
             cur_port,
             recv_waker: None,
         };
@@ -158,14 +162,14 @@ impl UdpHop {
     }
 
     /// Hops if the interval has elapsed and returns the current socket and
-    /// port. The new socket is created without holding the state lock.
+    /// port. One caller creates the new socket, without holding the lock.
     pub fn check_hop(&self) -> (Arc<dyn AsyncUdpSocket>, u16) {
-        let now = Instant::now();
-        let (seen_hop_at, new_port) = {
-            let state = self.state.lock().unwrap();
-            if now.duration_since(state.last_hop_at) < self.interval {
+        let new_port = {
+            let mut state = self.state.lock().unwrap();
+            if state.hopping || Instant::now() < state.next_hop_at {
                 return (state.cur_conn.clone(), state.cur_port);
             }
+            state.hopping = true;
             let mut new_port = self.port_range.get();
             if self.port_range.all_ports().len() > 1 {
                 for _ in 0..5 {
@@ -175,16 +179,17 @@ impl UdpHop {
                     new_port = self.port_range.get();
                 }
             }
-            (state.last_hop_at, new_port)
+            new_port
         };
 
+        let hop_guard = HopGuard(&self.state);
         let created = self.create_socket(new_port);
 
         let mut state = self.state.lock().unwrap();
-        // Another caller hopped (or backed off) while we created the socket.
-        if state.last_hop_at != seen_hop_at {
-            return (state.cur_conn.clone(), state.cur_port);
-        }
+        // Cleared here, under the lock, instead.
+        std::mem::forget(hop_guard);
+        state.hopping = false;
+        let now = Instant::now();
         match created {
             Ok(new_conn) => {
                 tracing::debug!(
@@ -198,7 +203,7 @@ impl UdpHop {
                 state.prev_retire_at = now + drain_duration;
                 state.cur_conn = new_conn;
                 state.cur_port = new_port;
-                state.last_hop_at = now;
+                state.next_hop_at = now + self.interval;
                 if let Some(waker) = state.recv_waker.take() {
                     waker.wake();
                 }
@@ -208,12 +213,23 @@ impl UdpHop {
                     "hysteria2 failed to create socket for hopping: {}",
                     e
                 );
-                // Avoid busy-looping if socket creation fails
-                state.last_hop_at =
-                    now - (self.interval.saturating_sub(Duration::from_secs(1)));
+                // Retry soon, without busy-looping.
+                state.next_hop_at =
+                    now + std::cmp::min(self.interval, Duration::from_secs(1));
             }
         }
         (state.cur_conn.clone(), state.cur_port)
+    }
+}
+
+/// Clears `hopping` if socket creation unwinds.
+struct HopGuard<'a>(&'a Mutex<HopState>);
+
+impl Drop for HopGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.hopping = false;
+        }
     }
 }
 
@@ -397,10 +413,11 @@ mod tests {
         let port_gen = PortGenerator::new(443)
             .parse_ports_str("1000-1005")
             .unwrap();
+        let all_ports = port_gen.all_ports();
         let hop = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
             port_gen,
-            Some(Duration::from_millis(10)),
+            Some(Duration::from_secs(300)),
             None,
             None,
         )
@@ -410,12 +427,19 @@ mod tests {
         assert!(Arc::ptr_eq(&conn, &hop.current_conn()));
         assert_eq!(port, 443);
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // A hop in progress elsewhere: keep the current socket.
+        hop.state.lock().unwrap().next_hop_at = Instant::now();
+        hop.state.lock().unwrap().hopping = true;
+        assert!(Arc::ptr_eq(&hop.check_hop().0, &conn));
+
+        hop.state.lock().unwrap().hopping = false;
         let (hopped, new_port) = hop.check_hop();
         assert!(!Arc::ptr_eq(&conn, &hopped));
         assert!(Arc::ptr_eq(&hopped, &hop.current_conn()));
         assert_eq!(new_port, hop.current_port());
-        assert!((1000..=1005).contains(&new_port));
+        assert!(all_ports.contains(&new_port));
+        assert!(!hop.state.lock().unwrap().hopping);
+        assert!(hop.state.lock().unwrap().next_hop_at > Instant::now());
     }
 
     #[tokio::test]
