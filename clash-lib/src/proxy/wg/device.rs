@@ -716,7 +716,13 @@ impl DeviceManager {
                     next_poll = NextPoll::Now;
                 }
 
-                _ = packet_notifier.recv() => {
+                notified = packet_notifier.recv() => {
+                    // Closed once the tunnel stopped delivering packets:
+                    // recv would return at once forever.
+                    if notified.is_none() {
+                        trace!("wireguard transport ended, stopping the device");
+                        return;
+                    }
                     trace!("lower layer packet received, polling sockets");
                     next_poll = NextPoll::Now;
                 }
@@ -1633,6 +1639,28 @@ mod tests {
         echo(&mut tcp, &mut udp, b"after idle").await;
         poller.abort();
         peer.abort();
+    }
+
+    #[tokio::test]
+    async fn device_stops_when_the_transport_ends() {
+        let (to_peer, _from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec![],
+            notified,
+        ));
+        let poller = tokio::spawn(async move { manager.poll_sockets(device).await });
+
+        drop(to_device);
+        tokio::time::timeout(Duration::from_secs(5), poller)
+            .await
+            .expect("device poller should stop")
+            .unwrap();
     }
 
     #[test]
