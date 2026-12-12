@@ -4948,7 +4948,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "listeners"
 version = "0.6.1"
-source = "git+https://github.com/oxi-proxy/listeners.git?rev=0b349585bdd8ddf627069b8f5ef8c0712117e3e4#0b349585bdd8ddf627069b8f5ef8c0712117e3e4"
+source = "git+https://github.com/oxi-proxy/listeners.git?rev=30ff235494856724674a794d67d49c6303908f66#30ff235494856724674a794d67d49c6303908f66"
 dependencies = [
  "byteorder",
  "cc",
