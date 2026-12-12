@@ -149,6 +149,10 @@ pub trait ClashResolver: Sync + Send {
     /// that don't cache (e.g. SystemResolver).
     async fn clear_cache(&self) {}
 
+    /// Called once the rule provider `name` has its rules, as answers cached
+    /// before that may come from the wrong nameserver.
+    async fn rule_set_loaded(&self, _name: &str) {}
+
     /// Drop established upstream connections, e.g. after the network changed.
     async fn reset_connections(&self) {}
 

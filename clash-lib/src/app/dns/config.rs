@@ -548,11 +548,13 @@ impl TryFrom<&crate::config::def::Config> for Config {
                 None => fake_ip_filter.push(entry.clone()),
             }
         }
-        check_rule_sets(
-            "fake-ip-filter",
-            &fake_ip_filter_rule_sets,
-            c.rule_provider.as_ref(),
-        )?;
+        if matches!(dc.enhanced_mode, DNSMode::FakeIp) {
+            check_rule_sets(
+                "fake-ip-filter",
+                &fake_ip_filter_rule_sets,
+                c.rule_provider.as_ref(),
+            )?;
+        }
 
         if dc.default_nameserver.is_empty() {
             return Err(Error::InvalidConfig(String::from(
@@ -1005,18 +1007,20 @@ dns:
         let providers = "rule-providers:\n  ip: {type: inline, behavior: ipcidr, \
                          payload: [192.0.2.0/24]}\n";
         for option in [
-            "fake-ip-filter: ['rule-set:NAME']",
-            "nameserver-policy: {'rule-set:NAME': 192.0.2.1}",
+            "{enhanced-mode: fake-ip, fake-ip-filter: ['rule-set:NAME']}",
+            "{nameserver-policy: {'rule-set:NAME': 192.0.2.1}}",
         ] {
             for (name, expected) in [("ip", "has no domains"), ("x", "not found")] {
                 let dns = option.replace("NAME", name);
-                let err = parse_dns(&format!("{providers}dns:\n  {dns}"))
+                let err = parse_dns(&format!("{providers}dns: {dns}"))
                     .err()
                     .unwrap()
                     .to_string();
                 assert!(err.contains(expected), "{err}");
             }
         }
+        // The filter is unused without fake-ip.
+        parse_dns("dns: {fake-ip-filter: ['rule-set:x']}").unwrap();
     }
 
     #[test]

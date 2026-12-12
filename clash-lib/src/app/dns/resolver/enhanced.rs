@@ -626,6 +626,20 @@ impl EnhancedResolver {
         rv
     }
 
+    fn clear_answers(&self) {
+        if let Some(lru_lock) = &self.lru_cache
+            && let Ok(mut guard) = lru_lock.write()
+        {
+            guard.entries = hickory_resolver::ResponseCache::new(
+                guard.capacity,
+                Default::default(),
+            );
+            guard.generation = guard.generation.wrapping_add(1);
+            trace!("lru_cache cleared");
+        }
+        self.pending_lookups.clear();
+    }
+
     fn proxy_domain_key(host: &str) -> String {
         host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
     }
@@ -968,17 +982,15 @@ impl ClashResolver for EnhancedResolver {
             guard.clear();
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
-        if let Some(lru_lock) = &self.lru_cache
-            && let Ok(mut guard) = lru_lock.write()
-        {
-            guard.entries = hickory_resolver::ResponseCache::new(
-                guard.capacity,
-                Default::default(),
-            );
-            guard.generation = guard.generation.wrapping_add(1);
-            trace!("lru_cache cleared due to memory pressure");
+        self.clear_answers();
+    }
+
+    async fn rule_set_loaded(&self, name: &str) {
+        if self.policy.iter().any(|policy| {
+            matches!(policy, Policy::RuleSets(names, _) if names.iter().any(|x| x == name))
+        }) {
+            self.clear_answers();
         }
-        self.pending_lookups.clear();
     }
 
     async fn answers_with_fake_ip(&self, host: &str) -> bool {
@@ -2462,6 +2474,16 @@ dns:
         };
         let ip = |last| Some(net::IpAddr::from([192, 0, 2, last]));
 
+        resolver.lru_cache =
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+        let cached = async |resolver: &EnhancedResolver| {
+            let reply = resolver.exchange(&a_query("a.example.com.")).await.unwrap();
+            EnhancedResolver::ip_list_of_message(&reply)
+                .first()
+                .copied()
+        };
+
+        assert_eq!(cached(&resolver).await, ip(2));
         assert_eq!(answer(&resolver, "a.example.com.").await, ip(2));
         assert!(!fake_dns.should_skip("a.example.com"));
 
@@ -2481,6 +2503,12 @@ dns:
             Arc::new(provider) as ThreadSafeRuleProvider,
         )]);
         resolver.rule_sets.bind(&providers);
+
+        // Answers from before the rules were known must not outlive them.
+        resolver.rule_set_loaded("unrelated").await;
+        assert_eq!(cached(&resolver).await, ip(2));
+        resolver.rule_set_loaded("set").await;
+        assert_eq!(cached(&resolver).await, ip(1));
 
         assert_eq!(answer(&resolver, "A.example.com.").await, ip(1));
         assert_eq!(answer(&resolver, "b.example.com.").await, ip(2));

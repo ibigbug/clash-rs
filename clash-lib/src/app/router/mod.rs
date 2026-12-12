@@ -307,11 +307,13 @@ impl Router {
 
         for p in rule_provider_registry.values() {
             let p = p.clone();
+            let resolver = resolver.clone();
             tokio::spawn(async move {
                 info!("initializing rule provider {}", p.name());
                 match p.initialize().await {
                     Ok(_) => {
                         info!("rule provider {} initialized", p.name());
+                        resolver.rule_set_loaded(p.name()).await;
                     }
                     Err(err) => {
                         error!(
@@ -686,6 +688,7 @@ mod tests {
                 .expect_resolve()
                 .times(expected_resolves)
                 .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+            resolver.expect_rule_set_loaded().return_const(());
 
             let providers = HashMap::from([
                 (
@@ -758,6 +761,8 @@ mod tests {
                 inline_rules: rules.iter().map(|r| r.to_string()).collect(),
             })
         };
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_rule_set_loaded().return_const(());
         let router = super::Router::new(
             [
                 "DOMAIN,example.com,A",
@@ -772,7 +777,7 @@ mod tests {
                 ("apps".to_owned(), provider(&["PROCESS-NAME,curl"])),
                 ("sites".to_owned(), provider(&["DOMAIN,example.org"])),
             ]),
-            Arc::new(MockClashResolver::new()),
+            Arc::new(resolver),
             None,
             None,
             None,
