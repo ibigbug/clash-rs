@@ -17,6 +17,7 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
+use arc_swap::ArcSwap;
 use futures::{SinkExt, StreamExt};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
 // of the crate.
@@ -45,7 +46,7 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    mode: Arc<RwLock<RunMode>>,
+    mode: Arc<ArcSwap<RunMode>>,
     manager: Arc<Manager>,
     tcp_buffer_size: usize,
 }
@@ -69,7 +70,7 @@ impl Dispatcher {
             outbound_manager,
             router,
             resolver,
-            mode: Arc::new(RwLock::new(mode)),
+            mode: Arc::new(ArcSwap::from_pointee(mode)),
             manager: statistics_manager,
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
         }
@@ -78,11 +79,11 @@ impl Dispatcher {
     pub async fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        *self.mode.write().await = mode;
+        self.mode.store(Arc::new(mode));
     }
 
     pub async fn get_mode(&self) -> RunMode {
-        *self.mode.read().await
+        **self.mode.load()
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -127,7 +128,7 @@ impl Dispatcher {
 
         sess.destination = dest.clone();
 
-        let mode = *self.mode.read().await;
+        let mode = **self.mode.load();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -321,7 +322,7 @@ impl Dispatcher {
                 }
                 let src_addr = packet.src_addr.clone().must_into_socket_addr();
 
-                let mode = *mode.read().await;
+                let mode = **mode.load();
                 let route_key = RouteKey {
                     src_addr,
                     dst_addr: packet.dst_addr.clone(),
@@ -941,7 +942,10 @@ impl TimeoutUdpSessionManager {
         item: (UdpPacket, SocksAddr),
         start: impl FnOnce(PacketReceiver, Activity) -> JoinHandle<()>,
     ) {
-        let sender = {
+        let live = self.map.read().await.get_live_sender(&key, &handlers);
+        let sender = if let Some(sender) = live {
+            sender
+        } else {
             let mut map = self.map.write().await;
             match map.get_outbound_sender_mut(&key, &handlers) {
                 Some(sender) => sender,
@@ -1040,6 +1044,18 @@ impl OutboundHandleMap {
                 activity,
             },
         );
+    }
+
+    /// The sender of a live association for `key`; never evicts.
+    fn get_live_sender(
+        &self,
+        key: &OutboundHandleKey,
+        handlers: &UdpSessionHandlers,
+    ) -> Option<OutboundPacketSender> {
+        self.0
+            .get(key)
+            .filter(|val| !val.sender.is_closed() && val.handlers.matches(handlers))
+            .map(|val| val.sender.clone())
     }
 
     fn get_outbound_sender_mut(
