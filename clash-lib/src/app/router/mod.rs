@@ -126,6 +126,7 @@ impl Router {
         // must not retry, or a DNS outage costs one timeout per rule.
         let mut resolve_attempted = false;
         let mut process_attempted = false;
+        self.populate_geo(sess);
 
         for r in self.rules.iter() {
             // Resolve IP when needed
@@ -142,10 +143,8 @@ impl Router {
                     sess.asn = None;
                     sess.asn_number = None;
                 }
+                self.populate_geo(sess);
             }
-
-            // Lookup geo information with guard clause
-            self.populate_geo(sess);
 
             if !process_attempted && r.matcher.should_find_process() {
                 process_attempted = true;
@@ -404,10 +403,7 @@ pub fn map_rule_type(
             domain_keyword,
             target,
             ..
-        } => Box::new(DomainKeyword {
-            keyword: domain_keyword,
-            target,
-        }),
+        } => Box::new(DomainKeyword::new(domain_keyword, target)),
         RuleKind::IpCidr { ipnet, target, .. } => Box::new(IpCidr {
             ipnet,
             target,
@@ -855,6 +851,47 @@ mod tests {
         };
         assert_eq!(router.match_route(&mut sess).await.0, "MATCH");
         assert_eq!(sess.resolved_ip, None);
+    }
+
+    /// The country is looked up once per IP and shared by every GEOIP rule.
+    #[tokio::test]
+    async fn geoip_rules_share_one_country_lookup() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .times(1)
+            .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+        let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
+        mmdb.expect_lookup_country().times(1).returning(|_| {
+            std::result::Result::Ok(crate::common::mmdb::MmdbLookupCountry {
+                country_code: "CN".to_owned(),
+            })
+        });
+
+        let router = super::Router::new(
+            vec![
+                RuleType::try_from("GEOIP,JP,JAPAN".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,other.example,OTHER".to_owned()).unwrap(),
+                RuleType::try_from("GEOIP,CN,DIRECT".to_owned()).unwrap(),
+            ],
+            Default::default(),
+            Arc::new(resolver),
+            Some(Arc::new(mmdb)),
+            None,
+            None,
+            String::new(),
+        )
+        .await;
+
+        let mut sess = Session {
+            destination: crate::session::SocksAddr::Domain(
+                "internal.example".to_owned(),
+                443,
+            ),
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut sess).await.0, "DIRECT");
+        assert_eq!(sess.country.as_deref(), Some("CN"));
     }
 
     #[tokio::test]
