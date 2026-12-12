@@ -16,6 +16,8 @@ mixed-port: 7892        # Combined HTTP + SOCKS5 port
 
 # redir-port: 7893      # Linux transparent proxy — redirect mode (requires root)
 # tproxy-port: 7894     # Linux transparent proxy — tproxy mode (requires root)
+                        # As a LAN gateway it needs allow-lan: true; with
+                        # allow-lan off only this host's own traffic is accepted.
 
 # HTTP and SOCKS5 inbound authentication (applies to port/socks-port/mixed-port)
 # authentication:
@@ -291,6 +293,7 @@ listeners:
   #   listen: 0.0.0.0
   #   port: 7893
   #   udp: true
+  #   allow-lan: true               # LAN gateway: allow-lan applies to tproxy too
 
   # Linux redir (requires CAP_NET_ADMIN):
   # - name: redir-in

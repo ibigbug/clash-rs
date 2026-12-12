@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# LAN clients (PREROUTING below) reach the listener only with `allow-lan: true`
+# in the clash-rs config: allow-lan applies to TPROXY, and with it off only
+# this host's own traffic (OUTPUT) is accepted.
+
 ### IPv4 RULES
 
 TPROXY_IP=127.0.0.1
