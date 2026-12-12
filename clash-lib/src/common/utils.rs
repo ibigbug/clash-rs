@@ -88,6 +88,20 @@ where
     serializer.serialize_u128(duration.as_millis())
 }
 
+/// Replaces `path` through a synced temp file in the same directory.
+/// Blocking.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub async fn download<P>(
     url: &str,
     path: P,
