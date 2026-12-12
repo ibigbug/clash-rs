@@ -7,13 +7,13 @@ Run commands from `tests/qemu`. Run the host-side tests for artifact selection a
 [pyproject.toml](../../../tests/qemu/pyproject.toml) pins `qemu-test`. Profiles come from `QEMU_TEST_CONFIG` or `~/.config/qemu-test/guests.toml`. See the [qemu-test profile guide](https://github.com/rust-proxy/qemu-test/blob/main/README.md#guest-profiles-and-commands) for configuration.
 
 - **Windows x64** needs a Windows base disk with QEMU Guest Agent enabled. Each test boots a private overlay. When moving an existing qcow2 baseline, preserve the relative paths of all its backing files. With Hyper-V Podman, `share` and `engine_share` point to the same directory from the controller and engine. The engine caches the disk chain on first use.
-- **Windows ARM64** needs an installed base volume, which defaults to `clashqa-windows-arm`. The test boots a private copy of that volume.
+- **Windows ARM64** needs an installed base volume, which defaults to `windows-arm64`. The test boots a private copy of that volume.
 - **macOS x64** needs a compatible Apple host and an x86_64 guest with SSH and noninteractive `sudo -n` for the test binaries. Pass `--ssh-host` to use an OpenSSH alias in place of `--profile`.
 
-To create a Windows ARM64 baseline, use a new volume name. The installation stores the [guest scripts](../../../tests/qemu/guests/windows-arm/) in the baseline. Install a new baseline after modifying these scripts.
+To create a Windows ARM64 baseline, use a new volume name. The [guest scripts](../../../tests/qemu/guests/windows-arm/) and the runner use `QEMUTEST` as the result disk label. If an older baseline expects a different label, update its scripts and startup task or install a fresh baseline. Renaming the Podman volume alone leaves the old task in place.
 
 ```sh
-uv run python windows_arm.py --iso ./windows-arm64.iso --connection podman-engine --volume clashqa-windows-arm
+uv run python windows_arm.py --iso ./windows-arm64.iso --connection podman-engine --volume windows-arm64
 ```
 
 ## Run guest tests

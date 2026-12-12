@@ -6,6 +6,12 @@ import pytest
 from qemu_test.libtest import exact_args
 
 from guest.test_tun import MACOS_DNS, MACOS_RELOAD, run_macos
+from windows_arm import OEM, REPORT_LABEL
+
+
+def test_arm_installer_uses_host_report_label():
+    installer = (OEM / "install.bat").read_text(encoding="utf-8")
+    assert f'-Label {REPORT_LABEL}"' in installer
 
 
 @pytest.mark.parametrize(
