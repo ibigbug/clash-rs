@@ -95,11 +95,15 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut tmp, data)?;
-    tmp.as_file().sync_all()?;
-    if tmp.into_temp_path().persist(path).is_err() {
-        // Windows refuses to replace a file another process holds open.
+    let staged = (|| {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut tmp, data)?;
+        tmp.as_file().sync_all()?;
+        tmp.into_temp_path().persist(path).map_err(|e| e.error)
+    })();
+    if staged.is_err() {
+        // In place, as before: the directory may not be writable, or Windows
+        // refuses to replace a file another process holds open.
         std::fs::write(path, data)?;
     }
     Ok(())

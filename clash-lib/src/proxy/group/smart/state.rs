@@ -232,7 +232,10 @@ impl SmartState {
     /// [`Self::cleanup_stale`], at most once per whole Unix second. Penalty
     /// decay counts whole seconds, so a second run within one changes nothing.
     pub fn cleanup_stale_if_due(&mut self) {
-        let now = current_timestamp_secs();
+        self.cleanup_stale_if_due_at(current_timestamp_secs());
+    }
+
+    fn cleanup_stale_if_due_at(&mut self, now: u64) {
         if self.last_cleanup_secs == Some(now) {
             return;
         }
@@ -293,15 +296,14 @@ mod tests {
         let mut state = SmartState::new();
         // A zero penalty is negligible, so a cleanup drops it.
         state.get_penalty_mut("a");
-        state.cleanup_stale_if_due();
+        state.cleanup_stale_if_due_at(100);
         assert!(state.get_penalty("a").is_none());
 
         state.get_penalty_mut("b");
-        state.cleanup_stale_if_due();
+        state.cleanup_stale_if_due_at(100);
         assert!(state.get_penalty("b").is_some());
 
-        state.last_cleanup_secs = state.last_cleanup_secs.map(|s| s - 1);
-        state.cleanup_stale_if_due();
+        state.cleanup_stale_if_due_at(101);
         assert!(state.get_penalty("b").is_none());
     }
 

@@ -284,7 +284,8 @@ impl CacheFile {
             },
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
-                (Db::default(), false)
+                // e.g. invalid UTF-8; a missing file stays unwritten until used
+                (Db::default(), e.kind() == std::io::ErrorKind::InvalidData)
             }
         };
 
