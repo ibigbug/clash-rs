@@ -8,7 +8,7 @@ use crate::{
     proxy::{
         datagram::UdpPacket,
         dns_hijack::DnsHijacker,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_socket},
+        utils::{ToCanonical, try_create_dualstack_socket},
     },
     session::{Network, Session, Type},
 };
@@ -108,7 +108,7 @@ impl InboundHandlerTrait for TproxyInbound {
                 continue;
             }
 
-            if let Err(e) = apply_tcp_options(&socket) {
+            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
                 warn!("tproxy apply_tcp_options failed: {e}");
                 continue;
             }

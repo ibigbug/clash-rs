@@ -189,6 +189,14 @@ impl EnhancedResolver {
         interface: Option<SharedOutboundInterface>,
     ) -> Self {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
+        // Bootstrap must keep the instance's DIRECT socket settings without
+        // seeing any proxies whose own names might need resolution.
+        let direct = outbounds
+            .read()
+            .await
+            .get(crate::config::internal::proxy::PROXY_DIRECT)
+            .cloned();
+        let bootstrap = crate::proxy::utils::direct_only_registry(direct);
 
         let default_resolver = Arc::new(EnhancedResolver {
             pending_lookups: Default::default(),
@@ -197,7 +205,7 @@ impl EnhancedResolver {
             main: make_clients(
                 cfg.default_nameserver.clone(),
                 None,
-                Arc::new(RwLock::new(std::collections::HashMap::new())),
+                bootstrap.clone(),
                 edns_client_subnet.clone(),
                 cfg.fw_mark,
                 // default-nameserver is the bootstrap path used to resolve
@@ -227,7 +235,7 @@ impl EnhancedResolver {
                 let clients = make_clients(
                     proxy_resolver,
                     Some(default_resolver.clone()),
-                    Arc::new(RwLock::new(std::collections::HashMap::new())),
+                    bootstrap,
                     edns_client_subnet.clone(),
                     cfg.fw_mark,
                     // proxy-server-nameserver resolves the proxies themselves;

@@ -26,10 +26,7 @@ use crate::{
         AnyOutboundHandler, Plugins, anytls,
         direct::{self},
         hysteria2, reject, socks, trojan,
-        utils::{
-            DirectConnector, OutboundHandlerRegistry, ProxyConnector,
-            RemoteConnector,
-        },
+        utils::{OutboundHandlerRegistry, ProxyConnector, RemoteConnector},
         vless, vmess,
     },
 };
@@ -91,6 +88,7 @@ impl ProxySetProvider {
         #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
         plugins: Plugins,
     ) -> anyhow::Result<Self> {
+        let direct = hc.proxy_manager.direct;
         let hc = Arc::new(hc);
 
         if hc.auto() {
@@ -118,6 +116,7 @@ impl ProxySetProvider {
                 let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
                 let registry = registry.clone();
                 Box::pin(async move {
+                    direct.install(&input).await;
                     if let Some(registry) = registry.as_ref().and_then(Weak::upgrade)
                     {
                         let reg = registry.read().await;
@@ -140,7 +139,7 @@ impl ProxySetProvider {
                                         .or_insert_with(|| {
                                             Arc::new(ProxyConnector::new(
                                                 outbound,
-                                                Box::new(DirectConnector::new()),
+                                                Box::new(direct),
                                             ))
                                         });
                                     handler
@@ -214,9 +213,10 @@ impl ProxySetProvider {
                             root.outbound(&mut x)?;
                         }
                         match x {
-                            OutboundProxyProtocol::Direct(d) => {
-                                Ok(Arc::new(direct::Handler::new(&d.name)) as _)
-                            }
+                            OutboundProxyProtocol::Direct(d) => Ok(Arc::new(
+                                direct::Handler::with_connector(&d.name, direct),
+                            )
+                                as _),
                             OutboundProxyProtocol::Reject(r) => {
                                 Ok(Arc::new(reject::Handler::new(&r.name)) as _)
                             }
@@ -262,7 +262,10 @@ impl ProxySetProvider {
                             }
                             #[cfg(feature = "onion")]
                             OutboundProxyProtocol::Tor(tor) => {
-                                let h: tor::Handler = tor.try_into()?;
+                                let h = tor::Handler::from_config(
+                                    &tor,
+                                    direct.disable_keep_alive,
+                                )?;
                                 Ok(Arc::new(h) as _)
                             }
                             #[cfg(feature = "tuic")]

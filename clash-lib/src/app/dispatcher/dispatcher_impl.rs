@@ -75,6 +75,20 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn direct_connector(&self) -> crate::proxy::utils::DirectConnector {
+        self.outbound_manager.direct_connector()
+    }
+
+    pub(crate) fn apply_tcp_options(
+        &self,
+        stream: &tokio::net::TcpStream,
+    ) -> std::io::Result<()> {
+        crate::proxy::utils::apply_tcp_options(
+            stream,
+            self.direct_connector().disable_keep_alive,
+        )
+    }
+
     pub async fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 

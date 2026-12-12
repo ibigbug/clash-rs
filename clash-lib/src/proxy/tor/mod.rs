@@ -31,6 +31,7 @@ struct CustomTcpProvider<T> {
     iface: Option<crate::app::net::OutboundInterface>,
     #[allow(dead_code)]
     so_mark: Option<SocketMark>,
+    disable_keep_alive: bool,
 }
 
 #[async_trait]
@@ -53,6 +54,7 @@ where
             *addr,
             self.iface.as_ref(),
             self.so_mark,
+            self.disable_keep_alive,
         )
         .await?;
         Ok(stream.into())
@@ -96,7 +98,10 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(opts: HandlerOptions) -> Result<Self, crate::Error> {
+    pub fn new(
+        opts: HandlerOptions,
+        disable_keep_alive: bool,
+    ) -> Result<Self, crate::Error> {
         let rt =
             tor_rtcompat::PreferredRuntime::current().map_err(crate::Error::Io)?;
         let iface = match opts.interface.as_deref() {
@@ -116,6 +121,7 @@ impl Handler {
             inner: rt.clone(),
             iface,
             so_mark,
+            disable_keep_alive,
         };
         let custom_rt = rt.with_tcp_provider(tcp_rt);
 

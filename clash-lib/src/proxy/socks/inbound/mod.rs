@@ -7,7 +7,7 @@ use crate::{
     common::auth::ThreadSafeAuthenticator,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
+        utils::{ToCanonical, try_create_dualstack_tcplistener},
     },
     session::{Network, Session, Type},
 };
@@ -95,7 +95,7 @@ impl InboundHandlerTrait for SocksInbound {
                     continue;
                 }
             }
-            if let Err(e) = apply_tcp_options(&socket) {
+            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
                 warn!("socks apply_tcp_options failed: {e}");
                 continue;
             }

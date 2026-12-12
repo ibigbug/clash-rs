@@ -58,6 +58,30 @@ impl Router {
         geodata: Option<GeoDataLookup>,
         cwd: String,
     ) -> Self {
+        Self::new_with_direct_connector(
+            rules,
+            rule_providers,
+            dns_resolver,
+            country_mmdb,
+            asn_mmdb,
+            geodata,
+            cwd,
+            Default::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_with_direct_connector(
+        rules: Vec<RuleType>,
+        rule_providers: HashMap<String, RuleProviderDef>,
+        dns_resolver: ThreadSafeDNSResolver,
+        country_mmdb: Option<MmdbLookup>,
+        asn_mmdb: Option<MmdbLookup>,
+        geodata: Option<GeoDataLookup>,
+        cwd: String,
+        direct: crate::proxy::utils::DirectConnector,
+    ) -> Self {
         if asn_mmdb.is_none()
             && rules.iter().any(|rule| match rule.kind() {
                 RuleKind::IpAsn { .. } => true,
@@ -79,6 +103,7 @@ impl Router {
             country_mmdb.clone(),
             geodata.clone(),
             cwd,
+            direct,
         )
         .await
         .ok();
@@ -237,6 +262,7 @@ impl Router {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         cwd: String,
+        direct: crate::proxy::utils::DirectConnector,
     ) -> Result<(), Error> {
         for (name, provider) in rule_providers.into_iter() {
             match provider {
@@ -249,7 +275,8 @@ impl Router {
                         Some(cwd.clone()),
                         http.header,
                         resolver.clone(),
-                    );
+                    )
+                    .with_direct_connector(direct);
 
                     // Default to yaml if not specified
                     let format = http.format.unwrap_or_default();
