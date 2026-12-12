@@ -1314,6 +1314,18 @@ async fn egress_uncached(
                 audit::Egress::Unknown
             };
         }
+        if matches!(h.proto(), OutboundType::UrlTest) {
+            // Its active-proxy lookup commits a selection, and it can switch
+            // at any time, so judge it by its members.
+            let mut all = vec![];
+            for m in g.get_proxies().await {
+                all.push(egress_of_handler(m, depth - 1, memo.clone()).await);
+            }
+            return match all.first() {
+                Some(e) if all.iter().all(|x| x == e) => *e,
+                _ => audit::Egress::Unknown,
+            };
+        }
         match g.get_active_proxy().await {
             Some(next) => egress_of_handler(next, depth - 1, memo.clone()).await,
             None => audit::Egress::Unknown,
