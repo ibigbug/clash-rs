@@ -158,6 +158,7 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
 
+        let connector = self.connector.read().await.clone();
         let wg = wireguard::WireguardTunnel::new(
             Config {
                 private_key: self
@@ -192,7 +193,7 @@ impl Handler {
             recv_pair.0,
             send_pair.1,
             resolver.clone(),
-            self.connector.read().await.as_ref().cloned(),
+            connector,
             sess,
         )
         .await

@@ -128,7 +128,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let dialer = self.connector.read().await;
+        let dialer = self.connector.read().await.clone();
 
         if let Some(dialer) = dialer.as_ref() {
             debug!("{:?} is connecting via {:?}", self, dialer);
@@ -150,7 +150,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let dialer = self.connector.read().await;
+        let dialer = self.connector.read().await.clone();
 
         if let Some(dialer) = dialer.as_ref() {
             debug!("{:?} is connecting via {:?}", self, dialer);

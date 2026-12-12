@@ -236,7 +236,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let dialer = self.connector.read().await;
+        let dialer = self.connector.read().await.clone();
 
         self.connect_stream_with_connector(
             sess,
