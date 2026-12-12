@@ -614,7 +614,10 @@ async fn relay_udp_session<W, R>(
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
-    let mut last_orig_addr: Option<SocksAddr> = None;
+    // Only kept while the session has had a single destination: with several,
+    // an unmatched reply cannot be attributed.
+    let mut sole_orig: Option<SocksAddr> = None;
+    let mut many_origs = false;
     loop {
         tokio::select! {
             // local -> remote
@@ -632,7 +635,16 @@ async fn relay_udp_session<W, R>(
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
                 }
-                last_orig_addr = Some(orig);
+                if !many_origs {
+                    match &sole_orig {
+                        None => sole_orig = Some(orig),
+                        Some(o) if *o != orig => {
+                            sole_orig = None;
+                            many_origs = true;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 match remote_w.send(packet).await {
                     Ok(_) => {}
                     // The outbound can never send
@@ -665,12 +677,12 @@ async fn relay_udp_session<W, R>(
                     orig_map.get(&packet.src_addr).cloned()
                 {
                     packet.src_addr = orig;
-                } else if !orig_map.is_empty() {
+                } else if !orig_map.is_empty()
+                    && let Some(ref fallback) = sole_orig
+                {
                     // Proxy didn't echo dst_addr as src —
                     // best-effort for single-dest flows.
-                    if let Some(ref fallback) = last_orig_addr {
-                        packet.src_addr = fallback.clone();
-                    }
+                    packet.src_addr = fallback.clone();
                 }
                 packet.dst_addr = sess.source.into();
                 trace!(
@@ -1277,6 +1289,62 @@ mod tests {
         let map = mgr.map.read().await;
         let val = map.0.get(&udp_key()).expect("reply-only session expired");
         assert!(!val.rw_handle.is_finished());
+    }
+
+    /// Replies the proxy does not attribute (real upstream IP as source) are
+    /// mapped back to the fake IP only when the session has a single target.
+    #[tokio::test]
+    async fn unmatched_reply_falls_back_only_for_single_target() {
+        async fn reply_src(targets: &[(&str, &str)]) -> SocksAddr {
+            let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel(8);
+            let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
+            let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(8);
+            let sink = futures::sink::drain().sink_map_err(
+                |e: std::convert::Infallible| -> std::io::Error { match e {} },
+            );
+            let sess = Session {
+                source: src(),
+                ..Default::default()
+            };
+            let handle = tokio::spawn(relay_udp_session(
+                sink,
+                reply_rx,
+                fwd_rx,
+                local_tx,
+                sess,
+                Activity::new(),
+            ));
+            for (fake, domain) in targets {
+                let fake: SocksAddr = fake.parse().unwrap();
+                let dest = SocksAddr::Domain(domain.to_string(), 443);
+                fwd_tx
+                    .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
+                    .await
+                    .unwrap();
+            }
+            tokio::task::yield_now().await;
+            let real: SocksAddr = "9.9.9.9:443".parse().unwrap();
+            reply_tx
+                .send(UdpPacket::new(b"r".to_vec(), real, src().into()))
+                .await
+                .unwrap();
+            let reply = local_rx.recv().await.unwrap();
+            handle.abort();
+            reply.src_addr
+        }
+
+        assert_eq!(
+            reply_src(&[("198.18.0.1:443", "a.example")]).await,
+            "198.18.0.1:443".parse().unwrap()
+        );
+        assert_eq!(
+            reply_src(&[
+                ("198.18.0.1:443", "a.example"),
+                ("198.18.0.2:443", "b.example")
+            ])
+            .await,
+            "9.9.9.9:443".parse().unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
