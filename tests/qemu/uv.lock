@@ -14,7 +14,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pytest", specifier = "==9.2.0" },
-    { name = "qemu-test", git = "https://github.com/rust-proxy/qemu-test.git?rev=7c48c72f76c215ba98d551e5c10941908204e7ee" },
+    { name = "qemu-test", git = "https://github.com/rust-proxy/qemu-test.git?rev=6cedf355071b3e5206a9d9fde002587696ee6930" },
 ]
 
 [[package]]
@@ -81,4 +81,4 @@ wheels = [
 [[package]]
 name = "qemu-test"
 version = "0.1.0"
-source = { git = "https://github.com/rust-proxy/qemu-test.git?rev=7c48c72f76c215ba98d551e5c10941908204e7ee#7c48c72f76c215ba98d551e5c10941908204e7ee" }
+source = { git = "https://github.com/rust-proxy/qemu-test.git?rev=6cedf355071b3e5206a9d9fde002587696ee6930#6cedf355071b3e5206a9d9fde002587696ee6930" }

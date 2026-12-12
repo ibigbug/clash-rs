@@ -10,7 +10,8 @@ from artifacts import HERE
 from tun_probe import check_dll, verify_arm
 
 OEM = HERE / "guests/windows-arm"
-DEFAULT_VOLUME = "clashqa-windows-arm"
+DEFAULT_VOLUME = "windows-arm64"
+REPORT_LABEL = "QEMUTEST"
 
 
 def run_windows_arm(
@@ -57,7 +58,7 @@ def run_windows_arm(
             oem={name: OEM / name for name in ("install.bat", "run.ps1", "extra.ps1")},
             files=files,
             reboots=reboots,
-            label="CLASHQA",
+            label=REPORT_LABEL,
             timeout=timeout,
             evidence=evidence,
             on_report=on_report,
