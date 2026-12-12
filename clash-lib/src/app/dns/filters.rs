@@ -39,10 +39,7 @@ impl FallbackIPFilter for GeoIPFilter {
             return true;
         };
         match mmdb.lookup_country(*ip) {
-            Ok(country) => {
-                !country.country_code.is_empty()
-                    && !country.country_code.eq_ignore_ascii_case(&self.0)
-            }
+            Ok(country) => country.has_code() && !country.matches(&self.0),
             Err(_) => false,
         }
     }
@@ -123,6 +120,7 @@ mod tests {
             };
             Ok(MmdbLookupCountry {
                 country_code: code.to_owned(),
+                ..Default::default()
             })
         });
         let lock = Arc::new(OnceLock::new());
