@@ -61,41 +61,41 @@ pub async fn copy_bidirectional(
     // zero copy is only available on linux
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     {
-        // for zero copy, we need to track the download and upload amount with
-        // the assistance of the tracker it's somehow ugly, but i could
-        // not figure out a better way
-        let trackers = b.trackers();
-        // for socks5 & http listener, a is a raw TcpStream
-        let a_raw = a.underlying_socket();
-        // for direct outbound handler **without further chains**, b is a
-        // chained stream wrapper over tcpstream
-        let b_raw = b.underlying_socket();
-        match (a_raw, b_raw, trackers) {
-            // zero copy is only available when both streams are raw TcpStream
-            // and tracking is installed
-            (Some(a), Some(b), Some((r_tracker, w_tracker))) => {
-                tracing::trace!("using zero copy for bidirectional copy");
-                zero_copy_bidirectional(
+        // splice when both ends are raw TcpStreams (socks5/http listener on
+        // one side, direct outbound without chains on the other) and tracking
+        // is installed; the trackers do the byte accounting the wrapper would
+        if a.underlying_socket().is_some()
+            && b.underlying_socket().is_some()
+            && let Some((r_tracker, w_tracker)) = b.trackers()
+            && let Some(closed) = b.take_close_notify()
+            && let (Some(a), Some(b)) =
+                (a.underlying_socket(), b.underlying_socket())
+        {
+            tracing::trace!("using zero copy for bidirectional copy");
+            return tokio::select! {
+                res = zero_copy_bidirectional(
                     a,
                     b,
                     r_tracker,
                     w_tracker,
                     a_to_b_timeout_duration,
                     b_to_a_timeout_duration,
-                )
-                .await
-            }
-            _ => {
-                copy_buf_bidirectional_with_timeout(
-                    &mut a,
-                    &mut b,
-                    size,
-                    a_to_b_timeout_duration,
-                    b_to_a_timeout_duration,
-                )
-                .await
-            }
+                ) => res,
+                // the wrapper's close-notify is not polled on this path
+                _ = closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "connection closed",
+                ))),
+            };
         }
+        copy_buf_bidirectional_with_timeout(
+            &mut a,
+            &mut b,
+            size,
+            a_to_b_timeout_duration,
+            b_to_a_timeout_duration,
+        )
+        .await
     }
     #[cfg(not(all(target_os = "linux", feature = "zero_copy")))]
     {
@@ -107,5 +107,58 @@ pub async fn copy_bidirectional(
             b_to_a_timeout_duration,
         )
         .await
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "zero_copy"))]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::{
+        app::dispatcher::{
+            InstrumentedStream, InstrumentedStreamWrapper,
+            StatisticsManager as Manager,
+        },
+        session::Session,
+    };
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        (c, s)
+    }
+
+    #[tokio::test]
+    async fn splice_ends_on_manager_close() {
+        let (_client, a) = tcp_pair().await;
+        let (b, _server) = tcp_pair().await;
+        let manager = Manager::new();
+        let mut b = InstrumentedStreamWrapper::new(b);
+        b.install_tracking(manager.clone(), Session::default(), None)
+            .await;
+        let id = b.tracker_info().unwrap().uuid;
+
+        let copy = tokio::spawn(copy_bidirectional(
+            Box::new(a),
+            Box::new(b),
+            4096,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        manager.close(id).await;
+
+        let res = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("spliced connection ignored close")
+            .unwrap();
+        assert!(
+            matches!(&res, Err(CopyBidirectionalError::Other(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
+            "{res:?}"
+        );
     }
 }

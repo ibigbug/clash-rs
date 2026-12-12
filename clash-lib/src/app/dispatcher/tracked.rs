@@ -216,6 +216,13 @@ pub trait InstrumentedStream: ProxyStream + Sync {
     )> {
         None
     }
+
+    /// Hand the close signal to the splice path, which bypasses this
+    /// wrapper's I/O. Returns `None` when tracking is not installed.
+    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
+    fn take_close_notify(&mut self) -> Option<Receiver<()>> {
+        None
+    }
 }
 
 pub type BoxedInstrumentedStream = Box<dyn InstrumentedStream>;
@@ -301,6 +308,17 @@ where
             });
             (r, w)
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
+    fn take_close_notify(&mut self) -> Option<Receiver<()>> {
+        let t = self.inst.tracking.as_mut()?;
+        // Already closed: a receiver whose sender is gone resolves at once.
+        Some(
+            t.close_notify
+                .take()
+                .unwrap_or_else(|| tokio::sync::oneshot::channel().1),
+        )
     }
 }
 
