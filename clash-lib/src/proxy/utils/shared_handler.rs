@@ -39,9 +39,14 @@ pub struct SharedOutboundHandler {
 /// Construct an `OutboundHandlerRegistry` that contains only the built-in
 /// DIRECT handler.  Useful for contexts (e.g. DHCP DNS probing) that always
 /// connect directly and should not trigger registry-miss warnings.
-pub fn direct_only_registry() -> OutboundHandlerRegistry {
+pub fn direct_only_registry(
+    direct: Option<AnyOutboundHandler>,
+) -> OutboundHandlerRegistry {
     let mut map = HashMap::new();
-    map.insert(PROXY_DIRECT.to_owned(), FALLBACK_DIRECT.clone());
+    map.insert(
+        PROXY_DIRECT.to_owned(),
+        direct.unwrap_or_else(|| FALLBACK_DIRECT.clone()),
+    );
     Arc::new(RwLock::new(map))
 }
 
@@ -51,19 +56,22 @@ impl SharedOutboundHandler {
     }
 
     async fn get_inner(&self) -> AnyOutboundHandler {
-        match self.registry.read().await.get(&self.name).cloned() {
+        let registry = self.registry.read().await;
+        match registry.get(&self.name).cloned() {
             Some(h) => h,
             None => {
                 // Only warn when the proxy name is not the well-known DIRECT
-                // constant.  DIRECT is never inserted into the registry
-                // explicitly, so a miss is expected and silent.
+                // constant. Standalone resolvers can have an empty registry.
                 if self.name != PROXY_DIRECT {
                     warn!(
                         proxy = %self.name,
                         "proxy not found in registry, falling back to DIRECT"
                     );
                 }
-                FALLBACK_DIRECT.clone()
+                registry
+                    .get(PROXY_DIRECT)
+                    .cloned()
+                    .unwrap_or_else(|| FALLBACK_DIRECT.clone())
             }
         }
     }

@@ -18,7 +18,6 @@ use tracing::{info, warn};
 use super::{
     datagram::{PacketDatagram, PacketIo, UdpPacket, check_sent},
     inbound::InboundHandlerTrait,
-    utils::apply_tcp_options,
 };
 
 #[derive(Clone)]
@@ -91,7 +90,7 @@ impl InboundHandlerTrait for TunnelInbound {
                 }
             };
 
-            if let Err(e) = apply_tcp_options(&socket) {
+            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
                 warn!("tunnel apply_tcp_options failed: {e}");
                 continue;
             }

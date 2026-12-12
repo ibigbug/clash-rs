@@ -25,6 +25,14 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
+    pub(crate) fn with_direct_connector(
+        mut self,
+        direct: crate::proxy::utils::DirectConnector,
+    ) -> Self {
+        self.http_client = self.http_client.with_direct_connector(direct);
+        self
+    }
+
     pub fn new<T: Into<Uri>, P: AsRef<Path>>(
         url: T,
         path: P,

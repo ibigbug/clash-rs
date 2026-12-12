@@ -8,7 +8,7 @@ use crate::{
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
+        utils::{ToCanonical, try_create_dualstack_tcplistener},
     },
 };
 use async_trait::async_trait;
@@ -96,7 +96,7 @@ impl InboundHandlerTrait for HttpInbound {
                 }
             }
 
-            if let Err(e) = apply_tcp_options(&socket) {
+            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
                 warn!("http apply_tcp_options failed: {e}");
                 continue;
             }

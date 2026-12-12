@@ -810,7 +810,12 @@ async fn create_components(
 
     debug!("initializing bootstrap outbounds");
 
-    let plain_outbounds = OutboundManager::load_plain_outbounds(
+    // Listeners and providers can start work before runtime activation.
+    // Each generation owns its socket policy from the first bootstrap dial.
+    let direct = proxy::utils::DirectConnector {
+        disable_keep_alive: config.general.disable_keep_alive,
+    };
+    let plain_outbounds = OutboundManager::load_plain_outbounds_with_connector(
         config
             .proxies
             .into_values()
@@ -821,7 +826,9 @@ async fn create_components(
             .collect(),
         &cwd,
         &plugins,
+        direct,
     );
+    direct.install(&plain_outbounds).await;
 
     // Create a shared outbound registry seeded with plain outbounds.
     // After OutboundManager is initialized it will be extended with all
@@ -836,7 +843,8 @@ async fn create_components(
 
     let client =
         new_http_client(system_resolver.clone(), Some(outbound_registry.clone()))
-            .map_err(|x| Error::DNSError(x.to_string()))?;
+            .map_err(|x| Error::DNSError(x.to_string()))?
+            .with_direct_connector(direct);
 
     // Download the dashboard if both `external-ui` and `external-ui-url` are
     // configured and the directory is absent or empty. This is done here so
@@ -909,6 +917,7 @@ async fn create_components(
                 config.general.routing_mask,
                 config.general.unified_delay,
                 default_interface.clone(),
+                direct,
             ),
             outbound_registry.clone(),
             plugins,
@@ -941,7 +950,7 @@ async fn create_components(
     // Rule providers compile GeoSite groups whenever they refresh.
     let keep_sites = !config.rule_providers.is_empty();
     let router = Arc::new(
-        Router::new(
+        Router::new_with_direct_connector(
             config.rules,
             config.rule_providers,
             dns_resolver.clone(),
@@ -949,6 +958,7 @@ async fn create_components(
             geo_databases.mmdb(Database::Asn),
             geo_databases.sites(),
             cwd.to_string_lossy().to_string(),
+            direct,
         )
         .await,
     );
@@ -1061,6 +1071,57 @@ mod tests {
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
+
+    #[tokio::test]
+    async fn tcp_keepalive_is_scoped_to_each_runtime_before_activation() {
+        use tokio::net::TcpListener;
+
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let build = |disabled| {
+            let config = Config::Str(format!("disable-keep-alive: {disabled}"))
+                .try_parse()
+                .unwrap();
+            super::create_components(
+                cwd.path().into(),
+                if disabled { "off.db" } else { "on.db" },
+                config,
+                None,
+            )
+        };
+        let on = build(false).await.unwrap();
+        let off = build(true).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Provider listeners already use this dispatcher during construction,
+        // before apply_runtime_settings runs for the incoming configuration.
+        let check = async |runtime: &super::RuntimeComponents, enabled: bool| {
+            let dispatcher = &runtime.dispatcher;
+            let stream = dispatcher
+                .direct_connector()
+                .connect_tcp(&[addr], None, None)
+                .await
+                .unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            let accepted = socket2::SockRef::from(&peer);
+            accepted.set_keepalive(!enabled).unwrap();
+            dispatcher.apply_tcp_options(&peer).unwrap();
+            assert_eq!(accepted.keepalive().unwrap(), enabled);
+            assert_eq!(
+                socket2::SockRef::from(&stream).keepalive().unwrap(),
+                enabled
+            );
+            assert!(peer.nodelay().unwrap() && stream.nodelay().unwrap());
+        };
+        check(&on, true).await;
+        check(&off, false).await;
+        check(&on, true).await;
+        on.stop_listeners().await;
+        drop(on);
+        check(&off, false).await;
+        off.stop_listeners().await;
+    }
 
     #[cfg(feature = "tun")]
     #[tokio::test(start_paused = true)]

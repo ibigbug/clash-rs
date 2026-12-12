@@ -188,7 +188,8 @@ impl InboundManager {
                         Some(cwd.as_str()),
                         header,
                         dns_resolver.clone(),
-                    );
+                    )
+                    .with_direct_connector(self.dispatcher.direct_connector());
                     (Arc::new(v), Duration::from_secs(http.interval.unwrap_or(86400)))
                 }
                 InboundProviderDef::File(InboundFileProvider { path, interval, .. }) => {

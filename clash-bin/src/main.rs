@@ -6,12 +6,14 @@
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 use human_panic::{Metadata, setup_panic};
-#[cfg(all(feature = "jemallocator", not(feature = "dhat-heap")))]
-use tikv_jemallocator::Jemalloc;
 
-#[cfg(all(feature = "jemallocator", not(feature = "dhat-heap")))]
+#[cfg(all(
+    feature = "jemallocator",
+    not(target_env = "msvc"),
+    not(feature = "dhat-heap")
+))]
 #[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Tune jemalloc for low-memory environments (e.g. routers with 128MB RAM).
 ///
@@ -25,7 +27,11 @@ static GLOBAL: Jemalloc = Jemalloc;
 /// traffic bursts.
 ///
 /// Override at runtime with `MALLOC_CONF=dirty_decay_ms:5000,...`.
-#[cfg(all(feature = "jemallocator", not(feature = "dhat-heap")))]
+#[cfg(all(
+    feature = "jemallocator",
+    not(target_env = "msvc"),
+    not(feature = "dhat-heap")
+))]
 fn tune_jemalloc() {
     // If MALLOC_CONF is explicitly provided by the user, honor it and avoid
     // overriding.
@@ -88,9 +94,6 @@ fn tune_jemalloc() {
         }
     }
 }
-
-#[cfg(not(all(feature = "jemallocator", not(feature = "dhat-heap"))))]
-fn tune_jemalloc() {}
 
 extern crate clash_lib as clash;
 
@@ -203,6 +206,11 @@ fn main() -> anyhow::Result<()> {
 
     // Tune jemalloc early so all subsequent allocations benefit from short
     // decay times (faster RSS reclamation on low-memory devices).
+    #[cfg(all(
+        feature = "jemallocator",
+        not(target_env = "msvc"),
+        not(feature = "dhat-heap")
+    ))]
     tune_jemalloc();
 
     // Those arguments are for compatibility with `mihomo`

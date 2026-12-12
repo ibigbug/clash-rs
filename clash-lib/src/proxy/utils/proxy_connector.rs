@@ -47,12 +47,43 @@ pub trait RemoteConnector: Send + Sync + Debug {
     ) -> std::io::Result<AnyOutboundDatagram>;
 }
 
-#[derive(Debug)]
-pub struct DirectConnector;
+#[derive(Debug, Clone, Copy)]
+pub struct DirectConnector {
+    pub(crate) disable_keep_alive: bool,
+}
+
+impl Default for DirectConnector {
+    fn default() -> Self {
+        Self {
+            disable_keep_alive: crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE,
+        }
+    }
+}
 
 impl DirectConnector {
-    pub fn new() -> Self {
-        Self
+    pub(crate) async fn connect_tcp(
+        &self,
+        addrs: &[SocketAddr],
+        iface: Option<&OutboundInterface>,
+        so_mark: Option<SocketMark>,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        new_tcp_stream_happy_eyeballs(addrs, iface, so_mark, self.disable_keep_alive)
+            .await
+    }
+
+    /// Install the instance default before bootstrap or provider health checks.
+    /// An explicit dialer replaces this connector once its target is available.
+    pub(crate) async fn install(self, handlers: &[AnyOutboundHandler]) {
+        let connector = Arc::new(self);
+        for handler in handlers {
+            // Plugins must fail closed until their configured dialer is ready.
+            if matches!(handler.proto(), crate::proxy::OutboundType::Plugin)
+                && handler.support_dialer().is_some()
+            {
+                continue;
+            }
+            handler.register_connector(connector.clone()).await;
+        }
     }
 }
 
@@ -60,7 +91,7 @@ pub static GLOBAL_DIRECT_CONNECTOR: LazyLock<Arc<dyn RemoteConnector>> =
     LazyLock::new(global_direct_connector);
 
 fn global_direct_connector() -> Arc<dyn RemoteConnector> {
-    Arc::new(DirectConnector::new())
+    Arc::new(DirectConnector::default())
 }
 
 #[async_trait]
@@ -96,7 +127,7 @@ impl RemoteConnector for DirectConnector {
             }
         };
 
-        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
+        self.connect_tcp(&addrs, iface, so_mark)
             .await
             .map(|x| Box::new(x) as _)
     }

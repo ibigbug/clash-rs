@@ -6,7 +6,7 @@ use crate::{
     session::{Network, Session},
 };
 
-use super::{http, inbound::InboundHandlerTrait, socks, utils::apply_tcp_options};
+use super::{http, inbound::InboundHandlerTrait, socks};
 use crate::common::errors::new_io_error;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -97,7 +97,7 @@ impl InboundHandlerTrait for MixedInbound {
                     continue;
                 }
             }
-            if let Err(e) = apply_tcp_options(&socket) {
+            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
                 warn!("mixed apply_tcp_options failed: {e}");
                 continue;
             }

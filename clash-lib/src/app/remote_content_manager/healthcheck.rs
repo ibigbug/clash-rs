@@ -51,7 +51,7 @@ pub struct HealthCheck {
     url: String,
     interval: u64,
     lazy: bool,
-    proxy_manager: ProxyManager,
+    pub(super) proxy_manager: ProxyManager,
     inner: Arc<tokio::sync::RwLock<HealCheckInner>>,
     last_touch: Arc<LastTouch>,
     /// Stops the background ticker. Cancelled when the `HealthCheck` is

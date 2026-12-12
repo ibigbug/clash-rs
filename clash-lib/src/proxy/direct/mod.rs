@@ -16,7 +16,7 @@ use crate::{
         OutboundHandler,
         datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
-        utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
+        utils::{DirectConnector, new_dual_stack_udp_socket},
     },
     session::Session,
 };
@@ -33,6 +33,7 @@ use futures::TryFutureExt;
 #[derive(Clone)]
 pub struct Handler {
     pub name: String,
+    connector: DirectConnector,
 }
 
 impl Debug for Handler {
@@ -43,8 +44,13 @@ impl Debug for Handler {
 
 impl Handler {
     pub fn new(name: &str) -> Self {
+        Self::with_connector(name, DirectConnector::default())
+    }
+
+    pub(crate) fn with_connector(name: &str, connector: DirectConnector) -> Self {
         Self {
             name: name.to_owned(),
+            connector,
         }
     }
 }
@@ -94,9 +100,10 @@ impl OutboundHandler for Handler {
                 }
             };
 
-        let s =
-            new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
-                .await?;
+        let s = self
+            .connector
+            .connect_tcp(&addrs, sess.iface.as_ref(), sess.so_mark)
+            .await?;
 
         let s = InstrumentedStreamWrapper::new(s);
         s.append_to_chain(self.name()).await;

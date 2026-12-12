@@ -130,6 +130,7 @@ pub struct General {
     pub mode: RunMode,
     pub log_level: LogLevel,
     pub unified_delay: bool,
+    pub disable_keep_alive: bool,
     pub ipv6: bool,
     pub interface: Option<Interface>,
     pub routing_mask: Option<SocketMark>,

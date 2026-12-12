@@ -136,6 +136,7 @@ struct ProxyState {
 /// ProxyManager is the latency registry.
 #[derive(Clone)]
 pub struct ProxyManager {
+    pub(crate) direct: crate::proxy::utils::DirectConnector,
     pub(crate) unified_delay: Arc<AtomicBool>,
     default_interface: Arc<RwLock<Option<OutboundInterface>>>,
     proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
@@ -213,6 +214,7 @@ impl ProxyManager {
             fw_mark,
             false,
             DEFAULT_OUTBOUND_INTERFACE.clone(),
+            Default::default(),
         )
     }
 
@@ -221,6 +223,7 @@ impl ProxyManager {
         fw_mark: Option<SocketMark>,
         unified_delay: bool,
         default_interface: Arc<RwLock<Option<OutboundInterface>>>,
+        direct: crate::proxy::utils::DirectConnector,
     ) -> Self {
         let backoff_rounds = std::env::var("CLASH_RS_BACKOFF_ROUNDS")
             .ok()
@@ -233,6 +236,7 @@ impl ProxyManager {
             .filter(|v: &usize| *v > 0)
             .unwrap_or(8);
         Self {
+            direct,
             unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
             default_interface,

@@ -46,6 +46,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
         mode: c.mode,
         log_level: c.log_level,
         unified_delay: c.unified_delay,
+        disable_keep_alive: c.disable_keep_alive,
         ipv6: c.ipv6,
         interface: c.interface.as_ref().map(|iface| {
             if let Ok(addr) = iface.parse::<IpAddr>() {
@@ -68,6 +69,22 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_keepalive_defaults_and_overrides() {
+        for (yaml, disabled) in [
+            ("{}", cfg!(any(target_os = "android", target_os = "ios"))),
+            ("disable-keep-alive: false", false),
+            ("disable-keep-alive: true", true),
+        ] {
+            let config = def::check_unknown_fields(yaml).unwrap();
+            assert_eq!(
+                convert(&config).unwrap().disable_keep_alive,
+                disabled,
+                "{yaml}"
+            );
+        }
+    }
 
     #[test]
     fn controller_cors_config_precedence() {

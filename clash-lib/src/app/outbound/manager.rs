@@ -335,6 +335,10 @@ impl OutboundManager {
         self.proxy_manager.stop();
     }
 
+    pub(crate) fn direct_connector(&self) -> DirectConnector {
+        self.proxy_manager.direct
+    }
+
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
         &self.proxy_manager.unified_delay
     }
@@ -376,7 +380,7 @@ impl OutboundManager {
                     connectors.entry(connector_name).or_insert_with(|| {
                         Arc::new(ProxyConnector::new(
                             outbound,
-                            Box::new(DirectConnector::new()),
+                            Box::new(self.direct_connector()),
                         ))
                     });
                 handler.register_connector(connector.clone()).await;
@@ -394,6 +398,19 @@ impl OutboundManager {
     /// that call sites stay feature-independent.
     pub fn load_plain_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
+        cwd: &std::path::Path,
+        plugins: &Plugins,
+    ) -> Vec<AnyOutboundHandler> {
+        Self::load_plain_outbounds_with_connector(
+            outbounds,
+            cwd,
+            plugins,
+            DirectConnector::default(),
+        )
+    }
+
+    pub(crate) fn load_plain_outbounds_with_connector(
+        outbounds: Vec<OutboundProxyProtocol>,
         #[cfg_attr(
             not(any(feature = "tailscale", feature = "naive")),
             allow(unused_variables)
@@ -401,12 +418,14 @@ impl OutboundManager {
         cwd: &std::path::Path,
         #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
         plugins: &Plugins,
+        direct: DirectConnector,
     ) -> Vec<AnyOutboundHandler> {
         outbounds
             .into_iter()
             .filter_map(|outbound| match outbound {
                 OutboundProxyProtocol::Direct(d) => {
-                    Some(Arc::new(direct::Handler::new(&d.name)) as _)
+                    Some(Arc::new(direct::Handler::with_connector(&d.name, direct))
+                        as _)
                 }
                 OutboundProxyProtocol::Reject(r) => {
                     Some(Arc::new(reject::Handler::new(&r.name)) as _)
@@ -522,7 +541,7 @@ impl OutboundManager {
                 #[cfg(feature = "onion")]
                 OutboundProxyProtocol::Tor(tor) => {
                     let name = tor.name.clone();
-                    tor.try_into()
+                    tor::Handler::from_config(&tor, direct.disable_keep_alive)
                         .map(|x: tor::Handler| Arc::new(x) as _)
                         .inspect_err(|e| {
                             error!("failed to load tor outbound {}: {}", name, e);
@@ -806,6 +825,7 @@ impl OutboundManager {
                         proto.name.clone(),
                         relay::Handler::new(
                             relay::HandlerOptions {
+                                direct: proxy_manager.direct,
                                 name: proto.name.clone(),
                                 common_opts: crate::proxy::HandlerCommonOptions {
                                     icon: proto.icon.clone(),
@@ -1076,7 +1096,8 @@ impl OutboundManager {
                         Some(cwd.as_str()),
                         header,
                         resolver.clone(),
-                    );
+                    )
+                    .with_direct_connector(proxy_manager.direct);
                     (
                         Arc::new(vehicle) as ThreadSafeProviderVehicle,
                         http.interval.unwrap_or(86400),
