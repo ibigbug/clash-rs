@@ -383,15 +383,23 @@ impl Handler {
         let mut current_alive = false;
         let mut current_tripped = false;
         let mut current_delay = Duration::MAX;
-        for (index, proxy) in proxies.iter().enumerate() {
-            let (alive, delay) =
-                proxy_manager.alive_and_last_delay(proxy.name()).await;
-            let is_tripped = if let Ok(cb) = self.circuit_breaker.lock() {
-                cb.is_tripped(proxy.name(), now)
-            } else {
-                false
-            };
-
+        let health = proxy_manager
+            .alive_and_last_delays(proxies.iter().map(|p| p.name()))
+            .await;
+        let tripped: Vec<bool> = {
+            let circuit_breaker = self.circuit_breaker.lock().ok();
+            proxies
+                .iter()
+                .map(|p| {
+                    circuit_breaker
+                        .as_ref()
+                        .is_some_and(|cb| cb.is_tripped(p.name(), now))
+                })
+                .collect()
+        };
+        for (index, ((alive, delay), is_tripped)) in
+            health.into_iter().zip(tripped).enumerate()
+        {
             if index == current_fastest_index {
                 current_alive = alive;
                 current_tripped = is_tripped;

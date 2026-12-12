@@ -241,19 +241,14 @@ impl Handler {
                 continue;
             }
 
-            let delay = self
-                .proxy_manager
-                .last_delay(&name)
-                .await
+            let health = self.proxy_manager.health_metrics(&name).await;
+            let delay = health
+                .last_delay
                 .map(|d| d.as_millis_f64())
                 .unwrap_or(9999.0);
-            let packet_loss = self
-                .proxy_manager
-                .get_packet_loss(&name)
-                .await
-                .unwrap_or(1.0);
-            let rtt = self.proxy_manager.get_rtt(&name).await.unwrap_or(9999.0);
-            let alive = self.proxy_manager.alive(&name).await;
+            let packet_loss = health.packet_loss.unwrap_or(1.0);
+            let rtt = health.rtt.unwrap_or(9999.0);
+            let alive = health.alive;
 
             debug!(
                 "{} proxy {} metrics - delay: {:.1}ms, loss: {:.1}%, rtt: {:.1}ms, \
@@ -318,7 +313,7 @@ impl Handler {
 
         // Phase 3: Lock smart_state for pure in-memory scoring computation.
         let mut state_guard = self.smart_state.lock().await;
-        state_guard.cleanup_stale();
+        state_guard.cleanup_stale_if_due();
 
         let mut candidates: Vec<(f64, AnyOutboundHandler, String)> = Vec::new();
 

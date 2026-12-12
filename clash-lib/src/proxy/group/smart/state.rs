@@ -4,7 +4,10 @@
 //! group, coordinating between different components like penalties,
 //! statistics, and preferences.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use crate::{app::remote_content_manager::TrafficStats, session::Session};
 use serde::{Deserialize, Serialize};
@@ -34,7 +37,13 @@ pub struct SmartState {
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
     /// Real-time traffic statistics collector
     traffic_collector: TrafficStatsCollector,
+    /// Last run of [`Self::cleanup_stale_if_due`].
+    last_cleanup: Option<Instant>,
 }
+
+/// Penalty timestamps have whole-second resolution, so cleaning up more
+/// often changes nothing.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
 impl SmartState {
     /// Create a new SmartState with default configuration
@@ -46,6 +55,7 @@ impl SmartState {
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
             traffic_collector: TrafficStatsCollector::new(),
+            last_cleanup: None,
         }
     }
 
@@ -62,6 +72,7 @@ impl SmartState {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
                 traffic_collector: TrafficStatsCollector::new(),
+                last_cleanup: None,
             }
         } else {
             Self::new() // Use default constructor
@@ -222,6 +233,19 @@ impl SmartState {
         self.traffic_collector.get_stats(&session_id)
     }
 
+    /// [`Self::cleanup_stale`], at most once per [`CLEANUP_INTERVAL`].
+    pub fn cleanup_stale_if_due(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_cleanup
+            .is_some_and(|t| now.duration_since(t) < CLEANUP_INTERVAL)
+        {
+            return;
+        }
+        self.last_cleanup = Some(now);
+        self.cleanup_stale();
+    }
+
     /// Clean up stale data to prevent memory leaks
     ///
     /// Removes outdated statistics, preferences, and other data
@@ -268,6 +292,23 @@ mod tests {
         let state = SmartState::new();
         assert!(state.penalty.is_empty());
         assert!(state.site_stats.is_empty());
+    }
+
+    #[test]
+    fn cleanup_runs_at_most_once_per_interval() {
+        let mut state = SmartState::new();
+        // A zero penalty is negligible, so a cleanup drops it.
+        state.get_penalty_mut("a");
+        state.cleanup_stale_if_due();
+        assert!(state.get_penalty("a").is_none());
+
+        state.get_penalty_mut("b");
+        state.cleanup_stale_if_due();
+        assert!(state.get_penalty("b").is_some());
+
+        state.last_cleanup = Some(Instant::now() - CLEANUP_INTERVAL);
+        state.cleanup_stale_if_due();
+        assert!(state.get_penalty("b").is_none());
     }
 
     #[test]

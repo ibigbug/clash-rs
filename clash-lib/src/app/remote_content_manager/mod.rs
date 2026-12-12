@@ -171,6 +171,34 @@ pub struct SiteTuning {
     pub alive_penalty: Option<f64>,
 }
 
+/// See [`ProxyManager::health_metrics`].
+#[derive(Default)]
+pub(crate) struct HealthMetrics {
+    pub alive: bool,
+    /// `None` while the proxy is dead.
+    pub last_delay: Option<Duration>,
+    pub packet_loss: Option<f64>,
+    pub rtt: Option<f64>,
+}
+
+fn packet_loss(history: &VecDeque<DelayHistory>) -> Option<f64> {
+    if history.is_empty() {
+        return None;
+    }
+    let failed_count = history.iter().filter(|x| x.delay.is_zero()).count();
+    Some(failed_count as f64 / history.len() as f64)
+}
+
+fn rtt(history: &VecDeque<DelayHistory>) -> Option<f64> {
+    let (sum, n) = history
+        .iter()
+        .filter(|x| !x.delay.is_zero())
+        .fold((0.0, 0usize), |(sum, n), x| {
+            (sum + x.delay.as_millis_f64(), n + 1)
+        });
+    (n > 0).then(|| sum / n as f64)
+}
+
 fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
     r.map_err(|(kind, msg)| std::io::Error::new(kind, msg))
 }
@@ -411,6 +439,48 @@ impl ProxyManager {
             })
     }
 
+    /// [`Self::alive_and_last_delay`] for each name, under one lock.
+    pub(crate) async fn alive_and_last_delays<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(bool, Option<Duration>)> {
+        let state = self.proxy_state.read().await;
+        names
+            .into_iter()
+            .map(|name| {
+                state.get(name).map_or((true, None), |state| {
+                    (
+                        state.alive.load(Ordering::Relaxed),
+                        state.delay_history.back().map(|history| history.delay),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// [`Self::alive`], [`Self::last_delay`], [`Self::get_packet_loss`] and
+    /// [`Self::get_rtt`] in one lookup.
+    pub(crate) async fn health_metrics(&self, name: &str) -> HealthMetrics {
+        let state = self.proxy_state.read().await;
+        let Some(state) = state.get(name) else {
+            return HealthMetrics {
+                alive: true,
+                ..Default::default()
+            };
+        };
+        let alive = state.alive.load(Ordering::Relaxed);
+        HealthMetrics {
+            alive,
+            last_delay: state
+                .delay_history
+                .back()
+                .map(|history| history.delay)
+                .filter(|_| alive),
+            packet_loss: packet_loss(&state.delay_history),
+            rtt: rtt(&state.delay_history),
+        }
+    }
+
     /// Liveness and delay history read together, so a check finishing in
     /// between cannot pair a stale `alive` with fresh history.
     pub async fn alive_and_history(&self, name: &str) -> (bool, Vec<DelayHistory>) {
@@ -480,29 +550,13 @@ impl ProxyManager {
     }
 
     pub async fn get_packet_loss(&self, name: &str) -> Option<f64> {
-        let history = self.delay_history(name).await;
-        if history.is_empty() {
-            None
-        } else {
-            let failed_count = history.iter().filter(|x| x.delay.is_zero()).count();
-            Some(failed_count as f64 / history.len() as f64)
-        }
+        packet_loss(&self.proxy_state.read().await.get(name)?.delay_history)
     }
 
     /// Mean delay of successful tests; failures (zero delay) count toward
     /// [`Self::get_packet_loss`] instead.
     pub async fn get_rtt(&self, name: &str) -> Option<f64> {
-        let history = self.delay_history(name).await;
-        let ok: Vec<f64> = history
-            .iter()
-            .filter(|x| !x.delay.is_zero())
-            .map(|x| x.delay.as_millis_f64())
-            .collect();
-        if ok.is_empty() {
-            None
-        } else {
-            Some(ok.iter().sum::<f64>() / ok.len() as f64)
-        }
+        rtt(&self.proxy_state.read().await.get(name)?.delay_history)
     }
 
     /// This method analyzes traffic characteristics using multiple detection
@@ -1607,14 +1661,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batched_health_lookups_match_single_ones() {
+        use crate::proxy::utils::test_utils::noop::NoopResolver;
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        manager
+            .report_delay("up", true, Duration::from_millis(100))
+            .await;
+        manager
+            .report_delay("down", true, Duration::from_millis(50))
+            .await;
+        manager.report_delay("down", false, Duration::ZERO).await;
+        let names = ["up", "down", "unknown"];
+        let batch = manager.alive_and_last_delays(names).await;
+        for (name, pair) in names.into_iter().zip(batch) {
+            assert_eq!(manager.alive_and_last_delay(name).await, pair);
+            let m = manager.health_metrics(name).await;
+            assert_eq!(m.alive, manager.alive(name).await);
+            assert_eq!(m.last_delay, manager.last_delay(name).await);
+            assert_eq!(m.packet_loss, manager.get_packet_loss(name).await);
+            assert_eq!(m.rtt, manager.get_rtt(name).await);
+        }
+    }
+
+    #[tokio::test]
     async fn rtt_excludes_failed_tests() {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager =
             remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
-        manager.report_delay("p", true, Duration::from_millis(100)).await;
+        manager
+            .report_delay("p", true, Duration::from_millis(100))
+            .await;
         manager.report_delay("p", false, Duration::ZERO).await;
-        manager.report_delay("p", true, Duration::from_millis(300)).await;
+        manager
+            .report_delay("p", true, Duration::from_millis(300))
+            .await;
         assert_eq!(manager.get_rtt("p").await, Some(200.0));
         assert_eq!(manager.get_packet_loss("p").await, Some(1.0 / 3.0));
 
