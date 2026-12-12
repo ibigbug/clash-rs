@@ -423,9 +423,8 @@ async fn handle_packet_from_dispatcher(
     ))
 }
 
-/// How often the host's addresses may be listed again when an unknown
-/// source shows up.
-const LOCAL_ADDRS_REFRESH: Duration = Duration::from_secs(5);
+/// How long a listing of the host's addresses is trusted.
+const LOCAL_ADDRS_TTL: Duration = Duration::from_secs(5);
 
 /// With allow-lan off, only this host may use the inbound. TPROXY also takes
 /// the host's own traffic (mangle OUTPUT), whose source is one of its
@@ -451,27 +450,35 @@ impl SourceFilter {
     }
 
     fn allows(&self, src: IpAddr) -> bool {
-        if self.allow_lan {
+        self.allows_at(src, Instant::now(), list_local_ips)
+    }
+
+    fn allows_at(
+        &self,
+        src: IpAddr,
+        now: Instant,
+        list: impl FnOnce() -> Vec<IpAddr>,
+    ) -> bool {
+        let src = src.to_canonical();
+        if is_allowed_source(self.allow_lan, src, &[]) {
             return true;
         }
-        let src = src.to_canonical();
         {
             let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
-            if is_allowed_source(false, src, &local.ips) {
-                return true;
-            }
+            // A stale listing may hold an address the host has since given
+            // up, so it is never trusted, for known or unknown sources.
             if local
                 .listed_at
-                .is_some_and(|t| t.elapsed() < LOCAL_ADDRS_REFRESH)
+                .is_some_and(|t| now.saturating_duration_since(t) < LOCAL_ADDRS_TTL)
             {
-                return false;
+                return is_allowed_source(false, src, &local.ips);
             }
         }
-        let ips = list_local_ips();
+        let ips = list();
         let allowed = is_allowed_source(false, src, &ips);
         *self.local.lock().unwrap_or_else(|e| e.into_inner()) = LocalAddrs {
             ips,
-            listed_at: Some(Instant::now()),
+            listed_at: Some(now),
         };
         allowed
     }
@@ -560,8 +567,11 @@ mod tests {
 
 #[cfg(test)]
 mod source_tests {
-    use super::{SourceFilter, is_allowed_source};
-    use std::net::IpAddr;
+    use super::{LOCAL_ADDRS_TTL, SourceFilter, is_allowed_source};
+    use std::{
+        net::IpAddr,
+        time::{Duration, Instant},
+    };
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -589,6 +599,30 @@ mod source_tests {
     fn with_allow_lan_anyone_is_allowed() {
         assert!(is_allowed_source(true, ip("192.168.1.20"), &[]));
         assert!(is_allowed_source(true, ip("::ffff:10.0.0.1"), &[]));
+    }
+
+    #[test]
+    fn stale_listing_is_relisted_before_accepting() {
+        let filter = SourceFilter::new(false);
+        let t0 = Instant::now();
+        let own = ip("192.168.1.10");
+        assert!(filter.allows_at(own, t0, || vec![own]));
+
+        // Fresh listing: answered from the cache.
+        let no_list = || -> Vec<IpAddr> { panic!("listed while fresh") };
+        assert!(filter.allows_at(own, t0 + Duration::from_secs(1), no_list));
+        assert!(!filter.allows_at(ip("192.168.1.20"), t0, no_list));
+
+        // The host dropped the address: a stale entry no longer admits it.
+        let later = t0 + LOCAL_ADDRS_TTL;
+        assert!(!filter.allows_at(own, later, Vec::new));
+
+        // Loopback never needs a listing.
+        assert!(filter.allows_at(
+            ip("127.0.0.1"),
+            later + LOCAL_ADDRS_TTL * 3,
+            no_list
+        ));
     }
 
     #[test]
