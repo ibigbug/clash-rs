@@ -718,15 +718,20 @@ impl HysteriaConnection {
                         pkt.data.len(),
                         session.local_addr
                     );
-                    let _ = session
-                        .incoming
-                        .send(UdpPacket {
-                            data: pkt.data,
-                            src_addr: pkt.addr,
-                            dst_addr: session.local_addr.clone(),
-                            inbound_user: None,
-                        })
-                        .await;
+                    // try_send: awaiting a full channel here would hold the
+                    // session lock and stall every session on this connection.
+                    if let Err(e) = session.incoming.try_send(UdpPacket {
+                        data: pkt.data,
+                        src_addr: pkt.addr,
+                        dst_addr: session.local_addr.clone(),
+                        inbound_user: None,
+                    }) {
+                        tracing::trace!(
+                            "hysteria2 dropping packet for session {}: {}",
+                            session_id,
+                            e
+                        );
+                    }
                 } else {
                     tracing::trace!(
                         "hysteria2 packet fragment buffered for session {}",
