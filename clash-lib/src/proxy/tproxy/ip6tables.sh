@@ -1,3 +1,7 @@
+# LAN clients (PREROUTING below) reach the listener only with `allow-lan: true`
+# in the clash-rs config: allow-lan applies to TPROXY, and with it off only
+# this host's own traffic (OUTPUT) is accepted.
+
 ### IPv6 RULES
 
 

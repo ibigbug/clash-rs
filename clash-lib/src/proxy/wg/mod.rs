@@ -63,6 +63,12 @@ struct Inner {
 }
 
 impl Inner {
+    /// False once the tunnel tasks ended, e.g. after the endpoint socket
+    /// closed.
+    fn is_alive(&self) -> bool {
+        !self.wg_handle.is_finished() && !self.device_manager_handle.is_finished()
+    }
+
     fn stop(&self) {
         self.wg_handle.abort();
         self.device_manager_handle.abort();
@@ -113,6 +119,7 @@ impl Handler {
         let mut current = self.inner.lock().await;
         if let Some((inner, iface)) = current.as_ref()
             && same_binding(iface.as_ref(), sess.iface.as_ref())
+            && inner.is_alive()
         {
             return Ok(inner.clone());
         }
@@ -158,6 +165,7 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
 
+        let connector = self.connector.read().await.clone();
         let wg = wireguard::WireguardTunnel::new(
             Config {
                 private_key: self
@@ -192,7 +200,7 @@ impl Handler {
             recv_pair.0,
             send_pair.1,
             resolver.clone(),
-            self.connector.read().await.as_ref().cloned(),
+            connector,
             sess,
         )
         .await

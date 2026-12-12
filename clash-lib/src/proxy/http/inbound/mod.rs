@@ -14,8 +14,11 @@ use crate::{
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 pub use proxy::handle as handle_http;
-use std::{net::SocketAddr, sync::Arc};
-use tracing::warn;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tracing::{debug, warn};
+
+/// How long a new connection may stay silent before its first request.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct HttpInbound {
@@ -102,6 +105,26 @@ impl InboundHandlerTrait for HttpInbound {
             let author = self.authenticator.clone();
             let fw_mark = self.fw_mark;
             tokio::spawn(async move {
+                // Only the wait for the first request is bounded; idle
+                // keep-alive connections are left to the client.
+                let mut first = [0u8; 1];
+                match tokio::time::timeout(
+                    FIRST_REQUEST_TIMEOUT,
+                    socket.peek(&mut first),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => {}
+                    Ok(Ok(_)) => return,
+                    Ok(Err(e)) => {
+                        debug!("http peek from {src_addr} failed: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!("http client {src_addr} sent nothing, closing");
+                        return;
+                    }
+                }
                 proxy::handle(
                     TokioIo::new(Box::new(socket)),
                     src_addr,

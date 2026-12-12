@@ -19,6 +19,7 @@ use tracing::warn;
 
 use crate::common::errors::new_io_error;
 pub use datagram::Socks5UDPCodec;
+pub(crate) use datagram::skip_recv_error;
 
 pub struct SocksInbound {
     addr: SocketAddr,

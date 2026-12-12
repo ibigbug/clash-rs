@@ -7,9 +7,17 @@ use erased_serde::Serialize as ErasedSerialize;
 
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
+const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Bounds connect + auth; must stay below SSH_KEEPALIVE_INTERVAL.
+const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keepalive replies keep the session alive, so a server that never confirms
+/// the channel would otherwise hang setup.
+const SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod auth;
+mod closable;
 mod connector;
+use closable::{Closable, CloseGuard, Closer};
 use connector::Client;
 use russh::{
     ChannelStream, Preferred,
@@ -236,7 +244,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let dialer = self.connector.read().await;
+        let dialer = self.connector.read().await.clone();
 
         self.connect_stream_with_connector(
             sess,
@@ -274,9 +282,13 @@ impl OutboundHandler for Handler {
             // every handshake, so fall back to russh's defaults.
             None => Preferred::DEFAULT.key,
         };
-        // TODO: make inactivity_timeout configurable
+        // Keepalives keep idle tunnels open and detect a dead server in ~60s.
+        // russh spins if the keepalive timer fires before authentication, so
+        // the handshake is bounded by SSH_HANDSHAKE_TIMEOUT, which is shorter.
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
+            inactivity_timeout: None,
+            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
+            keepalive_max: 3,
             preferred: Preferred {
                 kex,
                 key,
@@ -300,23 +312,49 @@ impl OutboundHandler for Handler {
         // russh reads each packet's length and body with separate unbuffered
         // reads; buffer them so a 32 KiB packet costs well under one syscall.
         // BufReader passes writes straight through.
-        let stream = tokio::io::BufReader::with_capacity(SSH_READ_BUFFER, stream);
-        let mut session = client::connect_stream(config, stream, sh)
-            .await
-            .map_err(io::Error::other)?;
-
-        auth0(&mut session, &self.opts).await?;
+        let closer = Arc::new(Closer::default());
+        let stream = tokio::io::BufReader::with_capacity(
+            SSH_READ_BUFFER,
+            Closable::new(stream, closer.clone()),
+        );
+        // Closes the transport unless authentication completes, including when
+        // the caller drops this future.
+        let close_guard = CloseGuard::new(closer);
+        let handshake = async {
+            let mut session = client::connect_stream(config, stream, sh)
+                .await
+                .map_err(io::Error::other)?;
+            auth0(&mut session, &self.opts).await?;
+            Ok::<_, io::Error>(session)
+        };
+        let session =
+            match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
+                Ok(session) => session?,
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ssh handshake timed out",
+                    ));
+                }
+            };
+        // Authenticated: dropping the session handle now ends its task.
+        close_guard.disarm();
 
         let dst = sess.destination.clone();
-        let channel = session
-            .channel_open_direct_tcpip(
+        let channel = tokio::time::timeout(
+            SSH_CHANNEL_OPEN_TIMEOUT,
+            session.channel_open_direct_tcpip(
                 dst.host(),
                 sess.destination.port() as _,
                 "0.0.0.0",
                 0,
-            )
-            .await
-            .map_err(io::Error::other)?;
+            ),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
+        })?
+        .map_err(io::Error::other)?;
         let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
             inner: channel.into_stream(),
         });

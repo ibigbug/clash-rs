@@ -36,7 +36,9 @@ pub async fn new_datagram(
     );
 
     let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-    let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
+    // Filled with try_send by the connection reader, which can deliver a
+    // whole coop budget (128 datagrams) before the consumer runs.
+    let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<UdpPacket>(256);
     let udp_sessions = conn.udp_sessions.clone();
     udp_sessions.lock().await.insert(
         session_id,

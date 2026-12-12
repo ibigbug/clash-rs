@@ -6,7 +6,6 @@ use std::{
 };
 
 use blake2::{Blake2b, Digest};
-use bytes::{BufMut, Bytes, BytesMut};
 use futures::ready;
 use generic_array::typenum::U32;
 use quinn::{
@@ -39,15 +38,15 @@ impl SalamanderObfs {
         });
     }
 
-    fn encrypt(&self, data: &mut [u8]) -> Bytes {
+    fn encrypt(&self, data: &[u8]) -> Vec<u8> {
         let salt: [u8; 8] = rand::random::<[u8; 8]>();
 
-        let mut res = BytesMut::with_capacity(8 + data.len());
-        res.put_slice(&salt);
-        self.obfs(&salt, data);
-        res.put_slice(data);
+        let mut res = Vec::with_capacity(8 + data.len());
+        res.extend_from_slice(&salt);
+        res.extend_from_slice(data);
+        self.obfs(&salt, &mut res[8..]);
 
-        res.freeze()
+        res
     }
 
     fn decrypt(&self, data: &mut [u8]) {
@@ -98,8 +97,7 @@ impl AsyncUdpSocket for Salamander {
 
     fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
         let mut v = transmit.to_owned();
-        // TODO: encrypt in place
-        let x = self.obfs.encrypt(&mut v.contents.to_vec());
+        let x = self.obfs.encrypt(v.contents);
         v.contents = &x;
         self.inner.try_send(&v)
     }
@@ -271,8 +269,8 @@ fn test_skip() {
 #[test]
 fn test_obfs() {
     let obfs = SalamanderObfs::new(b"obfs".to_vec());
-    let mut data = b"hhh".to_vec();
-    let x = obfs.encrypt(&mut data);
+    let data = b"hhh".to_vec();
+    let x = obfs.encrypt(&data);
     let mut x = x.to_vec();
 
     let res = &mut IoSliceMut::new(&mut x);

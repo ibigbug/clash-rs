@@ -16,8 +16,6 @@ use crate::{
     session::Session,
 };
 
-use self::stream::StreamWrapper;
-
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse,
@@ -167,7 +165,7 @@ impl OutboundHandler for Handler {
             )
             .await
             .map_err(|x| new_io_error(x.to_string()))?;
-        let s = InstrumentedStreamWrapper::new(StreamWrapper::new(s));
+        let s = InstrumentedStreamWrapper::new(s);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
     }

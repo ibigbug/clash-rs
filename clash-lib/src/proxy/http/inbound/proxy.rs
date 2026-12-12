@@ -12,8 +12,10 @@ use hyper::{Method, Request, Response, Uri, body::Incoming, server::conn::http1}
 
 use hyper_util::{
     client::legacy::Client,
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
+
+type HttpClient = Client<Connector, Incoming>;
 use tracing::{instrument, warn};
 
 use crate::{
@@ -44,22 +46,18 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
 }
 
 async fn proxy(
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
     src: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
+    client: HttpClient,
 ) -> Result<Response<BoxBody<Bytes, std::io::Error>>, ProxyError> {
     if authenticator.enabled()
         && let Some(res) = authenticate_req(&req, authenticator)
     {
         return Ok(res);
     }
-
-    let client = Client::builder(TokioExecutor::new())
-        .http1_title_case_headers(true)
-        .http1_preserve_header_case(true)
-        .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
     // TODO: handle other upgrades: https://github.com/hyperium/hyper/blob/master/examples/upgrades.rs
     if req.method() == Method::CONNECT {
@@ -101,6 +99,8 @@ async fn proxy(
                 .unwrap()),
         }
     } else {
+        // The proxy credentials are for us, not the target.
+        req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         match client
             .request(req)
             .map_err(|x| ProxyError::General(x.to_string()))
@@ -123,6 +123,7 @@ struct ProxyService {
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
+    client: HttpClient,
 }
 
 impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
@@ -137,6 +138,7 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
             self.dispatcher.clone(),
             self.authenticator.clone(),
             self.fw_mark,
+            self.client.clone(),
         ))
     }
 }
@@ -149,6 +151,13 @@ pub async fn handle(
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
 ) {
+    let client = Client::builder(TokioExecutor::new())
+        .http1_title_case_headers(true)
+        .http1_preserve_header_case(true)
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(4)
+        .build(Connector::new(src, dispatcher.clone(), fw_mark));
+
     let result = http1::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
@@ -159,6 +168,7 @@ pub async fn handle(
                 dispatcher,
                 authenticator,
                 fw_mark,
+                client,
             },
         )
         .with_upgrades()

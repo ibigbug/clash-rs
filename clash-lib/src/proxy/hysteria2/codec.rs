@@ -418,8 +418,18 @@ where
         // Clamp to at least 1 so the `div_ceil` below can neither underflow nor
         // divide by zero when the header does not fit the advertised datagram.
         let max_data_size = max_pkt_size.saturating_sub(fixed_size).max(1);
-        // TODO: report warning when frag_total > u8::MAX
-        let frag_total = payload.as_ref().len().div_ceil(max_data_size) as u8;
+        let frag_total = payload.as_ref().len().div_ceil(max_data_size);
+        // The fragment count is a u8 on the wire: drop the packet (yield no
+        // fragments) rather than send a truncated count.
+        let frag_total = u8::try_from(frag_total).unwrap_or_else(|_| {
+            tracing::warn!(
+                "hysteria2 dropping {} byte UDP packet: needs {frag_total} \
+                 fragments, more than {}",
+                payload.as_ref().len(),
+                u8::MAX
+            );
+            0
+        });
 
         Self {
             session_id,
@@ -558,6 +568,18 @@ fn test_decode_addr() {
     let addr_bytes = addr.to_string().into_bytes();
     let decoded_addr = to_socksaddr(&addr_bytes).unwrap();
     assert_eq!(addr, decoded_addr);
+}
+
+#[test]
+fn fragments_drop_packet_needing_over_255_fragments() {
+    let addr = SocksAddr::Ip(([127, 0, 0, 1], 80).into());
+    // Header alone exceeds the max size, so each fragment carries one byte.
+    let frags = Fragments::new(1, 1, addr.clone(), 1, vec![0u8; 256]);
+    assert_eq!(frags.len(), 0);
+    assert_eq!(frags.count(), 0);
+
+    let frags = Fragments::new(1, 1, addr, 1, vec![0u8; 255]);
+    assert_eq!(frags.count(), 255);
 }
 
 #[test]
