@@ -72,6 +72,8 @@ impl UdpHop {
         iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> io::Result<Self> {
+        let interval = interval.unwrap_or(Self::DEFAULT_INTERVAL);
+        let next_hop_at = first_hop_at(interval)?;
         let bind_addr = if server_addr.is_ipv6() {
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
         } else {
@@ -91,7 +93,7 @@ impl UdpHop {
             prev_conn: None,
             prev_retire_at: now,
             cur_conn,
-            next_hop_at: now + interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            next_hop_at,
             hopping: false,
             cur_port,
             recv_waker: None,
@@ -101,7 +103,7 @@ impl UdpHop {
             state: Mutex::new(state),
             server_addr,
             port_range,
-            interval: interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            interval,
             iface,
             so_mark,
         })
@@ -203,7 +205,8 @@ impl UdpHop {
                 state.prev_retire_at = now + drain_duration;
                 state.cur_conn = new_conn;
                 state.cur_port = new_port;
-                state.next_hop_at = now + self.interval;
+                // new() checked the interval fits; never panic here.
+                state.next_hop_at = now.checked_add(self.interval).unwrap_or(now);
                 if let Some(waker) = state.recv_waker.take() {
                     waker.wake();
                 }
@@ -220,6 +223,17 @@ impl UdpHop {
         }
         (state.cur_conn.clone(), state.cur_port)
     }
+}
+
+/// The first hop deadline, or InvalidInput for an interval too large to add
+/// to an Instant.
+fn first_hop_at(interval: Duration) -> io::Result<Instant> {
+    Instant::now().checked_add(interval).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("hop interval too large: {interval:?}"),
+        )
+    })
 }
 
 /// Clears `hopping` if socket creation unwinds.
@@ -406,6 +420,20 @@ mod tests {
         assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
         assert_eq!(first_polls.load(Ordering::Relaxed), 0);
         assert_eq!(second_polls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn huge_hop_interval_is_rejected() {
+        let err = UdpHop::new(
+            SocketAddr::from(([127, 0, 0, 1], 443)),
+            PortGenerator::new(443),
+            Some(Duration::from_secs(u64::MAX)),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
