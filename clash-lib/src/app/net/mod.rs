@@ -282,6 +282,21 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
     Some(outbound)
 }
 
+#[cfg(any(all(target_os = "linux", target_env = "ohos"), test))]
+fn ohos_interface_rank(name: &str) -> u8 {
+    if name == "wlan0" {
+        0
+    } else if name.starts_with("wlan") {
+        1
+    } else if name.starts_with("rmnet") {
+        2
+    } else if name.starts_with("ancowlan") {
+        3
+    } else {
+        4
+    }
+}
+
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
@@ -304,6 +319,10 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
             sys::carries_outbound(iface)
                 && !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
+                // OpenHarmony cellular IMS interfaces (e.g. `rmnet_ims00`) are
+                // IPv6-only and cannot carry IPv4 outbound sockets.
+                && (!cfg!(all(target_os = "linux", target_env = "ohos"))
+                    || iface.addr_v4.is_some())
         })
         .collect::<Vec<_>>();
 
@@ -346,6 +365,9 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
 
         left.cmp(&right)
     });
+
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    all_outbounds.sort_by_key(|iface| ohos_interface_rank(&iface.name));
 
     trace!(
         "sorted outbound interfaces: {:?}, took: {}ms",
@@ -493,5 +515,17 @@ mod tests {
             Some("2606:4700::20")
         );
         assert_eq!(iface(&["fe80::1", "fd00::20"]).as_deref(), Some("fd00::20"));
+    }
+
+    #[test]
+    fn ohos_interface_ranking_prefers_wifi_over_cellular_and_compat_bridges() {
+        use super::ohos_interface_rank;
+
+        assert!(ohos_interface_rank("wlan0") < ohos_interface_rank("wlan1"));
+        assert!(ohos_interface_rank("wlan1") < ohos_interface_rank("rmnet0"));
+        assert!(
+            ohos_interface_rank("rmnet_data0") < ohos_interface_rank("ancowlan0")
+        );
+        assert!(ohos_interface_rank("ancowlan0") < ohos_interface_rank("chba0"));
     }
 }

@@ -48,6 +48,7 @@ pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
     def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef},
 };
+pub use proxy::utils::{SocketProtectHook, set_socket_protect_hook};
 
 #[derive(Error, Debug)]
 pub enum Error {

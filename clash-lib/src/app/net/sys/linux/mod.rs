@@ -2,15 +2,18 @@
 //!
 //! Message parsing is built on every platform so its tests run anywhere.
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", not(target_env = "ohos"))),
+    allow(dead_code)
+)]
 mod netlink_msg;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "tun"))]
 pub(crate) use imp::{dump_messages, transact};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod imp {
     use std::{
         collections::{HashMap, VecDeque},
