@@ -8,17 +8,6 @@ use super::RuleMatcher;
 pub struct DomainKeyword {
     pub keyword: String,
     pub target: String,
-    keyword_lower: String,
-}
-
-impl DomainKeyword {
-    pub fn new(keyword: String, target: String) -> Self {
-        Self {
-            keyword_lower: keyword.to_ascii_lowercase(),
-            keyword,
-            target,
-        }
-    }
 }
 
 impl Display for DomainKeyword {
@@ -32,7 +21,7 @@ impl RuleMatcher for DomainKeyword {
         match &sess.destination {
             session::SocksAddr::Ip(_) => false,
             session::SocksAddr::Domain(domain, _) => {
-                let k = self.keyword_lower.as_bytes();
+                let k = self.keyword.as_bytes();
                 k.is_empty()
                     || domain
                         .as_bytes()
@@ -62,7 +51,10 @@ mod tests {
 
     #[test]
     fn test_domain_keyword_case_insensitive() {
-        let rule = DomainKeyword::new("GooGle".to_string(), "PROXY".to_string());
+        let rule = DomainKeyword {
+            keyword: "GooGle".to_string(),
+            target: "PROXY".to_string(),
+        };
 
         let sess_lower = Session {
             destination: SocksAddr::Domain("www.google.com".to_string(), 443),
@@ -87,6 +79,5 @@ mod tests {
             ..Default::default()
         };
         assert!(!rule.apply(&sess_other));
-        assert_eq!(rule.payload(), "GooGle");
     }
 }

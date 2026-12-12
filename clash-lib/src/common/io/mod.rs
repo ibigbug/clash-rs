@@ -73,6 +73,12 @@ pub async fn copy_bidirectional(
         {
             tracing::trace!("using zero copy for bidirectional copy");
             return tokio::select! {
+                biased;
+                // the wrapper's close-notify is not polled on this path
+                _ = closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "connection closed",
+                ))),
                 res = zero_copy_bidirectional(
                     a,
                     b,
@@ -81,11 +87,6 @@ pub async fn copy_bidirectional(
                     a_to_b_timeout_duration,
                     b_to_a_timeout_duration,
                 ) => res,
-                // the wrapper's close-notify is not polled on this path
-                _ = closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "connection closed",
-                ))),
             };
         }
         copy_buf_bidirectional_with_timeout(
