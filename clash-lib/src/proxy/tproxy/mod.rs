@@ -33,7 +33,7 @@ pub struct TproxyInbound {
 
 impl Drop for TproxyInbound {
     fn drop(&mut self) {
-        warn!("Tproxy inbound listener on {} stopped", self.addr);
+        info!("Tproxy inbound listener on {} stopped", self.addr);
     }
 }
 

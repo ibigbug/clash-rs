@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 pub use proxy::handle as handle_http;
 use std::{net::SocketAddr, sync::Arc};
-use tracing::warn;
+use tracing::{info, warn};
 
 #[derive(Clone)]
 pub struct HttpInbound {
@@ -28,7 +28,7 @@ pub struct HttpInbound {
 
 impl Drop for HttpInbound {
     fn drop(&mut self) {
-        warn!("HTTP inbound listener on {} stopped", self.addr);
+        info!("HTTP inbound listener on {} stopped", self.addr);
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::common::errors::new_io_error;
 pub use datagram::Socks5UDPCodec;
@@ -30,7 +30,7 @@ pub struct SocksInbound {
 
 impl Drop for SocksInbound {
     fn drop(&mut self) {
-        warn!("SOCKS5 inbound listener on {} stopped", self.addr);
+        info!("SOCKS5 inbound listener on {} stopped", self.addr);
     }
 }
 

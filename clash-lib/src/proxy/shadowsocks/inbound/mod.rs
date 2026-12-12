@@ -49,7 +49,7 @@ pub struct ShadowsocksInbound {
 
 impl Drop for ShadowsocksInbound {
     fn drop(&mut self) {
-        warn!("Shadowsocks inbound listener on {} stopped", self.addr);
+        info!("Shadowsocks inbound listener on {} stopped", self.addr);
     }
 }
 

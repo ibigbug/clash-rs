@@ -134,7 +134,7 @@ pub struct Hysteria2Inbound {
 
 impl Drop for Hysteria2Inbound {
     fn drop(&mut self) {
-        warn!("Hysteria2 inbound listener on {} stopped", self.addr);
+        info!("Hysteria2 inbound listener on {} stopped", self.addr);
     }
 }
 
