@@ -1698,6 +1698,21 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
     ) {
+        tunnel(
+            MockClashResolver::new(),
+            vec!["10.0.0.1:53".parse().unwrap()],
+        )
+        .await
+    }
+
+    async fn tunnel(
+        resolver: MockClashResolver,
+        dns_servers: Vec<SocketAddr>,
+    ) -> (
+        Arc<DeviceManager>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
         let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
         let (notifier, notified) = tokio::sync::mpsc::channel(1);
@@ -1705,8 +1720,8 @@ mod tests {
         let manager = Arc::new(DeviceManager::new(
             Ipv4Addr::new(10, 0, 0, 2),
             None,
-            Arc::new(MockClashResolver::new()),
-            vec!["10.0.0.1:53".parse().unwrap()],
+            Arc::new(resolver),
+            dns_servers,
             notified,
         ));
         let poller = tokio::spawn({
@@ -1801,6 +1816,32 @@ mod tests {
             reply.src_addr,
             SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
         );
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
+        use futures::{SinkExt, StreamExt};
+
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .withf(|host, _| host == "echo.test")
+            .returning(|_, _| Ok(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))));
+        let (manager, poller, peer) = tunnel(resolver, vec![]).await;
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"local".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("echo.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("echo via the local resolver")
+            .unwrap();
+        assert_eq!(reply.data, b"local");
         poller.abort();
         peer.abort();
     }
