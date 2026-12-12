@@ -382,6 +382,8 @@ impl UdpDns {
                 });
 
                 msg.metadata.recursion_desired = true;
+                msg.metadata.id = rand::random();
+                let id = msg.metadata.id;
 
                 let pkt = UdpPacket::new(
                     msg.to_vec().ok()?,
@@ -393,20 +395,26 @@ impl UdpDns {
                 socket.flush().await.ok()?;
                 trace!("sent dns query: {:?}", msg);
 
-                let pkt = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    socket.next(),
-                )
-                .await
-                {
-                    Ok(Some(pkt)) => pkt,
-                    _ => {
-                        warn!("wg dns query timed out with server {server}");
-                        return None;
+                // Only the queried server's answer to this query counts.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let msg = loop {
+                    let pkt = match tokio::time::timeout_at(deadline, socket.next())
+                        .await
+                    {
+                        Ok(Some(pkt)) => pkt,
+                        _ => {
+                            warn!("wg dns query timed out with server {server}");
+                            return None;
+                        }
+                    };
+                    if pkt.src_addr != SocksAddr::Ip(server) {
+                        continue;
+                    }
+                    match hickory_proto::op::Message::from_vec(&pkt.data) {
+                        Ok(msg) if msg.metadata.id == id => break msg,
+                        _ => continue,
                     }
                 };
-
-                let msg = hickory_proto::op::Message::from_vec(&pkt.data).ok()?;
                 trace!("got dns response: {:?}", msg);
                 for ans in msg.answers.iter() {
                     if ans.record_type() == rtype {
@@ -662,10 +670,12 @@ impl DeviceManager {
                                         }
                                     };
                                     if let SocksAddr::Domain(domain, port) = &data.dst_addr {
-                                        if device_sender.is_closed() {
-                                            return;
-                                        }
-                                        let Some(ip) = dns.resolve(domain).await else {
+                                        // Ends with the poller, e.g. when the tunnel is replaced.
+                                        let resolved = tokio::select! {
+                                            ip = dns.resolve(domain) => ip,
+                                            _ = device_sender.closed() => return,
+                                        };
+                                        let Some(ip) = resolved else {
                                             warn!("failed to resolve domain on wireguard: {}", domain);
                                             continue;
                                         };
@@ -1457,10 +1467,13 @@ mod tests {
         NotDns,
         Silent,
         Answer(Vec<u8>),
+        /// A reply with the wrong transaction ID first, then the real one.
+        Spoofed(Vec<u8>, Vec<u8>),
     }
 
     /// Answers an A query with 10.0.0.1, `fail.*` with no records, and never
-    /// answers `slow.*`.
+    /// answers `slow.*`. `spoof.*` first gets a reply with another ID pointing
+    /// at 10.0.0.9.
     fn dns_reply(data: &[u8]) -> DnsReply {
         use hickory_proto::{
             op::{Message, MessageType},
@@ -1487,7 +1500,20 @@ mod tests {
                 RData::A(A::new(10, 0, 0, 1)),
             ));
         }
-        msg.to_vec().map_or(DnsReply::NotDns, DnsReply::Answer)
+        let Ok(answer) = msg.to_vec() else {
+            return DnsReply::NotDns;
+        };
+        if !name.starts_with("spoof.") {
+            return DnsReply::Answer(answer);
+        }
+        msg.metadata.id = msg.metadata.id.wrapping_add(1);
+        msg.answers.clear();
+        msg.add_answer(Record::from_rdata(
+            q.name().clone(),
+            60,
+            RData::A(A::new(10, 0, 0, 9)),
+        ));
+        DnsReply::Spoofed(msg.to_vec().unwrap(), answer)
     }
 
     /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers DNS
@@ -1540,6 +1566,10 @@ mod tests {
                     DnsReply::NotDns => data.to_vec(),
                     DnsReply::Silent => continue,
                     DnsReply::Answer(answer) => answer,
+                    DnsReply::Spoofed(forged, answer) => {
+                        socket.send_slice(&forged, meta.endpoint).unwrap();
+                        answer
+                    }
                 };
                 socket.send_slice(&data, meta.endpoint).unwrap();
             }
@@ -1747,6 +1777,30 @@ mod tests {
             .await
             .expect("reader ended");
         assert!(end.is_none());
+        poller.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dns_reply_with_another_id_is_ignored() {
+        use futures::{SinkExt, StreamExt};
+
+        let (manager, poller, peer) = tunnel_with_dns().await;
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"hello".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("spoof.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("echo from the real answer, not the forged 10.0.0.9")
+            .unwrap();
+        assert_eq!(
+            reply.src_addr,
+            SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
+        );
         poller.abort();
         peer.abort();
     }
