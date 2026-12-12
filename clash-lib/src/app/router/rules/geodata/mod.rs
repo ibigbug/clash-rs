@@ -38,6 +38,14 @@ fn parse(country_code: &str) -> Option<(bool, String, Box<dyn AttrMatcher>)> {
     Some((not, code, attr_matcher))
 }
 
+struct EmptyDomainGroup;
+
+impl DomainGroupMatcher for EmptyDomainGroup {
+    fn apply(&self, _domain: &str) -> bool {
+        false
+    }
+}
+
 pub struct GeoSiteMatcher {
     pub country_code: String,
     pub target: String,
@@ -45,6 +53,14 @@ pub struct GeoSiteMatcher {
 }
 
 impl GeoSiteMatcher {
+    pub fn empty(country_code: String, target: String) -> Self {
+        Self {
+            country_code,
+            target,
+            matcher: Box::new(EmptyDomainGroup),
+        }
+    }
+
     pub fn new(
         country_code: String,
         target: String,
