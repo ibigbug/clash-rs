@@ -160,6 +160,57 @@ fn split_rule_tokens(line: &str) -> Vec<&str> {
     tokens
 }
 
+/// Inspect leaf types without constructing matchers or loading rule providers.
+/// Skip each leaf's entire payload, including balanced regex groups.
+pub(crate) fn composite_leaves(
+    mut expression: &str,
+) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        loop {
+            let inner = expression.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '(' | ')' | ',')
+            });
+            let (kind, rest) = inner.split_once(',')?;
+            let kind = kind.trim();
+            expression = rest;
+            if matches!(kind, "AND" | "OR" | "NOT") {
+                continue;
+            }
+            let mut depth = 0;
+            for (end, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => {
+                        expression = &rest[end + 1..];
+                        return Some((kind, rest[..end].trim()));
+                    }
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    })
+}
+
+// Profiles can be shared across platforms. Recognize both Unix and Windows
+// paths regardless of the host running the configuration check.
+fn process_path_warning(path: &str) -> Option<String> {
+    if path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(
+            path.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "PROCESS-PATH {path:?} no longer matches name fragments. Use the full \
+         executable path or PROCESS-NAME for an exact process name."
+    ))
+}
+
 /// Parses port configurations into a list of [`PortRange`].
 ///
 /// Supports single ports (e.g. `80`) and ranges (e.g. `8000-8080` or
@@ -288,6 +339,44 @@ impl Display for RuleType {
 
 impl RuleType {
     pub fn new(
+        proto: &str,
+        payload: &str,
+        target: &str,
+        params: Option<Vec<&str>>,
+    ) -> Result<Self, Error> {
+        let rule = Self::from_parts(proto, payload, target, params)?;
+        for warning in rule.process_path_warnings() {
+            // Initial CLI parsing runs before logging is configured.
+            if tracing::dispatcher::get_default(|d| {
+                d.is::<tracing::subscriber::NoSubscriber>()
+            }) {
+                eprintln!("warning: {warning}");
+            } else {
+                tracing::warn!("{warning}");
+            }
+        }
+        Ok(rule)
+    }
+
+    // Configuration-only checks finish before the router builds composites.
+    fn process_path_warnings(&self) -> impl Iterator<Item = String> {
+        let (direct, expr) = match self.kind() {
+            RuleKind::ProcessPath { process_path, .. } => {
+                (Some(process_path.as_str()), "")
+            }
+            RuleKind::Composite { expression, .. } => (None, expression.as_str()),
+            _ => (None, ""),
+        };
+        let nested = composite_leaves(expr)
+            .filter_map(|(kind, path)| (kind == "PROCESS-PATH").then_some(path));
+        direct
+            .into_iter()
+            .chain(nested)
+            .filter_map(process_path_warning)
+    }
+
+    /// Composite leaves already had migration checks on the enclosing rule.
+    pub(crate) fn from_parts(
         proto: &str,
         payload: &str,
         target: &str,
@@ -467,6 +556,39 @@ impl FromStr for RuleType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_process_paths_are_visible_before_router_startup() {
+        let expr = "((DOMAIN-REGEX,^(a,b)$),(NOT,((PROCESS-PATH, curl \
+                    ))),(PROCESS-PATH,/bin/curl))";
+        let rule = format!("AND,{expr},REJECT").parse::<RuleType>().unwrap();
+        let warnings: Vec<_> = rule.process_path_warnings().collect();
+        assert_eq!(warnings, [process_path_warning("curl").unwrap()]);
+    }
+
+    #[test]
+    fn process_path_warns_about_legacy_fragments_without_rewriting_them() {
+        for path in ["", "curl", "bin/curl", r"C:curl.exe"] {
+            let warning = process_path_warning(path).unwrap();
+            assert!(warning.contains("PROCESS-NAME"));
+            let rule = format!("PROCESS-PATH,{path},REJECT")
+                .parse::<RuleType>()
+                .unwrap();
+            assert!(matches!(
+                rule.kind,
+                RuleKind::ProcessPath { process_path, target }
+                    if process_path == path && target == "REJECT"
+            ));
+        }
+        for path in [
+            "/usr/bin/curl",
+            r"C:\bin\curl.exe",
+            "d:/curl.exe",
+            r"\\host\share\curl.exe",
+        ] {
+            assert!(process_path_warning(path).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn test_network_rule_parsing() {

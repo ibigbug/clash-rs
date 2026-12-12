@@ -160,10 +160,10 @@ impl Acc {
         }
         self.upload_total += entry.upload;
         self.download_total += entry.download;
+        // Keep the payload paired with its rule even when the first rule (e.g.
+        // MATCH) has no payload and later connections match a process path.
         if self.rule.is_empty() && !entry.rule.is_empty() {
             self.rule = entry.rule;
-        }
-        if self.rule_payload.is_empty() && !entry.rule_payload.is_empty() {
             self.rule_payload = entry.rule_payload;
         }
         if self.chains.is_empty() && !entry.chains.is_empty() {
@@ -185,7 +185,7 @@ impl Acc {
 // Core aggregation logic
 // ---------------------------------------------------------------------------
 
-async fn build_flow_records(
+pub(crate) async fn build_flow_records(
     mgr: &StatisticsManager,
     top: usize,
     include_closed: bool,
@@ -404,9 +404,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sources_keep_each_ip_inbound_pair_once() {
-        let mut acc = Acc {
+    fn empty_acc() -> Acc {
+        Acc {
             src_ips: Vec::new(),
             sources: Vec::new(),
             conn_count: 0,
@@ -420,7 +419,26 @@ mod tests {
             country: None,
             asn: None,
             last_seen: DateTime::<Utc>::MIN_UTC,
-        };
+        }
+    }
+
+    #[test]
+    fn aggregated_payload_comes_from_the_selected_rule() {
+        let mut acc = empty_acc();
+        let mut first = entry("127.0.0.1", "HTTP");
+        first.rule = "Match".to_owned();
+        acc.apply(first);
+        let mut next = entry("127.0.0.1", "HTTP");
+        next.rule = "ProcessPath".to_owned();
+        next.rule_payload = "/bin/client".to_owned();
+        acc.apply(next);
+        assert_eq!(acc.rule, "Match");
+        assert!(acc.rule_payload.is_empty());
+    }
+
+    #[test]
+    fn sources_keep_each_ip_inbound_pair_once() {
+        let mut acc = empty_acc();
         acc.apply(entry("127.0.0.1", "HTTP"));
         acc.apply(entry("127.0.0.1", "HTTP"));
         acc.apply(entry("127.0.0.1", "SOCKS5"));

@@ -254,8 +254,10 @@ prost-build = "0.14"
 protox = "0.10"
 anyhow = "1"
 
-[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]
-sock2proc = { git = "https://github.com/oxi-proxy/sock2proc.git", rev = "9f9e630" }
+[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows", target_os="freebsd", target_os="openbsd", target_os="netbsd"))'.dependencies]
+# Cross-compile BSD helpers and preserve shared Linux socket owners.
+listeners = { git = "https://github.com/oxi-proxy/listeners.git", rev = "0b349585bdd8ddf627069b8f5ef8c0712117e3e4" }
+
 [target.'cfg(target_os="linux")'.dependencies]
 # The versions tun-rs already uses, through route_manager.
 netlink-packet-core = { version = "0.8", optional = true }

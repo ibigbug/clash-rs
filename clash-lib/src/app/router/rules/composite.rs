@@ -292,7 +292,7 @@ impl CompositeRule {
 
         // It's a leaf rule - parse as RuleType
         let (payload, params) = split_sub_rule_options(rest);
-        let rule = RuleType::new(rule_type, payload, "", Some(params))?;
+        let rule = RuleType::from_parts(rule_type, payload, "", Some(params))?;
         if rule.interface().is_some() {
             return Err(crate::Error::InvalidConfig(format!(
                 "rule option `interface` is not supported inside composite \

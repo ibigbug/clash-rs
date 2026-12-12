@@ -830,8 +830,9 @@ rules:
 
   # ── Network / process rules ──────────────────────────────────────────────────
   - NETWORK,UDP,Manual                           # TCP or UDP
-  - PROCESS-NAME,curl,DIRECT                     # process name (requires TUN on most OSes)
-  - PROCESS-PATH,/usr/bin/curl,DIRECT            # full process path
+  - PROCESS-NAME,curl,DIRECT                     # exact local process name (e.g. curl.exe on Windows)
+  # Replace legacy PROCESS-PATH name fragments with a full path or use PROCESS-NAME.
+  - PROCESS-PATH,/usr/bin/curl,DIRECT            # full executable path (exact match)
 
   # ── Rule-set rules ───────────────────────────────────────────────────────────
   - RULE-SET,local-domain-rules,DIRECT           # apply a rule-provider
