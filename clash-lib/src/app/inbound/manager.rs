@@ -552,12 +552,12 @@ impl InboundManager {
         ports
     }
 
-    /// Options of every listener task still running, static and
-    /// provider-owned, including replaced ones that have not exited yet.
+    /// Options of every listener that is running or about to start, static
+    /// and provider-owned, including replaced ones that have not exited yet.
     pub async fn listener_opts(&self) -> Vec<InboundOpts> {
-        let running = |h: &Option<JoinHandle<()>>| {
-            h.as_ref().is_some_and(|h| !h.is_finished())
-        };
+        // No task yet means a restart is about to start it.
+        let running =
+            |h: &Option<JoinHandle<()>>| h.as_ref().is_none_or(|h| !h.is_finished());
         let mut out: Vec<_> = self
             .inbound_handlers
             .read()
