@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, OnceLock, Weak, atomic::Ordering},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use chrono::{DateTime, Utc};
@@ -35,6 +38,16 @@ pub enum MemLimitMode {
     /// Hard limit: rejects new connections and evicts up to 20% of existing
     /// connections when the hard ratio is exceeded.
     Hard,
+}
+
+impl MemLimitMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            v if v == Self::Soft as u8 => Self::Soft,
+            v if v == Self::Hard as u8 => Self::Hard,
+            _ => Self::None,
+        }
+    }
 }
 
 /// Per-user traffic since the last drain.  Both upload and download are in
@@ -222,7 +235,7 @@ pub struct DialFailure {
 const DIAL_FAILURES_CAP: usize = 512;
 
 pub struct Manager {
-    connections: Arc<Mutex<ConnectionMap>>,
+    connections: Arc<std::sync::Mutex<ConnectionMap>>,
     dial_failures: std::sync::Mutex<VecDeque<DialFailure>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
@@ -240,7 +253,7 @@ pub struct Manager {
     /// Memory limit in bytes. 0 = unlimited.
     mem_limit_bytes: AtomicU64,
     /// Current memory limit mode.
-    mem_limit_mode: Mutex<MemLimitMode>,
+    mem_limit_mode: AtomicU8,
     /// Number of connections closed due to memory pressure (for stats).
     mem_pressure_closes: AtomicU64,
     /// Number of new connections rejected due to memory pressure (for stats).
@@ -336,7 +349,7 @@ impl Manager {
         };
 
         let manager = Arc::new(Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dial_failures: Default::default(),
             closed_flows: Arc::new(Mutex::new(VecDeque::new())),
             upload_temp: AtomicU64::new(0),
@@ -347,7 +360,7 @@ impl Manager {
             download_total: AtomicU64::new(0),
             user_period_stats: Arc::new(Mutex::new(HashMap::new())),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
-            mem_limit_mode: Mutex::new(mode),
+            mem_limit_mode: AtomicU8::new(mode as u8),
             mem_pressure_closes: AtomicU64::new(0),
             mem_pressure_rejects: AtomicU64::new(0),
             dns_resolver: RwLock::new(None),
@@ -377,8 +390,7 @@ impl Manager {
     /// Set memory limit at runtime (bytes). 0 = unlimited.
     pub async fn set_memory_limit(&self, bytes: u64, mode: MemLimitMode) {
         self.mem_limit_bytes.store(bytes, Ordering::Relaxed);
-        let mut m = self.mem_limit_mode.lock().await;
-        *m = mode;
+        self.mem_limit_mode.store(mode as u8, Ordering::Relaxed);
     }
 
     /// Returns the configured memory limit in bytes (0 = unlimited).
@@ -419,7 +431,7 @@ impl Manager {
             }
         }
 
-        let mut connections = self.connections.lock().await;
+        let mut connections = self.connections.lock().unwrap();
         connections.insert(item.id(), (item, Some(close_notify)));
     }
 
@@ -439,7 +451,7 @@ impl Manager {
             // user_period_stats -> connections (reverse order = AB-BA
             // deadlock).
             let info = {
-                let mut connections = connections.lock().await;
+                let mut connections = connections.lock().unwrap();
                 connections
                     .remove(&id)
                     .map(|(tracked, _)| tracked.tracker_info())
@@ -483,7 +495,7 @@ impl Manager {
     /// Unlike `snapshot()`, this preserves the full `session_holder` so
     /// callers can access destination, source, and network fields directly.
     pub async fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
-        let conns = self.connections.lock().await;
+        let conns = self.connections.lock().unwrap();
         conns
             .values()
             .map(|(tracked, _)| tracked.tracker_info())
@@ -539,7 +551,7 @@ impl Manager {
         // Include bytes from still-active connections by atomically swapping
         // their user counters to 0. upload_total/download_total are untouched
         // so /connections keeps seeing the correct cumulative values.
-        let connections = self.connections.lock().await;
+        let connections = self.connections.lock().unwrap();
         for (tracked, _) in connections.values() {
             let info = tracked.tracker_info();
             if let Some(ref user) = info.session_holder.inbound_user {
@@ -560,7 +572,7 @@ impl Manager {
         let connections = self.connections.clone();
 
         tokio::spawn(async move {
-            let mut connections = connections.lock().await;
+            let mut connections = connections.lock().unwrap();
             if let Some((_, close_notify_opt)) = connections.get_mut(&id)
                 && let Some(close_notify) = close_notify_opt.take()
             {
@@ -572,7 +584,7 @@ impl Manager {
     pub async fn close_all(&self) {
         let connections = self.connections.clone();
 
-        let mut connections = connections.lock().await;
+        let mut connections = connections.lock().unwrap();
         for (_, close_notify_opt) in connections.values_mut() {
             if let Some(close_notify) = close_notify_opt.take() {
                 let _ = close_notify.send(());
@@ -604,9 +616,11 @@ impl Manager {
 
     pub async fn snapshot(&self) -> Snapshot {
         let mut connections = vec![];
-        let conns = self.connections.lock().await;
-        for v in conns.values() {
-            let t = v.0.tracker_info();
+        let infos: Vec<_> = {
+            let conns = self.connections.lock().unwrap();
+            conns.values().map(|v| v.0.tracker_info()).collect()
+        };
+        for t in infos {
             let chain = t.proxy_chain_holder.0.read().await;
             connections.push(TrackerInfo {
                 uuid: t.uuid,
@@ -701,15 +715,13 @@ impl Manager {
                 return;
             };
             manager.upload_blip.store(
-                manager.upload_temp.load(Ordering::Relaxed),
+                manager.upload_temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            manager.upload_temp.store(0, Ordering::Relaxed);
             manager.download_blip.store(
-                manager.download_temp.load(Ordering::Relaxed),
+                manager.download_temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            manager.download_temp.store(0, Ordering::Relaxed);
 
             // Memory pressure check every 5 seconds
             mem_check_counter += 1;
@@ -788,7 +800,8 @@ impl Manager {
 
         // --- Existing-connection closure (Hard mode only, at configurable
         // ratio) ---
-        let mode = *self.mem_limit_mode.lock().await;
+        let mode =
+            MemLimitMode::from_u8(self.mem_limit_mode.load(Ordering::Relaxed));
         let ratio_x100 = self.mem_hard_ratio_x100.load(Ordering::Relaxed);
         match mode {
             MemLimitMode::None | MemLimitMode::Soft => {
@@ -826,7 +839,7 @@ impl Manager {
                 // freeze all new connections.  Read-decide-remove under the
                 // lock, then drop the lock before signaling.
                 let (count, to_close, mut pending_close) = {
-                    let mut connections = self.connections.lock().await;
+                    let mut connections = self.connections.lock().unwrap();
                     let count = connections.len() as u64;
                     if count == 0 {
                         return;
@@ -963,6 +976,46 @@ mod tests {
         assert!(weak.upgrade().is_none());
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         assert!(task.is_finished());
+    }
+
+    /// A slow proxy-chain read must not hold the connection map.
+    #[tokio::test]
+    async fn snapshot_does_not_hold_connections_across_await() {
+        let mgr = Manager::new();
+        use crate::app::dispatcher::{
+            InstrumentedStream, InstrumentedStreamWrapper,
+        };
+        let (io, _peer) = tokio::io::duplex(16);
+        let mut stream = InstrumentedStreamWrapper::new(io);
+        stream
+            .install_tracking(mgr.clone(), Session::default(), None)
+            .await;
+        let info = stream.tracker_info().unwrap();
+
+        let chain = info.proxy_chain_holder.0.write().await;
+        let mut snapshot = std::pin::pin!(mgr.snapshot());
+        assert!(futures::poll!(&mut snapshot).is_pending());
+        let active = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            mgr.active_connections_snapshot(),
+        )
+        .await
+        .expect("snapshot held the connection map across an await");
+        assert_eq!(active.len(), 1);
+        drop(chain);
+        assert_eq!(snapshot.await.connections.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn memory_limit_mode_round_trips() {
+        let mgr = Manager::new();
+        for mode in [MemLimitMode::Hard, MemLimitMode::Soft, MemLimitMode::None] {
+            mgr.set_memory_limit(1, mode).await;
+            assert_eq!(
+                MemLimitMode::from_u8(mgr.mem_limit_mode.load(Ordering::Relaxed)),
+                mode
+            );
+        }
     }
 
     #[tokio::test]

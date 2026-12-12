@@ -126,6 +126,7 @@ impl Router {
         // must not retry, or a DNS outage costs one timeout per rule.
         let mut resolve_attempted = false;
         let mut process_attempted = false;
+        self.populate_geo(sess);
 
         for r in self.rules.iter() {
             // Resolve IP when needed
@@ -142,10 +143,8 @@ impl Router {
                     sess.asn = None;
                     sess.asn_number = None;
                 }
+                self.populate_geo(sess);
             }
-
-            // Lookup geo information with guard clause
-            self.populate_geo(sess);
 
             if !process_attempted && r.matcher.should_find_process() {
                 process_attempted = true;
@@ -855,6 +854,39 @@ mod tests {
         };
         assert_eq!(router.match_route(&mut sess).await.0, "MATCH");
         assert_eq!(sess.resolved_ip, None);
+    }
+
+    /// An IP with no country (e.g. a LAN address) is looked up once per match,
+    /// not once per rule.
+    #[tokio::test]
+    async fn geo_lookup_runs_once_per_match() {
+        let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
+        mmdb.expect_lookup_country()
+            .times(1)
+            .returning(|_| Err(std::io::Error::other("not found")));
+
+        let router = super::Router::new(
+            vec![
+                RuleType::try_from("DOMAIN,a.example,A".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,b.example,B".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,c.example,C".to_owned()).unwrap(),
+            ],
+            Default::default(),
+            Arc::new(MockClashResolver::new()),
+            Some(Arc::new(mmdb)),
+            None,
+            None,
+            String::new(),
+        )
+        .await;
+
+        let mut sess = Session {
+            destination: crate::session::SocksAddr::Ip(
+                "192.168.1.2:443".parse().unwrap(),
+            ),
+            ..Default::default()
+        };
+        router.match_route(&mut sess).await;
     }
 
     #[tokio::test]

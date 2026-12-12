@@ -614,7 +614,13 @@ async fn relay_udp_session<W, R>(
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
-    let mut last_orig_addr: Option<SocksAddr> = None;
+    // Only kept while the session has had a single destination: with several,
+    // an unmatched IP reply cannot be attributed and keeps its real source.
+    let mut sole_orig: Option<SocksAddr> = None;
+    let mut many_origs = false;
+    // A domain source can't reach IP-only inbounds such as TUN, so it still
+    // falls back to the latest destination.
+    let mut last_orig: Option<SocksAddr> = None;
     loop {
         tokio::select! {
             // local -> remote
@@ -632,9 +638,21 @@ async fn relay_udp_session<W, R>(
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
                 }
-                last_orig_addr = Some(orig);
                 match remote_w.send(packet).await {
-                    Ok(_) => {}
+                    // Only a destination we reached counts.
+                    Ok(_) => {
+                        last_orig = Some(orig.clone());
+                        if !many_origs {
+                            match &sole_orig {
+                                None => sole_orig = Some(orig),
+                                Some(o) if *o != orig => {
+                                    sole_orig = None;
+                                    many_origs = true;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
                     // The outbound can never send
                     // again: end the session so the
                     // next packet reconnects instead
@@ -665,12 +683,13 @@ async fn relay_udp_session<W, R>(
                     orig_map.get(&packet.src_addr).cloned()
                 {
                     packet.src_addr = orig;
-                } else if !orig_map.is_empty() {
-                    // Proxy didn't echo dst_addr as src —
-                    // best-effort for single-dest flows.
-                    if let Some(ref fallback) = last_orig_addr {
-                        packet.src_addr = fallback.clone();
-                    }
+                } else if !orig_map.is_empty()
+                    && let Some(fallback) = sole_orig.as_ref().or(last_orig
+                        .as_ref()
+                        .filter(|_| packet.src_addr.is_domain()))
+                {
+                    // Proxy didn't echo dst_addr as src.
+                    packet.src_addr = fallback.clone();
                 }
                 packet.dst_addr = sess.source.into();
                 trace!(
@@ -929,7 +948,10 @@ impl TimeoutUdpSessionManager {
         item: (UdpPacket, SocksAddr),
         start: impl FnOnce(PacketReceiver, Activity) -> JoinHandle<()>,
     ) {
-        let sender = {
+        let live = self.map.read().await.get_live_sender(&key, &handlers);
+        let sender = if let Some(sender) = live {
+            sender
+        } else {
             let mut map = self.map.write().await;
             match map.get_outbound_sender_mut(&key, &handlers) {
                 Some(sender) => sender,
@@ -1028,6 +1050,18 @@ impl OutboundHandleMap {
                 activity,
             },
         );
+    }
+
+    /// The sender of a live association for `key`; never evicts.
+    fn get_live_sender(
+        &self,
+        key: &OutboundHandleKey,
+        handlers: &UdpSessionHandlers,
+    ) -> Option<OutboundPacketSender> {
+        self.0
+            .get(key)
+            .filter(|val| !val.sender.is_closed() && val.handlers.matches(handlers))
+            .map(|val| val.sender.clone())
     }
 
     fn get_outbound_sender_mut(
@@ -1277,6 +1311,64 @@ mod tests {
         let map = mgr.map.read().await;
         let val = map.0.get(&udp_key()).expect("reply-only session expired");
         assert!(!val.rw_handle.is_finished());
+    }
+
+    /// Replies the proxy does not attribute (real upstream IP as source) are
+    /// mapped back to the fake IP only when the session has a single target.
+    #[tokio::test]
+    async fn unmatched_reply_falls_back_only_for_single_target() {
+        async fn reply_src(targets: &[(&str, &str)], real: SocksAddr) -> SocksAddr {
+            let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel(8);
+            let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
+            let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(8);
+            let sink = futures::sink::drain().sink_map_err(
+                |e: std::convert::Infallible| -> std::io::Error { match e {} },
+            );
+            let sess = Session {
+                source: src(),
+                ..Default::default()
+            };
+            let handle = tokio::spawn(relay_udp_session(
+                sink,
+                reply_rx,
+                fwd_rx,
+                local_tx,
+                sess,
+                Activity::new(),
+            ));
+            for (fake, domain) in targets {
+                let fake: SocksAddr = fake.parse().unwrap();
+                let dest = SocksAddr::Domain(domain.to_string(), 443);
+                fwd_tx
+                    .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
+                    .await
+                    .unwrap();
+            }
+            tokio::task::yield_now().await;
+            reply_tx
+                .send(UdpPacket::new(b"r".to_vec(), real, src().into()))
+                .await
+                .unwrap();
+            let reply = local_rx.recv().await.unwrap();
+            handle.abort();
+            reply.src_addr
+        }
+
+        let real: SocksAddr = "9.9.9.9:443".parse().unwrap();
+        let two = [
+            ("198.18.0.1:443", "a.example"),
+            ("198.18.0.2:443", "b.example"),
+        ];
+        assert_eq!(
+            reply_src(&[("198.18.0.1:443", "a.example")], real.clone()).await,
+            "198.18.0.1:443".parse().unwrap()
+        );
+        assert_eq!(reply_src(&two, real.clone()).await, real);
+        // A domain source can't be delivered to TUN: use the latest target.
+        assert_eq!(
+            reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
+            "198.18.0.2:443".parse().unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]

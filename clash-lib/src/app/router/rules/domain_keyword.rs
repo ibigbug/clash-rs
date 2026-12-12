@@ -21,9 +21,12 @@ impl RuleMatcher for DomainKeyword {
         match &sess.destination {
             session::SocksAddr::Ip(_) => false,
             session::SocksAddr::Domain(domain, _) => {
-                let d = domain.to_ascii_lowercase();
-                let k = self.keyword.to_ascii_lowercase();
-                d.contains(&k)
+                let k = self.keyword.as_bytes();
+                k.is_empty()
+                    || domain
+                        .as_bytes()
+                        .windows(k.len())
+                        .any(|w| w.eq_ignore_ascii_case(k))
             }
         }
     }
@@ -49,7 +52,7 @@ mod tests {
     #[test]
     fn test_domain_keyword_case_insensitive() {
         let rule = DomainKeyword {
-            keyword: "google".to_string(),
+            keyword: "GooGle".to_string(),
             target: "PROXY".to_string(),
         };
 
