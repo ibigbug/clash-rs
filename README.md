@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/oxi-proxy/clash-rs">
-    <img width="200" src="https://github.com/oxi-proxy/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
+    <img width="200" src="clash-dashboard/public/favicon.svg" alt="ClashRS">
   </a>
 </p>
 
@@ -19,16 +19,16 @@ English | [简体中文](README.zh_CN.md)
 
 ## 📚 Documentation
 
-Full user documentation — including features, supported platforms, installation, CLI flags, protocol support, and configuration reference — is hosted at **[docs.watfaq.com/clash](https://docs.watfaq.com/clash/)**:
+Full user documentation — including features, supported platforms, installation, CLI flags, protocol support, and configuration reference — is hosted at **[docs.oxi-proxy.dev/clash](https://docs.oxi-proxy.dev/clash/)**:
 
-- [User Manual](https://docs.watfaq.com/clash/en/) — Overview, key features, and supported platforms
-- [Quick Start](https://docs.watfaq.com/clash/en/quick-start/) — Prebuilt binaries, Docker, building from source, Cargo features, and minimal config
-- [CLI & Environment](https://docs.watfaq.com/clash/en/quick-start/cli/) — Command-line flags, runtime environment variables, and systemd service setup
-- [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/) — Desktop/mobile clients and built-in or external dashboards
-- [Configuration Reference](https://docs.watfaq.com/clash/en/config/) — [Inbounds](https://docs.watfaq.com/clash/en/config/inbounds/), [Outbounds](https://docs.watfaq.com/clash/en/config/outbounds/), [DNS](https://docs.watfaq.com/clash/en/config/dns/), [TUN](https://docs.watfaq.com/clash/en/config/tun/), [Proxy Groups](https://docs.watfaq.com/clash/en/config/proxy-groups/), [Rules](https://docs.watfaq.com/clash/en/config/rules/), and [Providers](https://docs.watfaq.com/clash/en/config/providers/)
-- [Mihomo Compatibility & Safe Paths](https://docs.watfaq.com/clash/en/guides/compatibility/) — Migration guide and path confinement rules
-- [REST API & Controller](https://docs.watfaq.com/clash/en/guides/api/) — HTTP/WebSocket controller API
-- [Developer Guide](https://docs.watfaq.com/clash/en/development/) — Workspace layout, concurrency, graceful shutdown, and error handling
+- [User Manual](https://docs.oxi-proxy.dev/clash/en/) — Overview, key features, and supported platforms
+- [Quick Start](https://docs.oxi-proxy.dev/clash/en/quick-start/) — Prebuilt binaries, Docker, building from source, Cargo features, and minimal config
+- [CLI & Environment](https://docs.oxi-proxy.dev/clash/en/quick-start/cli/) — Command-line flags, runtime environment variables, and systemd service setup
+- [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/) — Desktop/mobile clients and built-in or external dashboards
+- [Configuration Reference](https://docs.oxi-proxy.dev/clash/en/config/) — [Inbounds](https://docs.oxi-proxy.dev/clash/en/config/inbounds/), [Outbounds](https://docs.oxi-proxy.dev/clash/en/config/outbounds/), [DNS](https://docs.oxi-proxy.dev/clash/en/config/dns/), [TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/), [Proxy Groups](https://docs.oxi-proxy.dev/clash/en/config/proxy-groups/), [Rules](https://docs.oxi-proxy.dev/clash/en/config/rules/), and [Providers](https://docs.oxi-proxy.dev/clash/en/config/providers/)
+- [Mihomo Compatibility & Safe Paths](https://docs.oxi-proxy.dev/clash/en/guides/compatibility/) — Migration guide and path confinement rules
+- [REST API & Controller](https://docs.oxi-proxy.dev/clash/en/guides/api/) — HTTP/WebSocket controller API
+- [Developer Guide](https://docs.oxi-proxy.dev/clash/en/development/) — Workspace layout, concurrency, graceful shutdown, and error handling
 
 ## 🤖 MCP & AI Assistant
 
@@ -52,7 +52,7 @@ mcp:
 
   [![Download ChocLite on the App Store](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-  For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.watfaq.com/clash/en/quick-start/gui/).
+  For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/).
 
 ## 🍎 FFI (Apple Platforms)
 

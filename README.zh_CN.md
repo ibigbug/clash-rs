@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/oxi-proxy/clash-rs">
-    <img width="200" src="https://github.com/oxi-proxy/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">
+    <img width="200" src="clash-dashboard/public/favicon.svg" alt="ClashRS">
   </a>
 </p>
 
@@ -19,16 +19,16 @@
 
 ## 📚 文档
 
-完整的用户文档——包括核心特性、平台支持、安装方式、命令行参数、协议支持及配置参考——均托管在 **[docs.watfaq.com/clash](https://docs.watfaq.com/clash/zh/)**：
+完整的用户文档——包括核心特性、平台支持、安装方式、命令行参数、协议支持及配置参考——均托管在 **[docs.oxi-proxy.dev/clash](https://docs.oxi-proxy.dev/clash/zh/)**：
 
-- [用户文档首页](https://docs.watfaq.com/clash/zh/) — 项目概览、核心特性与平台支持
-- [快速开始](https://docs.watfaq.com/clash/zh/quick-start/) — 预编译二进制、Docker、从源码编译、Cargo 特性组合与最小配置
-- [命令行与环境变量](https://docs.watfaq.com/clash/zh/quick-start/cli/) — 命令行参数、运行时环境变量与 systemd 服务配置
-- [图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/) — 桌面/移动端客户端及内置或外置面板
-- [配置参考](https://docs.watfaq.com/clash/zh/config/) — [入站代理](https://docs.watfaq.com/clash/zh/config/inbounds/)、[出站代理](https://docs.watfaq.com/clash/zh/config/outbounds/)、[DNS](https://docs.watfaq.com/clash/zh/config/dns/)、[TUN](https://docs.watfaq.com/clash/zh/config/tun/)、[代理组](https://docs.watfaq.com/clash/zh/config/proxy-groups/)、[路由规则](https://docs.watfaq.com/clash/zh/config/rules/)与[提供者](https://docs.watfaq.com/clash/zh/config/providers/)
-- [Mihomo 兼容与安全路径](https://docs.watfaq.com/clash/zh/guides/compatibility/) — 迁移对照与路径隔离规则
-- [REST API 与外部控制](https://docs.watfaq.com/clash/zh/guides/api/) — HTTP/WebSocket 控制接口
-- [开发指南](https://docs.watfaq.com/clash/zh/development/) — Workspace 结构、并发规范、优雅关闭与错误处理
+- [用户文档首页](https://docs.oxi-proxy.dev/clash/zh/) — 项目概览、核心特性与平台支持
+- [快速开始](https://docs.oxi-proxy.dev/clash/zh/quick-start/) — 预编译二进制、Docker、从源码编译、Cargo 特性组合与最小配置
+- [命令行与环境变量](https://docs.oxi-proxy.dev/clash/zh/quick-start/cli/) — 命令行参数、运行时环境变量与 systemd 服务配置
+- [图形客户端与 Web 面板](https://docs.oxi-proxy.dev/clash/zh/quick-start/gui/) — 桌面/移动端客户端及内置或外置面板
+- [配置参考](https://docs.oxi-proxy.dev/clash/zh/config/) — [入站代理](https://docs.oxi-proxy.dev/clash/zh/config/inbounds/)、[出站代理](https://docs.oxi-proxy.dev/clash/zh/config/outbounds/)、[DNS](https://docs.oxi-proxy.dev/clash/zh/config/dns/)、[TUN](https://docs.oxi-proxy.dev/clash/zh/config/tun/)、[代理组](https://docs.oxi-proxy.dev/clash/zh/config/proxy-groups/)、[路由规则](https://docs.oxi-proxy.dev/clash/zh/config/rules/)与[提供者](https://docs.oxi-proxy.dev/clash/zh/config/providers/)
+- [Mihomo 兼容与安全路径](https://docs.oxi-proxy.dev/clash/zh/guides/compatibility/) — 迁移对照与路径隔离规则
+- [REST API 与外部控制](https://docs.oxi-proxy.dev/clash/zh/guides/api/) — HTTP/WebSocket 控制接口
+- [开发指南](https://docs.oxi-proxy.dev/clash/zh/development/) — Workspace 结构、并发规范、优雅关闭与错误处理
 
 ## 🤖 MCP 与 AI 助手
 
@@ -52,7 +52,7 @@ mcp:
 
   [![在 App Store 下载 ChocLite](https://developer.apple.com/app-store/marketing/guidelines/images/badge-example-preferred_2x.png)](https://apps.apple.com/app/id6467517938)
 
-  桌面端客户端与 Web 面板请参阅[图形客户端与 Web 面板](https://docs.watfaq.com/clash/zh/quick-start/gui/)。
+  桌面端客户端与 Web 面板请参阅[图形客户端与 Web 面板](https://docs.oxi-proxy.dev/clash/zh/quick-start/gui/)。
 
 ## 🍎 FFI（Apple 平台）
 

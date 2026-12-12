@@ -358,13 +358,14 @@ async fn match_rule_provider(
         }
     };
 
-    let sess = Session {
+    let mut sess = Session {
         network: Network::Tcp,
         typ: Type::Http,
         source: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         destination,
         ..Default::default()
     };
+    router.populate_geo(&mut sess);
 
     axum::response::Json(MatchResponse {
         matched: p.search(&sess),

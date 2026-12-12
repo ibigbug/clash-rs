@@ -11,6 +11,7 @@ use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
+        dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -83,6 +84,7 @@ pub struct FastClassicalRules {
     domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<()>,
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
+    asns: std::collections::HashSet<u32>,
     other_rules: Vec<Box<dyn RuleMatcher>>,
     find_process: bool,
 }
@@ -101,6 +103,7 @@ impl FastClassicalRules {
             domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie::new(),
             domain_keywords_ac: None,
             ip_cidr: CidrTrie::new(),
+            asns: std::collections::HashSet::new(),
             other_rules: Vec::new(),
             find_process: false,
         }
@@ -125,6 +128,10 @@ impl FastClassicalRules {
         if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
             && self.ip_cidr.contains(ip)
         {
+            return true;
+        }
+
+        if sess.asn_number.is_some_and(|asn| self.asns.contains(&asn)) {
             return true;
         }
 
@@ -183,6 +190,7 @@ pub struct RuleProviderImpl {
 
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
+    resolver: Option<ThreadSafeDNSResolver>,
 }
 
 impl RuleProviderImpl {
@@ -197,6 +205,8 @@ impl RuleProviderImpl {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         inline_rules: Option<Vec<String>>,
+        // Told whenever new rules are installed
+        resolver: Option<ThreadSafeDNSResolver>,
     ) -> Self {
         let inner = Arc::new(ArcSwap::from_pointee(RuleSet {
             rule_count: 0,
@@ -214,12 +224,17 @@ impl RuleProviderImpl {
         let inner_clone = inner.clone();
 
         let n = name.clone();
+        let updater_resolver = resolver.clone();
         let updater: RuleUpdater =
             Box::new(move |input: RuleSet| -> BoxFuture<'static, ()> {
                 let n = n.clone(); // Clone name for the async block
                 let inner = inner_clone.clone();
+                let resolver = updater_resolver.clone();
                 Box::pin(async move {
                     inner.store(Arc::new(input));
+                    if let Some(resolver) = resolver {
+                        resolver.rule_set_loaded(&n).await;
+                    }
                     trace!("updated rules for provider: {}", n);
                 })
             });
@@ -330,6 +345,7 @@ impl RuleProviderImpl {
 
             mmdb,
             geodata,
+            resolver,
         }
     }
 }
@@ -420,6 +436,9 @@ impl Provider for RuleProviderImpl {
             match rules {
                 Ok(content) => {
                     self.inner.store(Arc::new(content));
+                    if let Some(resolver) = &self.resolver {
+                        resolver.rule_set_loaded(&self.name).await;
+                    }
                 }
                 Err(e) => {
                     return Err(std::io::Error::new(
@@ -531,6 +550,7 @@ fn make_classical_rules(
     let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
     let mut keywords = Vec::new();
     let mut ip_cidr = CidrTrie::new();
+    let mut asns = std::collections::HashSet::new();
     let mut other_rules = Vec::new();
 
     for rule in rules {
@@ -560,6 +580,9 @@ fn make_classical_rules(
             }
             RuleKind::IpCidr { ipnet, .. } if !options.no_resolve => {
                 ip_cidr.insert(&ipnet.to_string());
+            }
+            RuleKind::IpAsn { asn, .. } => {
+                asns.insert(*asn);
             }
             _ => {
                 let rule_matcher =
@@ -599,12 +622,15 @@ fn make_classical_rules(
         domain_suffix_trie,
         domain_keywords_ac,
         ip_cidr,
+        asns,
         other_rules,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use crate::app::dns::MockClashResolver;
     use crate::{
         app::remote_content_manager::providers::{
             MockProviderVehicle, Provider, ProviderVehicleType,
@@ -633,6 +659,7 @@ mod tests {
             Some(Arc::new(mock_mmdb)),
             Some(Arc::new(mock_geodata)),
             Some(vec!["DOMAIN-SUFFIX, google.com".to_owned()]),
+            None,
         );
 
         assert_ok!(provider.initialize().await);
@@ -679,6 +706,7 @@ mod tests {
             Some(Arc::new(mock_mmdb)),
             Some(Arc::new(mock_geodata)),
             Some(vec!["+.google.com".to_owned()]),
+            None,
         );
 
         assert_ok!(provider.initialize().await);
@@ -716,6 +744,7 @@ mod tests {
             RuleSetFormat::Text,
             None,
             Some(Arc::new(mock_vehicle)),
+            None,
             None,
             None,
             None,
@@ -774,6 +803,11 @@ mod tests {
     async fn test_file_provider_watch() {
         let mock_mmdb = MockMmdbLookupTrait::new();
         let mock_geodata = MockGeoDataLookupTrait::new();
+        let (loaded, mut loads) = tokio::sync::mpsc::unbounded_channel();
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_rule_set_loaded().returning(move |name| {
+            loaded.send(name.to_owned()).unwrap();
+        });
 
         // Write initial content to a temporary file.  Using `NamedTempFile`
         // ensures the file is removed even if the test panics.
@@ -798,9 +832,11 @@ mod tests {
             Some(Arc::new(mock_mmdb)),
             Some(Arc::new(mock_geodata)),
             None,
+            Some(Arc::new(resolver)),
         ));
 
         assert_ok!(provider.initialize().await);
+        assert_eq!(loads.try_recv().unwrap(), "watch-test");
 
         // Initial content: twitter.com should match.
         let sess_twitter = Session {
@@ -841,6 +877,10 @@ mod tests {
             }
         }
 
+        // The resolver hears about the reload too.
+        let load = tokio::time::timeout(Duration::from_secs(5), loads.recv()).await;
+        assert_eq!(load.unwrap().unwrap(), "watch-test");
+
         // And the old rule is gone after the reload.
         assert!(
             !provider.search(&sess_twitter),
@@ -865,6 +905,7 @@ mod tests {
                 "10.0.0.0/8".to_owned(),
                 "2001:db8::/32".to_owned(),
             ]),
+            None,
         );
         assert_ok!(provider.initialize().await);
         let metadata = serde_json::to_value(provider.as_map().await).unwrap();
@@ -898,6 +939,7 @@ mod tests {
             "DOMAIN-SUFFIX,apple.com".to_string(),
             "DOMAIN-KEYWORD,twitter".to_string(),
             "IP-CIDR,192.168.1.0/24".to_string(),
+            "IP-ASN,24429".to_string(),
         ];
 
         let provider = RuleProviderImpl::new(
@@ -909,6 +951,7 @@ mod tests {
             Some(Arc::new(mock_mmdb)),
             Some(Arc::new(mock_geodata)),
             Some(rules),
+            None,
         );
 
         assert_ok!(provider.initialize().await);
@@ -948,6 +991,20 @@ mod tests {
             ..Default::default()
         }));
 
+        // IP-ASN match
+        for (asn_number, matched) in
+            [(Some(24429), true), (Some(1), false), (None, false)]
+        {
+            assert_eq!(
+                provider.search(&Session {
+                    destination: SocksAddr::Ip("192.0.2.1:80".parse().unwrap()),
+                    asn_number,
+                    ..Default::default()
+                }),
+                matched
+            );
+        }
+
         // IP-CIDR match
         assert!(provider.search(&Session {
             destination: SocksAddr::Ip("192.168.1.50:80".parse().unwrap()),
@@ -960,6 +1017,6 @@ mod tests {
 
         // list_rules
         let listed = provider.list_rules(10).await;
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
     }
 }

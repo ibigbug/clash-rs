@@ -16,6 +16,7 @@ mod filters;
 mod helper;
 pub mod resolver;
 mod rule_dispatch;
+mod rule_sets;
 mod runtime;
 mod server;
 
@@ -23,6 +24,7 @@ pub use config::{Config, EdnsClientSubnet};
 
 pub use filters::PendingMmdb;
 pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
+pub use rule_sets::RuleSets;
 
 pub use resolver::{EnhancedResolver, SystemResolver, new as new_resolver};
 
@@ -118,6 +120,14 @@ pub trait ClashResolver: Sync + Send {
     /// Used for DNS Server
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message>;
 
+    /// Like `exchange`, but never answers from the response cache.
+    async fn exchange_uncached(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        self.exchange(message).await
+    }
+
     /// Only used for look up fake IP
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
@@ -146,6 +156,10 @@ pub trait ClashResolver: Sync + Send {
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
     async fn clear_cache(&self) {}
+
+    /// Called when the rule provider `name` has new rules, as answers cached
+    /// before that may come from the wrong nameserver.
+    async fn rule_set_loaded(&self, _name: &str) {}
 
     /// Drop established upstream connections, e.g. after the network changed.
     async fn reset_connections(&self) {}

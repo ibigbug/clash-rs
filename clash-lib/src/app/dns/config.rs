@@ -1,10 +1,20 @@
 pub use super::dns_client::DNSNetMode;
 use crate::{
     Error,
-    app::net::{OutboundInterface, SocketMark, get_interface_by_name},
+    app::{
+        net::{OutboundInterface, SocketMark, get_interface_by_name},
+        remote_content_manager::providers::rule_provider::RuleSetBehavior,
+    },
     common::trie,
-    config::def::{DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet},
+    config::{
+        def::{
+            DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet,
+            RuleProviderDef,
+        },
+        utils::OneOrMany,
+    },
 };
+use indexmap::IndexMap;
 use ipnet::{Ipv4Net, Ipv6Net};
 use std::{
     collections::HashMap,
@@ -32,6 +42,52 @@ impl Display for NameServer {
             self.net, self.host, self.port, self.interface,
         )
     }
+}
+
+/// What a `nameserver-policy` key matches.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PolicyMatcher {
+    Domains(Vec<String>),
+    RuleSets(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct NameServerPolicy {
+    pub matcher: PolicyMatcher,
+    pub nameservers: Vec<NameServer>,
+}
+
+/// The rule providers named by a `rule-set:a,b` entry.
+fn parse_rule_sets(entry: &str) -> Option<Vec<String>> {
+    let (prefix, names) = entry.split_once(':')?;
+    prefix
+        .eq_ignore_ascii_case("rule-set")
+        .then(|| names.split(',').map(|x| x.trim().to_owned()).collect())
+}
+
+fn check_rule_sets<'a>(
+    option: &str,
+    names: impl IntoIterator<Item = &'a String>,
+    providers: Option<&HashMap<String, RuleProviderDef>>,
+) -> Result<(), Error> {
+    for name in names {
+        let behavior = match providers.and_then(|x| x.get(name)) {
+            Some(RuleProviderDef::Http(x)) => x.behavior,
+            Some(RuleProviderDef::File(x)) => x.behavior,
+            Some(RuleProviderDef::Inline(x)) => x.behavior,
+            None => {
+                return Err(Error::InvalidConfig(format!(
+                    "dns.{option}: rule provider `{name}` not found"
+                )));
+            }
+        };
+        if behavior == RuleSetBehavior::Ipcidr {
+            return Err(Error::InvalidConfig(format!(
+                "dns.{option}: rule provider `{name}` has no domains"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,10 +174,12 @@ pub struct Config {
     pub(crate) tun_reserved_ips: Vec<IpAddr>,
     pub fake_ip_range6: FakeIpRange<Ipv6Net>,
     pub fake_ip_filter: Vec<String>,
+    pub fake_ip_filter_rule_sets: Vec<String>,
     pub store_fake_ip: bool,
     pub store_smart_stats: bool,
-    pub hosts: Option<trie::StringTrie<IpAddr>>,
-    pub nameserver_policy: HashMap<String, NameServer>,
+    pub hosts: Option<trie::StringTrie<Vec<IpAddr>>>,
+    pub nameserver_policy: Vec<NameServerPolicy>,
+    pub rule_sets: super::RuleSets,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
@@ -282,22 +340,38 @@ impl Config {
     }
 
     pub fn parse_nameserver_policy(
-        policy_map: &HashMap<String, String>,
-    ) -> Result<HashMap<String, NameServer>, Error> {
-        let mut policy = HashMap::new();
+        policy_map: &IndexMap<String, OneOrMany>,
+    ) -> Result<Vec<NameServerPolicy>, Error> {
+        let mut policy = Vec::with_capacity(policy_map.len());
 
-        for (domain, server) in policy_map {
-            let nameservers =
-                Config::parse_nameserver(std::slice::from_ref(server))?;
-
-            let domain = super::normalize_domain(domain);
-            let (_, valid) = trie::valid_and_split_domain(&domain);
-            if !valid {
+        for (key, servers) in policy_map {
+            let nameservers = Config::parse_nameserver(servers.as_slice())?;
+            if nameservers.is_empty() {
                 return Err(Error::InvalidConfig(format!(
-                    "DNS ResolverRule invalid domain: {domain}"
+                    "dns.nameserver-policy: no usable nameserver for {key}"
                 )));
             }
-            policy.insert(domain, nameservers[0].clone());
+
+            let matcher = if let Some(names) = parse_rule_sets(key) {
+                PolicyMatcher::RuleSets(names)
+            } else {
+                let domains = key
+                    .split(',')
+                    .map(|x| super::normalize_domain(x.trim()))
+                    .collect::<Vec<_>>();
+                for domain in &domains {
+                    if !trie::valid_and_split_domain(domain).1 {
+                        return Err(Error::InvalidConfig(format!(
+                            "DNS ResolverRule invalid domain: {domain}"
+                        )));
+                    }
+                }
+                PolicyMatcher::Domains(domains)
+            };
+            policy.push(NameServerPolicy {
+                matcher,
+                nameservers,
+            });
         }
         Ok(policy)
     }
@@ -318,26 +392,40 @@ impl Config {
     }
 
     pub fn parse_hosts(
-        hosts_mapping: &HashMap<String, String>,
-    ) -> anyhow::Result<trie::StringTrie<IpAddr>> {
+        hosts_mapping: &HashMap<String, OneOrMany>,
+    ) -> anyhow::Result<trie::StringTrie<Vec<IpAddr>>> {
         let mut tree = trie::StringTrie::new();
-        tree.insert(
-            "localhost",
-            Arc::new("127.0.0.1".parse::<IpAddr>().unwrap()),
-        );
+        tree.insert("localhost", Arc::new(vec![IpAddr::from([127, 0, 0, 1])]));
 
-        for (host, ip_str) in hosts_mapping.iter() {
+        for (host, values) in hosts_mapping {
             // Skip a bad entry instead of failing: the caller drops the
             // whole table on error, `localhost` included.
-            let Ok(ip) = ip_str.parse::<IpAddr>() else {
-                warn!("ignoring invalid hosts entry {host}: {ip_str}");
-                continue;
-            };
-            tree.insert(&super::normalize_domain(host), Arc::new(ip));
+            let ips = values
+                .as_slice()
+                .iter()
+                .filter_map(|value| {
+                    value
+                        .parse::<IpAddr>()
+                        .inspect_err(|_| {
+                            warn!("ignoring invalid hosts entry {host}: {value}")
+                        })
+                        .ok()
+                })
+                .collect::<Vec<_>>();
+            if !ips.is_empty() {
+                tree.insert(&super::normalize_domain(host), Arc::new(ips));
+            }
         }
 
         Ok(tree)
     }
+}
+
+/// `Url` percent-encodes non-ASCII names in the fragment.
+fn decode_fragment(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 fn parse_listen_addr(addr: &str) -> Result<SocketAddr, Error> {
@@ -359,9 +447,9 @@ impl Config {
         for pair in pairs {
             if pair.starts_with("proxy=") {
                 let outbound = pair.trim_start_matches("proxy=");
-                return Some(outbound.into());
+                return Some(decode_fragment(outbound));
             } else if !pair.contains("=") {
-                return Some(pair.into());
+                return Some(decode_fragment(pair));
             }
         }
 
@@ -374,7 +462,7 @@ impl Config {
         for first in pairs {
             if first.starts_with("interface=") {
                 let iface = first.trim_start_matches("interface=");
-                return Some(iface.into());
+                return Some(decode_fragment(iface));
             }
         }
 
@@ -443,6 +531,30 @@ impl TryFrom<&crate::config::def::Config> for Config {
         let fallback = Config::parse_nameserver(&dc.fallback)?;
         let nameserver_policy =
             Config::parse_nameserver_policy(&dc.nameserver_policy)?;
+        for policy in &nameserver_policy {
+            if let PolicyMatcher::RuleSets(names) = &policy.matcher {
+                check_rule_sets(
+                    "nameserver-policy",
+                    names,
+                    c.rule_provider.as_ref(),
+                )?;
+            }
+        }
+        let mut fake_ip_filter = Vec::new();
+        let mut fake_ip_filter_rule_sets = Vec::new();
+        for entry in &dc.fake_ip_filter {
+            match parse_rule_sets(entry) {
+                Some(names) => fake_ip_filter_rule_sets.extend(names),
+                None => fake_ip_filter.push(entry.clone()),
+            }
+        }
+        if matches!(dc.enhanced_mode, DNSMode::FakeIp) {
+            check_rule_sets(
+                "fake-ip-filter",
+                &fake_ip_filter_rule_sets,
+                c.rule_provider.as_ref(),
+            )?;
+        }
 
         if dc.default_nameserver.is_empty() {
             return Err(Error::InvalidConfig(String::from(
@@ -578,7 +690,9 @@ impl TryFrom<&crate::config::def::Config> for Config {
             fake_ip_range,
             tun_reserved_ips: Vec::new(),
             fake_ip_range6,
-            fake_ip_filter: dc.fake_ip_filter.clone(),
+            fake_ip_filter,
+            fake_ip_filter_rule_sets,
+            rule_sets: Default::default(),
             store_fake_ip: c.profile.store_fake_ip,
             store_smart_stats: c.profile.store_smart_stats,
             hosts: if dc.use_hosts && !c.hosts.is_empty() {
@@ -587,7 +701,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
                 let mut tree = trie::StringTrie::new();
                 tree.insert(
                     "localhost",
-                    Arc::new("127.0.0.1".parse::<IpAddr>().unwrap()),
+                    Arc::new(vec![IpAddr::from([127, 0, 0, 1])]),
                 );
                 Some(tree)
             },
@@ -805,16 +919,19 @@ mod tests {
         .into();
         assert_eq!(filter.domain, vec!["+.google.com".to_owned()]);
 
-        let policy = Config::parse_nameserver_policy(&HashMap::from([(
+        let policy = Config::parse_nameserver_policy(&IndexMap::from([(
             "Example.ORG.".to_owned(),
-            "192.0.2.1".to_owned(),
+            OneOrMany::One("192.0.2.1".to_owned()),
         )]))
         .unwrap();
-        assert!(policy.contains_key("example.org"));
+        assert_eq!(
+            policy[0].matcher,
+            PolicyMatcher::Domains(vec!["example.org".to_owned()])
+        );
 
         let hosts = Config::parse_hosts(&HashMap::from([(
             "MyHost.LAN".to_owned(),
-            "192.168.1.2".to_owned(),
+            OneOrMany::One("192.168.1.2".to_owned()),
         )]))
         .unwrap();
         assert!(hosts.search("myhost.lan").is_some());
@@ -823,13 +940,118 @@ mod tests {
     #[test]
     fn bad_hosts_entry_keeps_the_rest() {
         let hosts = Config::parse_hosts(&HashMap::from([
-            ("good.lan".to_owned(), "192.168.1.2".to_owned()),
-            ("bad.lan".to_owned(), "not-an-ip".to_owned()),
+            (
+                "good.lan".to_owned(),
+                OneOrMany::One("192.168.1.2".to_owned()),
+            ),
+            ("bad.lan".to_owned(), OneOrMany::One("not-an-ip".to_owned())),
         ]))
         .unwrap();
         assert!(hosts.search("good.lan").is_some());
         assert!(hosts.search("localhost").is_some());
         assert!(hosts.search("bad.lan").is_none());
+    }
+
+    fn parse_dns(yaml: &str) -> Result<Config, Error> {
+        yaml.parse::<crate::config::def::Config>()?.try_into()
+    }
+
+    #[test]
+    fn hosts_accept_a_list() {
+        let dns = parse_dns(
+            "hosts:\n  a.test: [192.0.2.1, bad, 2001:db8::1]\n  b.test: 192.0.2.2",
+        )
+        .unwrap();
+        let hosts = dns.hosts.unwrap();
+        let ips = |host| hosts.search(host).unwrap().get_data().unwrap().clone();
+        assert_eq!(
+            ips("a.test"),
+            ["192.0.2.1", "2001:db8::1"].map(|x| x.parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(ips("b.test").len(), 1);
+    }
+
+    #[test]
+    fn rule_sets_and_lists_in_dns_options() {
+        let dns = parse_dns(
+            r#"
+rule-providers:
+  one: {type: inline, behavior: domain, payload: [a.test]}
+  two: {type: inline, behavior: classical, payload: ["DOMAIN,b.test"]}
+dns:
+  fake-ip-filter: ["*.lan", "rule-set:one"]
+  nameserver-policy:
+    "rule-set:one,two": [192.0.2.1, 192.0.2.2]
+    "+.a.test,B.test": 192.0.2.3
+"#,
+        )
+        .unwrap();
+        assert_eq!(dns.fake_ip_filter, ["*.lan"]);
+        assert_eq!(dns.fake_ip_filter_rule_sets, ["one"]);
+        let [sets, domains] = dns.nameserver_policy.as_slice() else {
+            panic!("expected two policies");
+        };
+        assert_eq!(
+            sets.matcher,
+            PolicyMatcher::RuleSets(vec!["one".into(), "two".into()])
+        );
+        assert_eq!(sets.nameservers.len(), 2);
+        assert_eq!(
+            domains.matcher,
+            PolicyMatcher::Domains(vec!["+.a.test".into(), "b.test".into()])
+        );
+    }
+
+    #[test]
+    fn unusable_rule_sets_are_rejected() {
+        let providers = "rule-providers:\n  ip: {type: inline, behavior: ipcidr, \
+                         payload: [192.0.2.0/24]}\n";
+        for option in [
+            "{enhanced-mode: fake-ip, fake-ip-filter: ['rule-set:NAME']}",
+            "{nameserver-policy: {'rule-set:NAME': 192.0.2.1}}",
+        ] {
+            for (name, expected) in [("ip", "has no domains"), ("x", "not found")] {
+                let dns = option.replace("NAME", name);
+                let err = parse_dns(&format!("{providers}dns: {dns}"))
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        // The filter is unused without fake-ip.
+        parse_dns("dns: {fake-ip-filter: ['rule-set:x']}").unwrap();
+    }
+
+    #[test]
+    fn invalid_nameserver_policies_are_rejected() {
+        for (policy, expected) in [
+            ("{a.test: [system]}", "no usable nameserver"),
+            ("{a.test: []}", "no usable nameserver"),
+            ("{'a.test,b..test': 192.0.2.1}", "invalid domain"),
+        ] {
+            let err = parse_dns(&format!("dns:\n  nameserver-policy: {policy}"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn nameserver_fragment_is_decoded() {
+        for server in [
+            "https://192.0.2.1/dns-query#全球策略",
+            "https://192.0.2.1/dns-query#proxy=全球策略",
+        ] {
+            let ns = Config::parse_nameserver(&[server.to_owned()]).unwrap();
+            assert_eq!(ns[0].proxy.as_deref(), Some("全球策略"));
+        }
+        let url = Url::parse("udp://192.0.2.1#interface=以太网").unwrap();
+        assert_eq!(
+            Config::parse_outbound_interface(&url).as_deref(),
+            Some("以太网")
+        );
     }
 
     #[test]

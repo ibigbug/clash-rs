@@ -14,6 +14,7 @@ pub mod geodata;
 pub mod geoip;
 pub mod in_type;
 pub mod in_user;
+pub mod ip_asn;
 pub mod ipcidr;
 pub mod network;
 pub mod port;
