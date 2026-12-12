@@ -55,6 +55,28 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, ErrorData> {
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))
 }
 
+/// Keep local process details out of the `clash:read` connection view.
+fn mcp_connection(mut conn: Value) -> Value {
+    if let Some(Value::Object(meta)) = conn.get_mut("metadata") {
+        meta.remove("process");
+        meta.remove("processPath");
+    }
+    // The matching rule can repeat the executable name or path.
+    let process_rule = match conn["rule"].as_str() {
+        Some("ProcessName" | "ProcessPath") => true,
+        Some("AND" | "OR" | "NOT") => {
+            conn["rulePayload"].as_str().is_some_and(|s| {
+                s.contains("PROCESS-NAME") || s.contains("PROCESS-PATH")
+            })
+        }
+        _ => false,
+    };
+    if process_rule {
+        conn["rulePayload"] = json!("");
+    }
+    conn
+}
+
 /// URL and timeout for a latency probe. A custom URL makes the core fetch
 /// an address the caller picks, so it needs write access.
 fn probe_target<'a>(
@@ -583,7 +605,8 @@ impl ClashMcp {
     }
 
     #[tool(
-        description = "List active connections with their rule and proxy chain.",
+        description = "List active connections with their rule and proxy chain. \
+                       Local process names and paths are omitted.",
         annotations(read_only_hint = true)
     )]
     async fn list_connections(
@@ -603,6 +626,7 @@ impl ClashMcp {
                         .any(|v| v.as_str().is_some_and(|s| s.contains(&filter)))
             })
             .take(args.limit.unwrap_or(50))
+            .map(mcp_connection)
             .collect();
         ok(json!({ "total": total, "connections": picked }))
     }
@@ -1413,5 +1437,47 @@ impl ServerHandler for ClashMcp {
                  it. Use explain_route to see why a destination goes through a \
                  given proxy.",
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_connections_omit_process_details_and_matching_payloads() {
+        let path = "/home/alice/bin/client";
+        let sess = Session {
+            process: Some(Arc::new(crate::session::ProcessInfo {
+                pid: 42,
+                name: "client".into(),
+                path: path.into(),
+            })),
+            ..Default::default()
+        };
+        let snapshot = json!({
+            "metadata": sess.as_map(),
+            "rule": "Domain",
+            "rulePayload": "example.org",
+        });
+        assert_eq!(snapshot["metadata"]["processPath"], path);
+        let public = mcp_connection(snapshot.clone());
+        assert!(public["metadata"].get("process").is_none());
+        assert!(public["metadata"].get("processPath").is_none());
+        assert!(public["metadata"].get("host").is_some());
+        assert_eq!(public["rulePayload"], "example.org");
+
+        for (rule, payload) in [
+            ("ProcessPath", path),
+            ("ProcessName", "client"),
+            ("NOT", "((PROCESS-PATH,/home/alice/bin/client))"),
+        ] {
+            let mut conn = snapshot.clone();
+            conn["rule"] = json!(rule);
+            conn["rulePayload"] = json!(payload);
+            let public = mcp_connection(conn);
+            assert_eq!(public["rule"], rule);
+            assert_eq!(public["rulePayload"], "");
+        }
     }
 }
