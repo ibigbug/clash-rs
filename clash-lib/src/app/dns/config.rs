@@ -1020,6 +1020,21 @@ dns:
     }
 
     #[test]
+    fn invalid_nameserver_policies_are_rejected() {
+        for (policy, expected) in [
+            ("{a.test: [system]}", "no usable nameserver"),
+            ("{a.test: []}", "no usable nameserver"),
+            ("{'a.test,b..test': 192.0.2.1}", "invalid domain"),
+        ] {
+            let err = parse_dns(&format!("dns:\n  nameserver-policy: {policy}"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
     fn nameserver_fragment_is_decoded() {
         for server in [
             "https://192.0.2.1/dns-query#全球策略",

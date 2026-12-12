@@ -622,6 +622,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ip_asn_in_match_route() {
+        use crate::{
+            common::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
+            session::SocksAddr,
+        };
+        use std::collections::HashMap;
+
+        async fn route(rule: &str, host: &str, has_mmdb: bool) -> String {
+            let mut resolver = MockClashResolver::new();
+            resolver
+                .expect_resolve()
+                .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
+            let mut mmdb = MockMmdbLookupTrait::new();
+            mmdb.expect_lookup_country()
+                .returning(|_| Err(std::io::ErrorKind::NotFound.into()));
+            mmdb.expect_lookup_asn().returning(|ip| {
+                Result::Ok(MmdbLookupAsn {
+                    number: (ip.to_string() == "192.0.2.1").then_some(62041),
+                    asn_name: "test".to_owned(),
+                })
+            });
+            let router = super::Router::new(
+                vec![rule.parse().unwrap(), "MATCH,DIRECT".parse().unwrap()],
+                HashMap::new(),
+                Arc::new(resolver),
+                None,
+                has_mmdb.then(|| Arc::new(mmdb) as MmdbLookup),
+                None,
+                String::new(),
+            )
+            .await;
+            let mut sess = Session {
+                destination: SocksAddr::try_from((host.to_owned(), 443)).unwrap(),
+                ..Default::default()
+            };
+            router.match_route(&mut sess).await.0.to_owned()
+        }
+
+        let rule = "IP-ASN,62041,PROXY";
+        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
+        assert_eq!(route(rule, "192.0.2.2", true).await, "DIRECT");
+        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
+        assert_eq!(route(rule, "a.test", true).await, "PROXY");
+        let rule = "IP-ASN,62041,PROXY,no-resolve";
+        assert_eq!(route(rule, "a.test", true).await, "DIRECT");
+        let rule = "AND,((IP-ASN,62041),(NETWORK,TCP)),PROXY";
+        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
+        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
+    }
+
+    #[tokio::test]
     async fn test_rule_set_resolution_in_match_route() {
         use crate::{
             app::remote_content_manager::providers::rule_provider::RuleSetBehavior,

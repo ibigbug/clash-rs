@@ -871,6 +871,19 @@ mod resolve_tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
 
+    #[test]
+    fn bandwidth_reaches_the_handler_in_bytes() {
+        crate::setup_default_crypto_provider();
+        let config: crate::config::internal::proxy::OutboundHysteria2 =
+            serde_yaml::from_str(
+                "{name: hy2, server: hy2.test, port: 443, password: p, \
+                 skip-cert-verify: false, up: 50 Mbps, down: 300}",
+            )
+            .unwrap();
+        let handler = Handler::try_from(config).unwrap();
+        assert_eq!(handler.opts.up_down, (Some(6_250_000), Some(37_500_000)));
+    }
+
     #[tokio::test]
     async fn server_lookup_bypasses_fake_ip() {
         let handler = Handler::new(HystOption {

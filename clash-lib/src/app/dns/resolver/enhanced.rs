@@ -2117,10 +2117,17 @@ dns:
             proxy: None,
         };
 
-        let nameserver_policy = vec![NameServerPolicy {
-            matcher: PolicyMatcher::Domains(vec!["policy.example.com".to_string()]),
-            nameservers: vec![ns_policy],
-        }];
+        let nameserver_policy = [
+            PolicyMatcher::Domains(vec!["policy.example.com".to_string()]),
+            PolicyMatcher::Domains(vec!["+.other.test".to_string()]),
+            PolicyMatcher::RuleSets(vec!["set".to_string()]),
+            PolicyMatcher::Domains(vec!["last.test".to_string()]),
+        ]
+        .map(|matcher| NameServerPolicy {
+            matcher,
+            nameservers: vec![ns_policy.clone()],
+        })
+        .to_vec();
 
         let config = Config {
             enable: true,
@@ -2141,7 +2148,24 @@ dns:
         .await;
 
         assert!(resolver.fallback.is_none());
-        assert!(!resolver.policy.is_empty());
+        assert!(matches!(
+            resolver.policy.as_slice(),
+            [
+                super::Policy::Domains(_),
+                super::Policy::RuleSets(..),
+                super::Policy::Domains(_)
+            ]
+        ));
+        for host in ["a.other.test.", "last.test."] {
+            assert!(resolver.match_policy(&a_query(host)).is_some(), "{host}");
+        }
+        assert!(resolver.match_policy(&a_query("none.test.")).is_none());
+        // Network changes reset every client, including those of rule sets.
+        let clients = resolver.clients();
+        let super::Policy::RuleSets(_, group) = &resolver.policy[1] else {
+            unreachable!()
+        };
+        assert!(clients.iter().any(|c| Arc::ptr_eq(c, &group[0])));
 
         let mut req = hickory_proto::op::Message::query();
         let mut query = hickory_proto::op::Query::new();
