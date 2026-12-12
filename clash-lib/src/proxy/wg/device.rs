@@ -282,106 +282,66 @@ enum NextPoll {
 const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
 
-pub struct DeviceManager {
-    addr: Ipv4Addr,
+async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> UdpPair {
+    let socket = DeviceManager::new_client_datagram();
+    let read_pair = tokio::sync::mpsc::channel(1024);
+    let write_pair = tokio::sync::mpsc::channel(1024);
+
+    // Refused once the tunnel is closed: the pair is then closed too.
+    let _ = socket_notifier
+        .send(Socket::Udp(socket, read_pair.0, write_pair.1))
+        .await;
+    UdpPair::new(write_pair.0, read_pair.1)
+}
+
+/// Hands a received datagram to the reader. Drops it if the reader is behind;
+/// returns false once the reader is gone.
+fn deliver_udp(sender: &Sender<UdpPacket>, pkt: UdpPacket) -> bool {
+    match sender.try_send(pkt) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            debug!("wireguard: udp reader is behind, dropping packet");
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Resolves UDP destinations outside the poll loop: a lookup over the tunnel
+/// needs that loop to run.
+#[derive(Clone)]
+struct UdpDns {
     addr_v6: Option<Ipv6Addr>,
     resolver: ThreadSafeDNSResolver,
     dns_servers: Vec<SocketAddr>,
-
-    socket_set: Arc<Mutex<SocketSet<'static>>>,
-    socket_pairs: Arc<Mutex<HashMap<SocketHandle, SenderType>>>,
-
-    tcp_port_pool: PortPool,
-    udp_port_pool: PortPool,
-
-    packet_notifier: Arc<Mutex<Receiver<()>>>,
-
     socket_notifier: Sender<Socket>,
-    socket_notifier_receiver: Arc<Mutex<Receiver<Socket>>>,
-
-    /// Woken by TCP sockets with new data, a shutdown, or room to read.
-    kick: Arc<Notify>,
-
-    #[cfg(test)]
-    polls: std::sync::atomic::AtomicUsize,
 }
 
-impl DeviceManager {
-    pub fn new(
-        addr: Ipv4Addr,
-        addr_v6: Option<Ipv6Addr>,
-        resolver: ThreadSafeDNSResolver,
-        dns_servers: Vec<SocketAddr>,
-        packet_notifier: Receiver<()>,
-    ) -> Self {
-        let socket_set = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
-        let socket_pairs = Arc::new(Mutex::new(HashMap::new()));
+impl UdpDns {
+    async fn new_udp_socket(&self) -> UdpPair {
+        new_udp_socket(&self.socket_notifier).await
+    }
 
-        let tcp_port_pool = PortPool::new();
-        let udp_port_pool = PortPool::new();
-
-        let (socket_notifier, socket_notifier_receiver) =
-            tokio::sync::mpsc::channel(1024);
-
-        Self {
-            addr,
-            addr_v6,
-
-            resolver,
-            dns_servers,
-
-            socket_set,
-            socket_pairs,
-
-            tcp_port_pool,
-            udp_port_pool,
-
-            packet_notifier: Arc::new(Mutex::new(packet_notifier)),
-
-            socket_notifier,
-            socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
-
-            kick: Arc::new(Notify::new()),
-
-            #[cfg(test)]
-            polls: Default::default(),
+    async fn resolve(&self, domain: &str) -> Option<IpAddr> {
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Some(ip);
         }
-    }
-
-    pub async fn new_tcp_socket(&self, remote: SocketAddr) -> SocketPair {
-        let socket = Self::new_client_socket();
-        let read_pair = tokio::sync::mpsc::channel(1024);
-        let write_pair = tokio::sync::mpsc::channel(1024);
-
-        // Refused once the tunnel is closed: the pair is then closed too.
-        let _ = self
-            .socket_notifier
-            .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
-            .await;
-        SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
-    }
-
-    pub async fn new_udp_socket(&self) -> UdpPair {
-        let socket = Self::new_client_datagram();
-        let read_pair = tokio::sync::mpsc::channel(1024);
-        let write_pair = tokio::sync::mpsc::channel(1024);
-
-        // Refused once the tunnel is closed: the pair is then closed too.
-        let _ = self
-            .socket_notifier
-            .send(Socket::Udp(socket, read_pair.0, write_pair.1))
-            .await;
-        UdpPair::new(write_pair.0, read_pair.1)
-    }
-
-    /// Ends every socket and refuses new ones. For a tunnel that was replaced
-    /// and whose poller was stopped.
-    pub async fn close(&self) {
-        let mut pending = self.socket_notifier_receiver.lock().await;
-        pending.close();
-        // Also takes registrations that were mid-send when it closed.
-        while pending.recv().await.is_some() {}
-        self.socket_pairs.lock().await.clear();
+        let dns_server = self.dns_servers.choose(&mut rand::rng());
+        if let Some(dns_server) = dns_server {
+            let ip = self.look_up_dns(domain, *dns_server).await;
+            if let Some(ip) = ip {
+                debug!("host {} resolved to {} on wg stack", domain, ip);
+            }
+            ip
+        } else {
+            match self.resolver.resolve(domain, false).await {
+                Ok(Some(ip)) => {
+                    debug!("host {} resolved to {} on local", domain, ip);
+                    Some(ip)
+                }
+                _ => None,
+            }
+        }
     }
 
     pub async fn look_up_dns(
@@ -498,6 +458,117 @@ impl DeviceManager {
                 .ok()?
         }
     }
+}
+
+pub struct DeviceManager {
+    addr: Ipv4Addr,
+    addr_v6: Option<Ipv6Addr>,
+    resolver: ThreadSafeDNSResolver,
+    dns_servers: Vec<SocketAddr>,
+
+    socket_set: Arc<Mutex<SocketSet<'static>>>,
+    socket_pairs: Arc<Mutex<HashMap<SocketHandle, SenderType>>>,
+
+    tcp_port_pool: PortPool,
+    udp_port_pool: PortPool,
+
+    packet_notifier: Arc<Mutex<Receiver<()>>>,
+
+    socket_notifier: Sender<Socket>,
+    socket_notifier_receiver: Arc<Mutex<Receiver<Socket>>>,
+
+    /// Woken by TCP sockets with new data, a shutdown, or room to read.
+    kick: Arc<Notify>,
+
+    #[cfg(test)]
+    polls: std::sync::atomic::AtomicUsize,
+}
+
+impl DeviceManager {
+    pub fn new(
+        addr: Ipv4Addr,
+        addr_v6: Option<Ipv6Addr>,
+        resolver: ThreadSafeDNSResolver,
+        dns_servers: Vec<SocketAddr>,
+        packet_notifier: Receiver<()>,
+    ) -> Self {
+        let socket_set = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
+        let socket_pairs = Arc::new(Mutex::new(HashMap::new()));
+
+        let tcp_port_pool = PortPool::new();
+        let udp_port_pool = PortPool::new();
+
+        let (socket_notifier, socket_notifier_receiver) =
+            tokio::sync::mpsc::channel(1024);
+
+        Self {
+            addr,
+            addr_v6,
+
+            resolver,
+            dns_servers,
+
+            socket_set,
+            socket_pairs,
+
+            tcp_port_pool,
+            udp_port_pool,
+
+            packet_notifier: Arc::new(Mutex::new(packet_notifier)),
+
+            socket_notifier,
+            socket_notifier_receiver: Arc::new(Mutex::new(socket_notifier_receiver)),
+
+            kick: Arc::new(Notify::new()),
+
+            #[cfg(test)]
+            polls: Default::default(),
+        }
+    }
+
+    pub async fn new_tcp_socket(&self, remote: SocketAddr) -> SocketPair {
+        let socket = Self::new_client_socket();
+        let read_pair = tokio::sync::mpsc::channel(1024);
+        let write_pair = tokio::sync::mpsc::channel(1024);
+
+        // Refused once the tunnel is closed: the pair is then closed too.
+        let _ = self
+            .socket_notifier
+            .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
+            .await;
+        SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
+    }
+
+    pub async fn new_udp_socket(&self) -> UdpPair {
+        new_udp_socket(&self.socket_notifier).await
+    }
+
+    /// Ends every socket and refuses new ones. For a tunnel that was replaced
+    /// and whose poller was stopped.
+    pub async fn close(&self) {
+        let mut pending = self.socket_notifier_receiver.lock().await;
+        pending.close();
+        // Also takes registrations that were mid-send when it closed.
+        while pending.recv().await.is_some() {}
+        self.socket_pairs.lock().await.clear();
+    }
+
+    pub async fn look_up_dns(
+        &self,
+        host: &str,
+        server: SocketAddr,
+    ) -> Option<IpAddr> {
+        self.udp_dns().look_up_dns(host, server).await
+    }
+
+    fn udp_dns(&self) -> UdpDns {
+        UdpDns {
+            addr_v6: self.addr_v6,
+            resolver: self.resolver.clone(),
+            dns_servers: self.dns_servers.clone(),
+            socket_notifier: self.socket_notifier.clone(),
+        }
+    }
 
     pub async fn poll_sockets(&self, mut device: VirtualIpDevice) {
         let mut config = Config::new(smoltcp::wire::HardwareAddress::Ip);
@@ -573,14 +644,22 @@ impl DeviceManager {
                             let handle = sockets.add(socket);
 
                             let device_sender = device_sender.clone();
+                            let dns = self.udp_dns();
                             tokio::spawn(async move {
                                 loop {
-                                    let data = match receiver.recv().await {
+                                    let mut data = match receiver.recv().await {
                                         Some(data) => data,
                                         None => {
                                             break;
                                         }
                                     };
+                                    if let SocksAddr::Domain(domain, port) = &data.dst_addr {
+                                        let Some(ip) = dns.resolve(domain).await else {
+                                            warn!("failed to resolve domain on wireguard: {}", domain);
+                                            continue;
+                                        };
+                                        data.dst_addr = SocksAddr::Ip(SocketAddr::new(ip, *port));
+                                    }
 
                                     // Fails once the tunnel stopped.
                                     if device_sender
@@ -663,14 +742,14 @@ impl DeviceManager {
                                 // Drain it all: nothing re-polls an idle device.
                                 while socket.can_recv() {
                                     match socket.recv() {
-                                        Ok((data, md)) if !data.is_empty() => match sender.try_send(UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4())) {
-                                            Ok(_) => {}
-                                            Err(_) => {
+                                        Ok((data, md)) if !data.is_empty() => {
+                                            let pkt = UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4());
+                                            if !deliver_udp(sender, pkt) {
                                                 trace!("socket {} closed from remote(?), aboring connection", handle);
                                                 socket.close();
                                                 break;
                                             }
-                                        },
+                                        }
                                         Ok(_) => {}
                                         Err(udp::RecvError::Exhausted) => {
                                             trace!("no more data");
@@ -696,33 +775,10 @@ impl DeviceManager {
                                             } else {
                                                 let ip = match &pkt.dst_addr {
                                                     SocksAddr::Ip(addr) => addr.ip(),
+                                                    // Resolved by the socket's forwarding task.
                                                     SocksAddr::Domain(domain, _) => {
-                                                        if let Ok(ip) = domain.parse::<IpAddr>() {
-                                                            ip
-                                                        } else {
-                                                            let dns_server = self.dns_servers.choose(&mut rand::rng());
-                                                            if let Some(dns_server) = dns_server {
-                                                                let ip = self.look_up_dns(domain, *dns_server).await;
-                                                                if let Some(ip) = ip {
-                                                                    debug!("host {} resolved to {} on wg stack", domain, ip);
-                                                                    ip
-                                                                } else {
-                                                                    warn!("failed to resolve domain on wireguard: {}", domain);
-                                                                    continue;
-                                                                }
-                                                            } else {
-                                                                match self.resolver.resolve(domain, false).await {
-                                                                    Ok(Some(ip)) => {
-                                                                        debug!("host {} resolved to {} on local", domain, ip);
-                                                                        ip
-                                                                    }
-                                                                    _ => {
-                                                                        warn!("failed to resolve domain on wireguard: {}", domain);
-                                                                        continue;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
+                                                        warn!("wireguard: dropping udp packet to unresolved {}", domain);
+                                                        continue;
                                                     }
                                                 };
 
@@ -1371,7 +1427,30 @@ mod tests {
         }
     }
 
-    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1.
+    /// Answers an A query with 10.0.0.1; `None` for anything else.
+    fn dns_answer(data: &[u8]) -> Option<Vec<u8>> {
+        use hickory_proto::{
+            op::{Message, MessageType},
+            rr::{RData, Record, RecordType, rdata::A},
+        };
+        let mut msg = Message::from_vec(data).ok()?;
+        let q = msg.queries.first()?.clone();
+        if msg.metadata.message_type != MessageType::Query
+            || q.query_type() != RecordType::A
+        {
+            return None;
+        }
+        msg.metadata.message_type = MessageType::Response;
+        msg.add_answer(Record::from_rdata(
+            q.name().clone(),
+            60,
+            RData::A(A::new(10, 0, 0, 1)),
+        ));
+        msg.to_vec().ok()
+    }
+
+    /// Echoes TCP on port 80 and UDP on port 53 at 10.0.0.1, and answers A
+    /// queries on port 53 with 10.0.0.1.
     async fn echo_peer(
         mut from_device: Receiver<Bytes>,
         to_device: Sender<(PortProtocol, Bytes)>,
@@ -1416,7 +1495,7 @@ mod tests {
             }
             let socket = sockets.get_mut::<udp::Socket>(udp);
             while let Ok((data, meta)) = socket.recv() {
-                let data = data.to_vec();
+                let data = dns_answer(data).unwrap_or_else(|| data.to_vec());
                 socket.send_slice(&data, meta.endpoint).unwrap();
             }
             iface.poll(Instant::now(), &mut device, &mut sockets);
@@ -1477,6 +1556,58 @@ mod tests {
         assert!(idle < 10, "{idle} poll passes while idle");
 
         echo(&mut tcp, &mut udp, b"after idle").await;
+        poller.abort();
+        peer.abort();
+    }
+
+    #[test]
+    fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let pkt =
+            || UdpPacket::new(vec![1], SocksAddr::any_ipv4(), SocksAddr::any_ipv4());
+        assert!(deliver_udp(&tx, pkt()));
+        assert!(deliver_udp(&tx, pkt()), "full reader keeps the socket");
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "second packet was dropped");
+        assert!(deliver_udp(&tx, pkt()), "delivers again once drained");
+        drop(rx);
+        assert!(!deliver_udp(&tx, pkt()), "gone reader ends the socket");
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
+        use futures::{SinkExt, StreamExt};
+
+        let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
+        let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+        let (notifier, notified) = tokio::sync::mpsc::channel(1);
+        let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+        let manager = Arc::new(DeviceManager::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            None,
+            Arc::new(MockClashResolver::new()),
+            vec!["10.0.0.1:53".parse().unwrap()],
+            notified,
+        ));
+        let poller = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.poll_sockets(device).await }
+        });
+        let peer = tokio::spawn(echo_peer(from_device, to_device));
+
+        let mut udp = manager.new_udp_socket().await;
+        let packet = UdpPacket::new(
+            b"hello".to_vec(),
+            SocksAddr::any_ipv4(),
+            SocksAddr::Domain("echo.test".into(), 53),
+        );
+        udp.send(packet).await.unwrap();
+        // The lookup over the tunnel used to wait out its 5s timeout.
+        let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
+            .await
+            .expect("udp echo via a resolved domain")
+            .unwrap();
+        assert_eq!(reply.data, b"hello");
         poller.abort();
         peer.abort();
     }
