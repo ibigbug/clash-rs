@@ -23,7 +23,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use hyper::Uri;
 use rules::domain_regex::DomainRegex;
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 pub(crate) mod rules;
 
@@ -416,11 +416,17 @@ pub fn map_rule_type(
             ..
         } => {
             let res = rules::geodata::GeoSiteMatcher::new(
-                country_code,
-                target,
+                country_code.clone(),
+                target.clone(),
                 geodata.as_ref(),
             )
-            .unwrap();
+            .unwrap_or_else(|e| {
+                warn!(
+                    "geosite matcher for `{country_code}` unavailable, degrading \
+                     rule to never-match: {e}"
+                );
+                rules::geodata::GeoSiteMatcher::empty(country_code, target)
+            });
             Box::new(res) as _
         }
         RuleKind::SRCPort {
@@ -989,6 +995,66 @@ mod tests {
             router.match_route(&mut udp_session).await.0,
             "UDP-PROXY",
             "should match UDP network rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_geosite_category_degrades_without_panicking() {
+        use super::{Error, HashMap, Router, ThreadSafeDNSResolver};
+        use crate::common::geodata::{GeoDataLookup, MockGeoDataLookupTrait};
+
+        let mock_resolver: ThreadSafeDNSResolver =
+            Arc::new(MockClashResolver::new());
+
+        // Case 1: geodata database absent (`None`).
+        let router_no_db = Router::new(
+            vec![
+                "GEOSITE,google-play,PROXY".parse().unwrap(),
+                "MATCH,DIRECT".parse().unwrap(),
+            ],
+            HashMap::new(),
+            mock_resolver.clone(),
+            None,
+            None,
+            None,
+            String::new(),
+        )
+        .await;
+
+        let mut sess = Session {
+            destination: crate::session::SocksAddr::Domain(
+                "play.googleapis.com".to_owned(),
+                443,
+            ),
+            ..Default::default()
+        };
+        assert_eq!(router_no_db.match_route(&mut sess).await.0, "DIRECT");
+
+        // Case 2: geodata present, but the referenced category does not exist.
+        let mut mock_geo = MockGeoDataLookupTrait::new();
+        mock_geo.expect_matcher().returning(|code| {
+            Err(Error::InvalidConfig(format!(
+                "geosite `{code}` not found in database"
+            )))
+        });
+        let router_missing_cat = Router::new(
+            vec![
+                "GEOSITE,google-play,PROXY".parse().unwrap(),
+                "DOMAIN-SUFFIX,googleapis.com,FALLBACK".parse().unwrap(),
+                "MATCH,DIRECT".parse().unwrap(),
+            ],
+            HashMap::new(),
+            mock_resolver,
+            None,
+            None,
+            Some(Arc::new(mock_geo) as GeoDataLookup),
+            String::new(),
+        )
+        .await;
+
+        assert_eq!(
+            router_missing_cat.match_route(&mut sess).await.0,
+            "FALLBACK"
         );
     }
 }
