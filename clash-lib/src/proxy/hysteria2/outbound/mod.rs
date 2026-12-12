@@ -12,9 +12,12 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
-        net::PerBinding,
+        net::{OutboundInterface, PerBinding},
     },
-    common::tls::{DefaultTlsVerifier, build_tls_client_config},
+    common::{
+        singleflight::SingleFlight,
+        tls::{DefaultTlsVerifier, build_tls_client_config},
+    },
     proxy::{
         ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
         PlainProxyAPIResponse,
@@ -117,7 +120,9 @@ pub struct Handler {
     quic_config: Arc<QuicClientConfig>,
     transport: Arc<TransportConfig>,
     /// The connection and the interface it was made through.
-    conn: Mutex<PerBinding<Arc<HysteriaConnection>>>,
+    conn: std::sync::Mutex<PerBinding<Arc<HysteriaConnection>>>,
+    /// The dial in flight for each binding, shared by its callers.
+    dials: SingleFlight<BindingKey, Result<Arc<HysteriaConnection>, String>>,
     next_session_id: AtomicU32,
     // a send request guard to keep the connection alive
     guard: Mutex<Option<H3ClientGuard>>,
@@ -184,7 +189,8 @@ impl Handler {
             quic_config,
             transport,
             next_session_id: AtomicU32::new(0),
-            conn: Mutex::default(),
+            conn: Default::default(),
+            dials: Default::default(),
             guard: Mutex::new(None),
             support_udp: RwLock::new(true),
         })
@@ -396,27 +402,25 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<Arc<HysteriaConnection>> {
-        let mut quinn_conn_lock = self.conn.lock().await;
-
-        match quinn_conn_lock.get(sess.iface.as_ref()).filter(|s| {
-            match s.conn.close_reason() {
+        let iface = sess.iface.as_ref();
+        get_or_dial(
+            &self.conn,
+            &self.dials,
+            iface,
+            |c| match c.conn.close_reason() {
                 Some(reason) => {
                     tracing::debug!("old connection closed: {:?}", reason);
                     false
                 }
                 None => true,
-            }
-        }) {
-            Some(s) => Ok(s.clone()),
-            None => {
+            },
+            |retired| retired.conn.close(0u32.into(), b"outbound interface gone"),
+            || async {
                 let (session, (driver, guard)) = self
                     .new_authed_connection_inner(sess, resolver)
                     .await
                     .map_err(|e| {
-                        std::io::Error::other(format!(
-                            "connect to {} failed: {}",
-                            self.opts.addr, e
-                        ))
+                        format!("connect to {} failed: {}", self.opts.addr, e)
                     })?;
                 let session = Arc::new(session);
                 let hyst_conn = HysteriaConnection::new_with_task_loop(
@@ -425,16 +429,72 @@ impl Handler {
                     Some(driver),
                     Some(guard),
                 );
-                for retired in
-                    quinn_conn_lock.insert(sess.iface.clone(), hyst_conn.clone())
-                {
-                    retired.conn.close(0u32.into(), b"outbound interface gone");
-                }
                 *self.guard.lock().await = None;
                 Ok(hyst_conn)
-            }
-        }
+            },
+        )
+        .await
+        .map_err(std::io::Error::other)
     }
+}
+
+/// What identifies a binding for `PerBinding`: explicit or detected, the
+/// interface index and name.
+type BindingKey = Option<(bool, u32, String)>;
+
+fn binding_key(iface: Option<&OutboundInterface>) -> BindingKey {
+    iface.map(|i| {
+        (
+            matches!(i, OutboundInterface::Explicit(_)),
+            i.index,
+            i.name.clone(),
+        )
+    })
+}
+
+/// Returns the live cached value for `iface`, or else joins the dial in
+/// flight for its binding (starting one if there is none) and caches its
+/// result. The cache lock is never held across an await.
+async fn get_or_dial<T, F, Fut>(
+    cache: &std::sync::Mutex<PerBinding<T>>,
+    dials: &SingleFlight<BindingKey, Result<T, String>>,
+    iface: Option<&OutboundInterface>,
+    is_alive: impl Fn(&T) -> bool,
+    retire: impl Fn(T),
+    dial: F,
+) -> Result<T, String>
+where
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let cached = || {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(iface)
+            .filter(|c| is_alive(c))
+            .cloned()
+    };
+    if let Some(c) = cached() {
+        return Ok(c);
+    }
+    dials
+        .work(binding_key(iface), || async {
+            // A dial that finished just before this one started may have
+            // cached a connection already.
+            if let Some(c) = cached() {
+                return Ok(c);
+            }
+            let value = dial().await?;
+            let retired = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(iface.cloned(), value.clone());
+            retired.into_iter().for_each(&retire);
+            Ok(value)
+        })
+        .await
 }
 
 impl DialWithConnector for Handler {}
@@ -932,5 +992,115 @@ mod resolve_tests {
             .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
             .await;
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod dial_tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    type Conn = Arc<AtomicBool>; // alive flag
+
+    struct Fixture {
+        cache: Mutex<PerBinding<Conn>>,
+        dials: SingleFlight<BindingKey, Result<Conn, String>>,
+        runs: AtomicUsize,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                cache: Default::default(),
+                dials: Default::default(),
+                runs: AtomicUsize::new(0),
+            }
+        }
+
+        async fn get(
+            &self,
+            gate: Option<&Notify>,
+            result: Result<(), &str>,
+        ) -> Result<Conn, String> {
+            get_or_dial(
+                &self.cache,
+                &self.dials,
+                None,
+                |c| c.load(SeqCst),
+                |_| {},
+                || async {
+                    self.runs.fetch_add(1, SeqCst);
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    result
+                        .map(|_| Arc::new(AtomicBool::new(true)))
+                        .map_err(str::to_owned)
+                },
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_dial() {
+        let f = Fixture::new();
+        let gate = Notify::new();
+        let (a, b, c, _) = tokio::join!(
+            f.get(Some(&gate), Ok(())),
+            f.get(Some(&gate), Ok(())),
+            f.get(Some(&gate), Ok(())),
+            async {
+                tokio::task::yield_now().await;
+                gate.notify_one();
+            }
+        );
+        assert_eq!(f.runs.load(SeqCst), 1);
+        let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+        assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_failure() {
+        let f = Fixture::new();
+        let gate = Notify::new();
+        let (a, b, _) = tokio::join!(
+            f.get(Some(&gate), Err("boom")),
+            f.get(Some(&gate), Err("boom")),
+            async {
+                tokio::task::yield_now().await;
+                gate.notify_one();
+            }
+        );
+        assert_eq!(f.runs.load(SeqCst), 1);
+        assert_eq!(a.unwrap_err(), "boom");
+        assert_eq!(b.unwrap_err(), "boom");
+    }
+
+    #[tokio::test]
+    async fn live_cached_connection_skips_the_dial() {
+        let f = Fixture::new();
+        let first = f.get(None, Ok(())).await.unwrap();
+        // A pending dial would hang this call if it were joined.
+        let gate = Notify::new();
+        let again = f.get(Some(&gate), Ok(())).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(f.runs.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dead_cached_connection_is_redialed() {
+        let f = Fixture::new();
+        let first = f.get(None, Ok(())).await.unwrap();
+        first.store(false, SeqCst);
+        let second = f.get(None, Ok(())).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(f.runs.load(SeqCst), 2);
     }
 }
