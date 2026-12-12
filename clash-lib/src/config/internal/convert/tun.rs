@@ -107,6 +107,7 @@ pub fn convert(
                 dns_interception,
                 dns_mode,
                 strict_route: cfg!(windows) && auto_route && t.strict_route,
+                auto_route,
                 #[cfg(windows)]
                 strict_route_ipv6_exclusions: t
                     .route_exclude_address

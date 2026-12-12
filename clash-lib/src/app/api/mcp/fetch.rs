@@ -14,6 +14,7 @@ use crate::{
         dns::ThreadSafeDNSResolver, outbound::manager::ThreadSafeOutboundManager,
     },
     common::{http::DEFAULT_USER_AGENT, tls::GLOBAL_ROOT_STORE},
+    proxy::AnyOutboundHandler,
     session::{Session, SocksAddr, Type},
 };
 
@@ -96,39 +97,12 @@ pub async fn get_public_https(
         .get_outbound("DIRECT")
         .await
         .ok_or("no DIRECT outbound")?;
-    let sess = Session {
-        typ: Type::Http,
-        destination: SocksAddr::from((ip, port)),
-        iface: crate::app::net::DEFAULT_OUTBOUND_INTERFACE
-            .read()
-            .await
-            .clone(),
-        ..Default::default()
-    };
-    let tcp = direct
-        .connect_stream(&sess, resolver)
-        .await
-        .map_err(|e| format!("connect {ip}: {e}"))?;
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-        .with_no_client_auth();
     let server_name = match url.host() {
         Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4).into(),
         Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6).into(),
         _ => rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|e| e.to_string())?,
     };
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("TLS with {host}: {e}"))?;
-
-    let (mut sender, conn) =
-        hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|e| e.to_string())?;
-    tokio::spawn(conn);
     let path = match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_owned(),
@@ -137,6 +111,56 @@ pub async fn get_public_https(
         Some(p) => format!("{host}:{p}"),
         None => host.clone(),
     };
+    https_get_via(
+        &direct,
+        SocksAddr::from((ip, port)),
+        server_name,
+        &authority,
+        &path,
+        resolver,
+        max,
+    )
+    .await
+}
+
+/// GETs `https://{authority}{path}` through `handler`, connecting to
+/// `destination` and verifying the certificate for `server_name`.
+pub async fn https_get_via(
+    handler: &AnyOutboundHandler,
+    destination: SocksAddr,
+    server_name: rustls::pki_types::ServerName<'static>,
+    authority: &str,
+    path: &str,
+    resolver: ThreadSafeDNSResolver,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let sess = Session {
+        typ: Type::Http,
+        destination: destination.clone(),
+        iface: crate::app::net::DEFAULT_OUTBOUND_INTERFACE
+            .read()
+            .await
+            .clone(),
+        ..Default::default()
+    };
+    let tcp = handler
+        .connect_stream(&sess, resolver)
+        .await
+        .map_err(|e| format!("connect {destination}: {e}"))?;
+
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
+        .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS with {authority}: {e}"))?;
+
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| e.to_string())?;
+    tokio::spawn(conn);
     let req = http::Request::get(path)
         .header(http::header::HOST, authority)
         .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
@@ -145,7 +169,10 @@ pub async fn get_public_https(
         .map_err(|e| e.to_string())?;
     let res = sender.send_request(req).await.map_err(|e| e.to_string())?;
     if !res.status().is_success() {
-        return Err(format!("{url} returned {}", res.status()));
+        return Err(format!(
+            "https://{authority}{path} returned {}",
+            res.status()
+        ));
     }
     let mut body = Vec::new();
     let mut stream = BodyDataStream::new(res.into_body());
