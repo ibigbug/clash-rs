@@ -21,7 +21,13 @@ fn index_sockets(sockets: impl IntoIterator<Item = Listener>) -> Owners {
     let mut owners = Owners::new();
     for row in sockets {
         if row.protocol == Protocol::TCP
-            && !matches!(row.state, SocketState::Established | SocketState::SynSent)
+            && !matches!(
+                row.state,
+                SocketState::Established
+                    | SocketState::SynSent
+                    | SocketState::FinWait1
+                    | SocketState::FinWait2
+            )
         {
             continue;
         }
@@ -184,6 +190,16 @@ mod tests {
         assert_eq!(pid(src, TCP, &sockets).await, Some(7));
         sockets.push(row(src, TCP, Established, 8));
         assert_eq!(pid(src, TCP, &sockets).await, None);
+    }
+
+    #[tokio::test]
+    async fn tcp_half_closed_clients_keep_their_owner() {
+        let src = "127.0.0.1:3000";
+        for state in [FinWait1, FinWait2] {
+            assert_eq!(pid(src, TCP, &[row(src, TCP, state, 7)]).await, Some(7));
+            let shared = [row(src, TCP, state, 7), row(src, TCP, Established, 8)];
+            assert_eq!(pid(src, TCP, &shared).await, None);
+        }
     }
 
     #[tokio::test]
