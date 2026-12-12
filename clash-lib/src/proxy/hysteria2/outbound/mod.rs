@@ -50,7 +50,7 @@ use std::{
     str::FromStr,
     sync::{Arc, RwLock, atomic::AtomicU32},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc::error::TrySendError};
 use tracing::{debug, warn};
 
 #[derive(Clone)]
@@ -720,17 +720,27 @@ impl HysteriaConnection {
                     );
                     // try_send: awaiting a full channel here would hold the
                     // session lock and stall every session on this connection.
-                    if let Err(e) = session.incoming.try_send(UdpPacket {
+                    match session.incoming.try_send(UdpPacket {
                         data: pkt.data,
                         src_addr: pkt.addr,
                         dst_addr: session.local_addr.clone(),
                         inbound_user: None,
                     }) {
-                        tracing::trace!(
-                            "hysteria2 dropping packet for session {}: {}",
-                            session_id,
-                            e
-                        );
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            tracing::debug!(
+                                "hysteria2 udp session {} queue full, dropping \
+                                 packet",
+                                session_id
+                            );
+                        }
+                        // The session task removes its own entry when it ends.
+                        Err(TrySendError::Closed(_)) => {
+                            tracing::trace!(
+                                "hysteria2 udp session {} closed, dropping packet",
+                                session_id
+                            );
+                        }
                     }
                 } else {
                     tracing::trace!(
