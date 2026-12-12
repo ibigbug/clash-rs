@@ -245,13 +245,11 @@ impl WireguardTunnel {
             let _ = trace_span!("wg_decapsulate", endpoint = %self.endpoint, size = data.len())
                 .entered();
 
-            // The peer lock is held only while decapsulating, not while
-            // sending.
-            let result =
-                self.peer
-                    .lock()
-                    .await
-                    .decapsulate(None, data, &mut send_buf);
+            let mut peer = self.peer.lock().await;
+            let result = peer.decapsulate(None, data, &mut send_buf);
+            // Keep the lock only to drain queued packets, never across a send.
+            let peer =
+                matches!(result, TunnResult::WriteToNetwork(_)).then_some(peer);
             match result {
                 TunnResult::Done => {}
                 TunnResult::Err(e) => {
@@ -260,8 +258,7 @@ impl WireguardTunnel {
                 }
                 TunnResult::WriteToNetwork(packet) => {
                     let mut outgoing = vec![packet.to_vec()];
-                    {
-                        let mut peer = self.peer.lock().await;
+                    if let Some(mut peer) = peer {
                         while let TunnResult::WriteToNetwork(packet) =
                             peer.decapsulate(None, &[], &mut send_buf)
                         {
@@ -269,6 +266,7 @@ impl WireguardTunnel {
                         }
                     }
 
+                    // These are already dequeued from the peer: try them all.
                     for packet in outgoing {
                         let size = packet.len();
                         if let Err(e) = self
@@ -281,7 +279,6 @@ impl WireguardTunnel {
                             .await
                         {
                             error!("failed to send packet: {}", e);
-                            break;
                         }
                     }
                 }
