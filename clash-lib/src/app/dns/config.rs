@@ -237,7 +237,7 @@ impl Config {
         let mut nameservers = vec![];
 
         for (i, server) in servers.iter().enumerate() {
-            let mut server = server.clone();
+            let mut server = server.trim().to_owned();
 
             if server == "system" {
                 warn!("'system' is not supported as dns nameserver, skipping");
@@ -1066,6 +1066,7 @@ dns:
             ("dns.example:5353", "dns.example", 5353, None),
             ("2001:db8::1#PROXY", "[2001:db8::1]", 53, Some("PROXY")),
             ("[2001:db8::1]:5353", "[2001:db8::1]", 5353, None),
+            ("2001:db8::1\n", "[2001:db8::1]", 53, None),
         ] {
             let ns = Config::parse_nameserver(&[server.to_owned()]).expect(server);
             assert_eq!(ns[0].net, DNSNetMode::Udp, "{server}");
