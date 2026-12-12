@@ -504,16 +504,16 @@ impl InboundManager {
         let _restart = self.restart_lock.lock().await;
         // Wait for the stopped tasks to exit so their sockets are closed
         // before rebinding; they stay listed until then.
-        while self
-            .stopping
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, h)| !h.is_finished())
-        {
+        loop {
+            {
+                let mut stopping = self.stopping.lock().unwrap();
+                stopping.retain(|(_, h)| !h.is_finished());
+                if stopping.is_empty() {
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.stopping.lock().unwrap().clear();
 
         let inbound_handlers = self.inbound_handlers.clone();
         let dispatcher = self.dispatcher.clone();

@@ -1243,24 +1243,51 @@ async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
 
 /// Where an outbound sends traffic now, following group selections.
 async fn egress_of(c: &RuntimeComponents, name: &str) -> Option<audit::Egress> {
-    let mut h = c.outbound_manager.get_outbound(name).await?;
-    for _ in 0..16 {
+    let h = c.outbound_manager.get_outbound(name).await?;
+    Some(egress_of_handler(h, 16).await)
+}
+
+fn egress_of_handler(
+    h: crate::proxy::AnyOutboundHandler,
+    depth: u8,
+) -> futures::future::BoxFuture<'static, audit::Egress> {
+    Box::pin(async move {
+        if depth == 0 {
+            return audit::Egress::Unknown;
+        }
         match h.proto() {
-            OutboundType::Direct => return Some(audit::Egress::Direct),
-            OutboundType::Reject => return Some(audit::Egress::Blocked),
-            // A relay always leaves through its chain.
-            OutboundType::Relay => return Some(audit::Egress::Proxied),
+            OutboundType::Direct => return audit::Egress::Direct,
+            OutboundType::Reject => return audit::Egress::Blocked,
             _ => {}
         }
         let Some(g) = h.try_as_group_handler() else {
-            return Some(audit::Egress::Proxied);
+            return audit::Egress::Proxied;
         };
-        let Some(next) = g.get_active_proxy().await else {
-            return Some(audit::Egress::Unknown);
-        };
-        h = next;
-    }
-    Some(audit::Egress::Unknown)
+        if matches!(h.proto(), OutboundType::Relay) {
+            // Proxied if any hop is a proxy; DIRECT only if every hop is.
+            let hops = g.get_proxies().await;
+            if hops.is_empty() {
+                return audit::Egress::Unknown;
+            }
+            let mut all = vec![];
+            for hop in hops {
+                all.push(egress_of_handler(hop, depth - 1).await);
+            }
+            return if all.contains(&audit::Egress::Blocked) {
+                audit::Egress::Blocked
+            } else if all.contains(&audit::Egress::Proxied) {
+                audit::Egress::Proxied
+            } else if all.iter().all(|e| *e == audit::Egress::Direct) {
+                audit::Egress::Direct
+            } else {
+                audit::Egress::Unknown
+            };
+        }
+        match g.get_active_proxy().await {
+            Some(next) => egress_of_handler(next, depth - 1).await,
+            None => audit::Egress::Unknown,
+        }
+    })
 }
 
 /// Where each plain nameserver's queries go, keyed by [`audit::endpoint`].
@@ -1270,9 +1297,13 @@ async fn dns_egress(
 ) -> HashMap<String, audit::Egress> {
     let mut out = HashMap::new();
     for n in f.dns.upstreams().filter(|n| n.plaintext()) {
-        let e = if let Some(p) = &n.proxy {
-            egress_of(c, p).await.unwrap_or(audit::Egress::Unknown)
-        } else if !f.dns.respect_rules || n.net == "dhcp" {
+        // DHCP resolvers always go direct, whatever `#proxy` says.
+        let e = if n.net == "dhcp" {
+            audit::Egress::Direct
+        } else if let Some(p) = &n.proxy {
+            // A missing outbound falls back to DIRECT at runtime.
+            egress_of(c, p).await.unwrap_or(audit::Egress::Direct)
+        } else if !f.dns.respect_rules {
             audit::Egress::Direct
         } else if let Some(ip) = n.ip() {
             // Built as the DNS runtime builds it when dialing upstreams.

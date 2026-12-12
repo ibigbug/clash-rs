@@ -28,6 +28,7 @@ proxy-groups:
   - {{name: Sel, type: select, proxies: [DIRECT, s1]}}
   - {{name: Chain, type: relay, proxies: [s1]}}
   - {{name: Dial, type: select, proxies: [DIRECT, s1]}}
+  - {{name: DChain, type: relay, proxies: [DIRECT]}}
   - {{name: LB, type: load-balance, proxies: [s1, DIRECT], url: "http://127.0.0.1:1/", interval: 300}}
 rules:
   - IP-CIDR,4.4.4.4/32,REJECT
@@ -111,6 +112,8 @@ const ROUTED_DNS: &str = r#"  respect-rules: true
     - "tcp://1.1.1.1"
     - "udp://9.9.9.9#Chain"
     - "udp://8.8.4.4#LB"
+    - "udp://1.0.0.1#DChain"
+    - "udp://8.8.8.4#Missing"
   nameserver-policy:
     "example.com": "udp://4.4.4.4""#;
 
@@ -163,7 +166,9 @@ async fn audit_and_leaks_follow_runtime_state() {
     // Sel is on DIRECT. TCP skips the UDP rule and reaches MATCH (s1).
     assert!(d.contains("udp://8.8.8.8:53#Sel"), "{d}");
     assert!(!d.contains("1.1.1.1"), "tcp is routed to s1: {d}");
-    assert!(!d.contains("9.9.9.9"), "relay counts as proxied: {d}");
+    assert!(!d.contains("9.9.9.9"), "relay through s1 is proxied: {d}");
+    assert!(d.contains("1.0.0.1:53#DChain"), "DIRECT-only relay: {d}");
+    assert!(d.contains("8.8.8.4:53#Missing"), "missing falls back: {d}");
     let blocked = finding(&leaks, "dns-upstream-blocked").expect("blocked");
     assert!(blocked["detail"].as_str().unwrap().contains("4.4.4.4"));
     assert!(
