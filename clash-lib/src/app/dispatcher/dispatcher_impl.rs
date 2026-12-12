@@ -638,19 +638,21 @@ async fn relay_udp_session<W, R>(
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
                 }
-                last_orig = Some(orig.clone());
-                if !many_origs {
-                    match &sole_orig {
-                        None => sole_orig = Some(orig),
-                        Some(o) if *o != orig => {
-                            sole_orig = None;
-                            many_origs = true;
-                        }
-                        Some(_) => {}
-                    }
-                }
                 match remote_w.send(packet).await {
-                    Ok(_) => {}
+                    // Only a destination we reached counts.
+                    Ok(_) => {
+                        last_orig = Some(orig.clone());
+                        if !many_origs {
+                            match &sole_orig {
+                                None => sole_orig = Some(orig),
+                                Some(o) if *o != orig => {
+                                    sole_orig = None;
+                                    many_origs = true;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
                     // The outbound can never send
                     // again: end the session so the
                     // next packet reconnects instead

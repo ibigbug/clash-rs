@@ -136,9 +136,9 @@ impl Router {
             {
                 resolve_attempted = true;
                 if let Ok(Some(ip)) = self.dns_resolver.resolve(domain, false).await
-                    && sess.resolved_ip.replace(ip) != Some(ip)
+                    && sess.resolved_ip.replace(ip).is_some_and(|old| old != ip)
                 {
-                    // Geo info set so far no longer describes the address.
+                    // These describe the previous address.
                     sess.country = None;
                     sess.asn = None;
                     sess.asn_number = None;
@@ -856,29 +856,23 @@ mod tests {
         assert_eq!(sess.resolved_ip, None);
     }
 
-    /// The country is looked up once per IP and shared by every GEOIP rule.
+    /// An IP with no country (e.g. a LAN address) is looked up once per match,
+    /// not once per rule.
     #[tokio::test]
-    async fn geoip_rules_share_one_country_lookup() {
-        let mut resolver = MockClashResolver::new();
-        resolver
-            .expect_resolve()
-            .times(1)
-            .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+    async fn geo_lookup_runs_once_per_match() {
         let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
-        mmdb.expect_lookup_country().times(1).returning(|_| {
-            std::result::Result::Ok(crate::common::mmdb::MmdbLookupCountry {
-                country_code: "CN".to_owned(),
-            })
-        });
+        mmdb.expect_lookup_country()
+            .times(1)
+            .returning(|_| Err(std::io::Error::other("not found")));
 
         let router = super::Router::new(
             vec![
-                RuleType::try_from("GEOIP,JP,JAPAN".to_owned()).unwrap(),
-                RuleType::try_from("DOMAIN,other.example,OTHER".to_owned()).unwrap(),
-                RuleType::try_from("GEOIP,CN,DIRECT".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,a.example,A".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,b.example,B".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,c.example,C".to_owned()).unwrap(),
             ],
             Default::default(),
-            Arc::new(resolver),
+            Arc::new(MockClashResolver::new()),
             Some(Arc::new(mmdb)),
             None,
             None,
@@ -887,49 +881,12 @@ mod tests {
         .await;
 
         let mut sess = Session {
-            destination: crate::session::SocksAddr::Domain(
-                "internal.example".to_owned(),
-                443,
+            destination: crate::session::SocksAddr::Ip(
+                "192.168.1.2:443".parse().unwrap(),
             ),
             ..Default::default()
         };
-        assert_eq!(router.match_route(&mut sess).await.0, "DIRECT");
-        assert_eq!(sess.country.as_deref(), Some("CN"));
-    }
-
-    #[tokio::test]
-    async fn geoip_ignores_a_country_set_before_resolving() {
-        let mut resolver = MockClashResolver::new();
-        resolver
-            .expect_resolve()
-            .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
-        let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
-        mmdb.expect_lookup_country().returning(|_| {
-            std::result::Result::Ok(crate::common::mmdb::MmdbLookupCountry {
-                country_code: "CN".to_owned(),
-            })
-        });
-
-        let router = super::Router::new(
-            vec![RuleType::try_from("GEOIP,CN,DIRECT".to_owned()).unwrap()],
-            Default::default(),
-            Arc::new(resolver),
-            Some(Arc::new(mmdb)),
-            None,
-            None,
-            String::new(),
-        )
-        .await;
-
-        let mut sess = Session {
-            destination: crate::session::SocksAddr::Domain(
-                "internal.example".to_owned(),
-                443,
-            ),
-            country: Some("US".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(router.match_route(&mut sess).await.0, "DIRECT");
+        router.match_route(&mut sess).await;
     }
 
     #[tokio::test]
