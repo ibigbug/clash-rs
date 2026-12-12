@@ -122,6 +122,14 @@ impl InboundHandlerTrait for AnytlsInbound {
                         continue;
                     }
 
+                    if let Err(e) = self.dispatcher.apply_tcp_options(&stream) {
+                        warn!(
+                            "anytls inbound {}: apply_tcp_options failed: {e}",
+                            self.addr
+                        );
+                        continue;
+                    }
+
                     let acceptor = self.tls_acceptor.clone();
                     let dispatcher = self.dispatcher.clone();
                     let map = Arc::clone(&user_map);
