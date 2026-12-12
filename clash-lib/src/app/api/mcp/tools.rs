@@ -1242,16 +1242,40 @@ async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
 }
 
 /// Where an outbound sends traffic now, following group selections.
-async fn egress_of(c: &RuntimeComponents, name: &str) -> Option<audit::Egress> {
+/// Results by outbound name, so shared relay chains are walked once.
+type EgressMemo = Arc<std::sync::Mutex<HashMap<String, audit::Egress>>>;
+
+async fn egress_of(
+    c: &RuntimeComponents,
+    name: &str,
+    memo: &EgressMemo,
+) -> Option<audit::Egress> {
     let h = c.outbound_manager.get_outbound(name).await?;
-    Some(egress_of_handler(h, 16).await)
+    Some(egress_of_handler(h, 16, memo.clone()).await)
 }
 
 fn egress_of_handler(
     h: crate::proxy::AnyOutboundHandler,
     depth: u8,
+    memo: EgressMemo,
 ) -> futures::future::BoxFuture<'static, audit::Egress> {
     Box::pin(async move {
+        let name = h.name().to_owned();
+        if let Some(e) = memo.lock().unwrap().get(&name) {
+            return *e;
+        }
+        let e = egress_uncached(h, depth, memo.clone()).await;
+        memo.lock().unwrap().insert(name, e);
+        e
+    })
+}
+
+async fn egress_uncached(
+    h: crate::proxy::AnyOutboundHandler,
+    depth: u8,
+    memo: EgressMemo,
+) -> audit::Egress {
+    {
         if depth == 0 {
             return audit::Egress::Unknown;
         }
@@ -1271,7 +1295,7 @@ fn egress_of_handler(
             }
             let mut all = vec![];
             for hop in hops {
-                all.push(egress_of_handler(hop, depth - 1).await);
+                all.push(egress_of_handler(hop, depth - 1, memo.clone()).await);
             }
             return if all.contains(&audit::Egress::Blocked) {
                 audit::Egress::Blocked
@@ -1284,10 +1308,10 @@ fn egress_of_handler(
             };
         }
         match g.get_active_proxy().await {
-            Some(next) => egress_of_handler(next, depth - 1).await,
+            Some(next) => egress_of_handler(next, depth - 1, memo.clone()).await,
             None => audit::Egress::Unknown,
         }
-    })
+    }
 }
 
 /// Where each plain nameserver's queries go, keyed by [`audit::endpoint`].
@@ -1296,13 +1320,16 @@ async fn dns_egress(
     f: &ConfigFacts,
 ) -> HashMap<String, audit::Egress> {
     let mut out = HashMap::new();
+    let memo = EgressMemo::default();
     for n in f.dns.upstreams().filter(|n| n.plaintext()) {
         // DHCP resolvers always go direct, whatever `#proxy` says.
         let e = if n.net == "dhcp" {
             audit::Egress::Direct
         } else if let Some(p) = &n.proxy {
             // A missing outbound falls back to DIRECT at runtime.
-            egress_of(c, p).await.unwrap_or(audit::Egress::Direct)
+            egress_of(c, p, &memo)
+                .await
+                .unwrap_or(audit::Egress::Direct)
         } else if !f.dns.respect_rules {
             audit::Egress::Direct
         } else if let Some(ip) = n.ip() {
@@ -1324,7 +1351,9 @@ async fn dns_egress(
             };
             let (target, _) = c.router.match_route(&mut sess).await;
             // As the DNS runtime does: an unknown target falls back to DIRECT.
-            egress_of(c, target).await.unwrap_or(audit::Egress::Direct)
+            egress_of(c, target, &memo)
+                .await
+                .unwrap_or(audit::Egress::Direct)
         } else {
             // Routed by the address the hostname resolves to.
             audit::Egress::Unknown
