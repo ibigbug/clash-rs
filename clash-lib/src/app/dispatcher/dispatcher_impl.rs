@@ -17,7 +17,6 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
-use arc_swap::ArcSwap;
 use futures::{SinkExt, StreamExt};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
 // of the crate.
@@ -46,7 +45,7 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    mode: Arc<ArcSwap<RunMode>>,
+    mode: Arc<RwLock<RunMode>>,
     manager: Arc<Manager>,
     tcp_buffer_size: usize,
 }
@@ -70,7 +69,7 @@ impl Dispatcher {
             outbound_manager,
             router,
             resolver,
-            mode: Arc::new(ArcSwap::from_pointee(mode)),
+            mode: Arc::new(RwLock::new(mode)),
             manager: statistics_manager,
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
         }
@@ -79,11 +78,11 @@ impl Dispatcher {
     pub async fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        self.mode.store(Arc::new(mode));
+        *self.mode.write().await = mode;
     }
 
     pub async fn get_mode(&self) -> RunMode {
-        **self.mode.load()
+        *self.mode.read().await
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -128,7 +127,7 @@ impl Dispatcher {
 
         sess.destination = dest.clone();
 
-        let mode = **self.mode.load();
+        let mode = *self.mode.read().await;
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -322,7 +321,7 @@ impl Dispatcher {
                 }
                 let src_addr = packet.src_addr.clone().must_into_socket_addr();
 
-                let mode = **mode.load();
+                let mode = *mode.read().await;
                 let route_key = RouteKey {
                     src_addr,
                     dst_addr: packet.dst_addr.clone(),
