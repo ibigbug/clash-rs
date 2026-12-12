@@ -377,7 +377,7 @@ impl EnhancedResolver {
                                 net.network().is_ipv6(),
                             ))
                         } else {
-                            Box::new(InMemStore::new(1000))
+                            Box::new(InMemStore::new(InMemStore::size_for(net)))
                         };
                         Pool::new(net, cache)
                             .with_reserved(&cfg.tun_reserved_ips)
@@ -1046,13 +1046,13 @@ impl ClashResolver for EnhancedResolver {
         else {
             return false;
         };
-        pool.write().await.is_fake_ip(ip).await
+        pool.read().await.is_fake_ip(ip).await
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         debug!("reverse lookup: {}", ip);
         let pool = self.fake_dns.as_ref()?.pool(ip)?;
-        pool.write().await.reverse_lookup(ip).await
+        pool.read().await.reverse_lookup(ip).await
     }
 
     async fn flush_fakeip(&self) {

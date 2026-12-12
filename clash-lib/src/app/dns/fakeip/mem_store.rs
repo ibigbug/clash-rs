@@ -5,16 +5,24 @@ use async_trait::async_trait;
 use super::Store;
 
 pub struct InMemStore {
-    itoh: lru_time_cache::LruCache<IpAddr, String>,
-    htoi: lru_time_cache::LruCache<String, IpAddr>,
+    itoh: hashlink::LruCache<IpAddr, String>,
+    htoi: hashlink::LruCache<String, IpAddr>,
 }
 
 impl InMemStore {
     pub fn new(size: usize) -> Self {
         Self {
-            itoh: lru_time_cache::LruCache::with_capacity(size),
-            htoi: lru_time_cache::LruCache::with_capacity(size),
+            itoh: hashlink::LruCache::new(size),
+            htoi: hashlink::LruCache::new(size),
         }
+    }
+
+    /// Enough entries to map every lease of `net`, bounded for huge ranges.
+    pub fn size_for(net: ipnet::IpNet) -> usize {
+        const MAX: usize = 1 << 18;
+        let leases = super::Pool::leases(net);
+        usize::try_from((leases.end() + 1).saturating_sub(*leases.start()))
+            .map_or(MAX, |n| n.min(MAX))
     }
 
     /// Insert or update a bidirectional mapping `host <-> ip`, ensuring that
@@ -43,7 +51,7 @@ impl Store for InMemStore {
         // Cross-check: if itoh doesn't map this IP back to the same host,
         // the entry is stale (e.g. htoi survived but itoh was evicted and
         // the IP was reassigned). Treat as a miss and clean up.
-        if self.itoh.get(&ip).map(|h| h.as_str()) != Some(host) {
+        if self.itoh.peek(&ip).map(|h| h.as_str()) != Some(host) {
             self.htoi.remove(host);
             return None;
         }
@@ -52,29 +60,22 @@ impl Store for InMemStore {
         Some(ip)
     }
 
-    async fn get_by_ip(&mut self, ip: IpAddr) -> Option<String> {
-        let host = self.itoh.get_mut(&ip)?;
+    async fn get_by_ip(&self, ip: IpAddr) -> Option<String> {
+        let host = self.itoh.peek(&ip)?;
         // Cross-check: if htoi doesn't map this host back to the same IP,
         // the entry is stale.
-        if self.htoi.get(host).copied() != Some(ip) {
-            self.itoh.remove(&ip);
-            return None;
-        }
-        let host = host.clone();
-        // Touch htoi LRU to keep access ordering in sync.
-        self.htoi.get_mut(&host);
-        Some(host)
+        (self.htoi.peek(host).copied() == Some(ip)).then(|| host.clone())
     }
 
     async fn put_by_ip(&mut self, ip: IpAddr, host: &str) {
         self.insert_pair(host, ip);
     }
 
-    async fn exist(&mut self, ip: IpAddr) -> bool {
+    async fn exist(&self, ip: IpAddr) -> bool {
         // An IP exists only if both forward and reverse mappings agree.
         self.itoh
-            .get(&ip)
-            .is_some_and(|host| self.htoi.get(host).copied() == Some(ip))
+            .peek(&ip)
+            .is_some_and(|host| self.htoi.peek(host).copied() == Some(ip))
     }
 
     async fn copy_to(&self, #[allow(unused)] store: &mut Box<dyn Store>) {

@@ -87,6 +87,7 @@ ipnet = { version = "2", features = ["serde"] }
 regex = "1"
 byteorder = "1"
 lru_time_cache = "0.11"
+hashlink = "0.11"
 uuid = { version = "1", features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
 network-interface = { version = "2" }
 base64 = "0.23"
