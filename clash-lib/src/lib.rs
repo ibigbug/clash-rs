@@ -859,6 +859,7 @@ async fn create_components(
     // config here
     let dns_listen = config.dns.listen.clone();
     let dns_enable = config.dns.enable;
+    let dns_rule_sets = config.dns.rule_sets.clone();
 
     let pending_country_mmdb: Option<dns::PendingMmdb> = config
         .general
@@ -951,6 +952,11 @@ async fn create_components(
         )
         .await,
     );
+    dns_rule_sets.bind(router.get_rule_providers());
+    // Some providers may have loaded before they were bound.
+    for name in router.get_rule_providers().keys() {
+        dns_resolver.rule_set_loaded(name).await;
+    }
     if !keep_sites {
         geo_databases.release_sites();
     }

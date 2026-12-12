@@ -709,10 +709,10 @@ pub struct OutboundHysteria2 {
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
-    /// auth request
-    pub up: Option<u64>,
-    /// receive_bps: send by auth request
-    pub down: Option<u64>,
+    /// auth request. Mbps, or a rate with a unit such as `50 Mbps`
+    pub up: Option<utils::Bandwidth>,
+    /// receive_bps: send by auth request. Same format as `up`
+    pub down: Option<utils::Bandwidth>,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub ca: Option<String>,

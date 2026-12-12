@@ -220,6 +220,7 @@ etherparse = {version = "0.21", optional = true }
 tempfile = "3.27"
 notify = "9"
 percent-encoding = "2.3.2"
+indexmap = { version = "2", features = ["serde"] }
 radix_trie = "0.3"
 aho-corasick = "1.1"
 

@@ -23,7 +23,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use hyper::Uri;
 use rules::domain_regex::DomainRegex;
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 pub(crate) mod rules;
 
@@ -58,6 +58,18 @@ impl Router {
         geodata: Option<GeoDataLookup>,
         cwd: String,
     ) -> Self {
+        if asn_mmdb.is_none()
+            && rules.iter().any(|rule| match rule.kind() {
+                RuleKind::IpAsn { .. } => true,
+                RuleKind::Composite { expression, .. } => {
+                    expression.contains("IP-ASN")
+                }
+                _ => false,
+            })
+        {
+            warn!("IP-ASN rules never match because `asn-mmdb` is not set");
+        }
+
         let mut rule_provider_registry = HashMap::new();
 
         Self::load_rule_providers(
@@ -123,20 +135,17 @@ impl Router {
             {
                 resolve_attempted = true;
                 if let Ok(Some(ip)) = self.dns_resolver.resolve(domain, false).await
+                    && sess.resolved_ip.replace(ip).is_some_and(|old| old != ip)
                 {
-                    sess.resolved_ip = Some(ip);
+                    // These describe the previous address.
+                    sess.country = None;
+                    sess.asn = None;
+                    sess.asn_number = None;
                 }
             }
 
             // Lookup geo information with guard clause
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-                Self::populate_geo_for_ip(
-                    ip,
-                    &self.country_mmdb,
-                    &self.asn_mmdb,
-                    sess,
-                );
-            }
+            self.populate_geo(sess);
 
             if !process_attempted && r.matcher.should_find_process() {
                 process_attempted = true;
@@ -155,6 +164,13 @@ impl Router {
         }
 
         (MATCH, None)
+    }
+
+    /// Attach the country and ASN of the session's IP, if it has one.
+    pub(crate) fn populate_geo(&self, sess: &mut Session) {
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
+            Self::populate_geo_for_ip(ip, &self.country_mmdb, &self.asn_mmdb, sess);
+        }
     }
 
     /// Look up country code and ASN for an IP address.
@@ -191,6 +207,8 @@ impl Router {
         if sess.asn.is_none()
             && let Some(asn_mmdb) = asn_mmdb
         {
+            let asn = asn_mmdb.lookup_asn(ip);
+            sess.asn_number = asn.as_ref().ok().and_then(|asn| asn.number);
             // try simplified mmdb first (e.g. Country.mmdb doubles as a fast
             // country-code lookup on the asn_mmdb slot)
             if let Ok(country) = asn_mmdb.lookup_country(ip) {
@@ -198,7 +216,7 @@ impl Router {
                 return;
             }
             // fall back to full ASN lookup
-            match asn_mmdb.lookup_asn(ip) {
+            match asn {
                 Ok(asn) => {
                     trace!("asn for {} is {:?}", ip, asn);
                     sess.asn = Some(asn.asn_name);
@@ -242,6 +260,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         http.inline_rules,
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -269,6 +288,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         file.inline_rules,
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -284,6 +304,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         Some(inline.inline_rules),
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -392,6 +413,11 @@ pub fn map_rule_type(
             target,
             no_resolve: options.no_resolve,
             match_src: false,
+        }),
+        RuleKind::IpAsn { asn, target } => Box::new(rules::ip_asn::IpAsn {
+            asn,
+            target,
+            no_resolve: options.no_resolve,
         }),
         RuleKind::SrcCidr { ipnet, target, .. } => Box::new(IpCidr {
             ipnet,
@@ -581,6 +607,7 @@ mod tests {
                     None,
                     None,
                     Some(vec![]),
+                    None,
                 )),
             );
         }
@@ -603,6 +630,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ip_asn_in_match_route() {
+        use crate::{
+            common::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
+            session::SocksAddr,
+        };
+        use std::collections::HashMap;
+
+        async fn route_from(
+            resolved_ip: Option<std::net::IpAddr>,
+            rule: &str,
+            host: &str,
+            has_mmdb: bool,
+        ) -> String {
+            let mut resolver = MockClashResolver::new();
+            resolver
+                .expect_resolve()
+                .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
+            let mut mmdb = MockMmdbLookupTrait::new();
+            mmdb.expect_lookup_country()
+                .returning(|_| Err(std::io::ErrorKind::NotFound.into()));
+            mmdb.expect_lookup_asn().returning(|ip| {
+                Result::Ok(MmdbLookupAsn {
+                    number: (ip.to_string() == "192.0.2.1").then_some(62041),
+                    asn_name: "test".to_owned(),
+                })
+            });
+            let router = super::Router::new(
+                vec![
+                    "DOMAIN,other.test,OTHER".parse().unwrap(),
+                    rule.parse().unwrap(),
+                    "MATCH,DIRECT".parse().unwrap(),
+                ],
+                HashMap::new(),
+                Arc::new(resolver),
+                None,
+                has_mmdb.then(|| Arc::new(mmdb) as MmdbLookup),
+                None,
+                String::new(),
+            )
+            .await;
+            let mut sess = Session {
+                destination: SocksAddr::try_from((host.to_owned(), 443)).unwrap(),
+                resolved_ip,
+                ..Default::default()
+            };
+            router.match_route(&mut sess).await.0.to_owned()
+        }
+        async fn route(rule: &str, host: &str, has_mmdb: bool) -> String {
+            route_from(None, rule, host, has_mmdb).await
+        }
+
+        let rule = "IP-ASN,62041,PROXY";
+        // The ASN follows the address when the domain resolves to another one.
+        let packet_ip = "192.0.2.2".parse().ok();
+        assert_eq!(route_from(packet_ip, rule, "a.test", true).await, "PROXY");
+        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
+        assert_eq!(route(rule, "192.0.2.2", true).await, "DIRECT");
+        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
+        assert_eq!(route(rule, "a.test", true).await, "PROXY");
+        let rule = "IP-ASN,62041,PROXY,no-resolve";
+        assert_eq!(route(rule, "a.test", true).await, "DIRECT");
+        let rule = "AND,((IP-ASN,62041),(NETWORK,TCP)),PROXY";
+        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
+        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
+    }
+
+    #[tokio::test]
     async fn test_rule_set_resolution_in_match_route() {
         use crate::{
             app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
@@ -616,6 +710,7 @@ mod tests {
                 .expect_resolve()
                 .times(expected_resolves)
                 .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+            resolver.expect_rule_set_loaded().return_const(());
 
             let providers = HashMap::from([
                 (
@@ -688,6 +783,8 @@ mod tests {
                 inline_rules: rules.iter().map(|r| r.to_string()).collect(),
             })
         };
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_rule_set_loaded().return_const(());
         let router = super::Router::new(
             [
                 "DOMAIN,example.com,A",
@@ -702,7 +799,7 @@ mod tests {
                 ("apps".to_owned(), provider(&["PROCESS-NAME,curl"])),
                 ("sites".to_owned(), provider(&["DOMAIN,example.org"])),
             ]),
-            Arc::new(MockClashResolver::new()),
+            Arc::new(resolver),
             None,
             None,
             None,

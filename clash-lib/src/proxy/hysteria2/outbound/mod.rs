@@ -75,6 +75,7 @@ pub struct HystOption {
     pub alpn: Vec<String>,
     pub hop_interval: Option<std::time::Duration>,
     #[allow(dead_code)]
+    /// Bytes per second.
     pub up_down: (Option<u64>, Option<u64>),
     pub fingerprint: Option<String>,
     pub ca: Option<PathBuf>,
@@ -281,14 +282,11 @@ impl Handler {
             .connect(server_socket_addr, self.opts.sni.as_deref().unwrap_or(""))?
             .await?;
         tracing::trace!("hysteria2 QUIC connection established");
-        // Hysteria2 bandwidth negotiation: config up/down are Mbps
-        // (mihomo semantics); the protocol speaks bytes/sec.
-        let (up_mbps, down_mbps) = (
+        // Hysteria2 bandwidth negotiation, in bytes/sec like the protocol.
+        let (up_bps, down_bps) = (
             self.opts.up_down.0.unwrap_or(0),
             self.opts.up_down.1.unwrap_or(0),
         );
-        let up_bps = up_mbps * 125_000;
-        let down_bps = down_mbps * 125_000;
         let (guard, cc_rx, udp) =
             Self::auth(&session, &self.opts.passwd, down_bps).await?;
         tracing::trace!("hysteria2 authentication successful, udp={}", udp);
@@ -316,23 +314,23 @@ impl Handler {
             Ok(any) => {
                 if tx_bps > 0 {
                     tracing::info!(
-                        "hysteria2 {}: brutal tx {} B/s (cc_rx={:?}, up={} Mbps, \
-                         down={} Mbps)",
+                        "hysteria2 {}: brutal tx {} B/s (cc_rx={:?}, up={} B/s, \
+                         down={} B/s)",
                         self.opts.name,
                         tx_bps,
                         cc_rx,
-                        up_mbps,
-                        down_mbps
+                        up_bps,
+                        down_bps
                     );
                     any.set_controller(Box::new(Burtal::new(tx_bps)));
                 } else {
                     tracing::info!(
-                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} Mbps, \
-                         down={} Mbps)",
+                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} B/s, down={} \
+                         B/s)",
                         self.opts.name,
                         cc_rx,
-                        up_mbps,
-                        down_mbps
+                        up_bps,
+                        down_bps
                     );
                 }
             }
@@ -849,7 +847,7 @@ mod tests {
             ports: ports_gen,
             hop_interval: None,
             obfs,
-            up_down: (Some(100), Some(100)),
+            up_down: (Some(12_500_000), Some(12_500_000)),
             ca_str: None,
             cwnd: None,
             udp_mtu: None,
@@ -872,6 +870,19 @@ mod tests {
 mod resolve_tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
+
+    #[test]
+    fn bandwidth_reaches_the_handler_in_bytes() {
+        crate::setup_default_crypto_provider();
+        let config: crate::config::internal::proxy::OutboundHysteria2 =
+            serde_yaml::from_str(
+                "{name: hy2, server: hy2.test, port: 443, password: p, \
+                 skip-cert-verify: false, up: 50 Mbps, down: 300}",
+            )
+            .unwrap();
+        let handler = Handler::try_from(config).unwrap();
+        assert_eq!(handler.opts.up_down, (Some(6_250_000), Some(37_500_000)));
+    }
 
     #[tokio::test]
     async fn server_lookup_bypasses_fake_ip() {

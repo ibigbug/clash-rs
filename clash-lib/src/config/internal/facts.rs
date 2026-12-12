@@ -291,8 +291,8 @@ impl From<&Config> for ConfigFacts {
                 policy: ns(&c
                     .dns
                     .nameserver_policy
-                    .values()
-                    .cloned()
+                    .iter()
+                    .flat_map(|policy| policy.nameservers.iter().cloned())
                     .collect::<Vec<_>>()),
                 proxy_server_nameservers: ns(c
                     .dns
