@@ -20,19 +20,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      # Pushes made with github.token do not trigger CI, so the release tag
-      # would never build: push as the release GitHub App instead.
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        if: vars.RELEASE_APP_CLIENT_ID != ''
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-
+      # Pushes made with github.token do not trigger CI and cannot pass the
+      # master branch protection, so push with the repo's write deploy key.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token || secrets.ADMIN_PAT || github.token }}
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - name: Configure Git
         run: |
