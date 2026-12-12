@@ -274,9 +274,12 @@ impl OutboundHandler for Handler {
             // every handshake, so fall back to russh's defaults.
             None => Preferred::DEFAULT.key,
         };
-        // TODO: make inactivity_timeout configurable
+        // Keepalives keep idle tunnels open and detect a dead server in ~60s;
+        // the inactivity timeout still bounds the handshake.
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
+            inactivity_timeout: Some(Duration::from_secs(60)),
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 3,
             preferred: Preferred {
                 kex,
                 key,
