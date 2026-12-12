@@ -247,11 +247,14 @@ impl Config {
             // If the server doesn't contain a scheme, assume it's a UDP
             // address.
             if !server.contains("://") {
-                if server.contains(':') && !server.starts_with('[') {
-                    server = format!("udp://[{}]", server);
-                } else {
-                    server = "udp://".to_owned() + &server;
-                }
+                // Only a bare IPv6 address needs brackets: `1.1.1.1:53` has a
+                // colon too.
+                let end = server.find('#').unwrap_or(server.len());
+                let (host, rest) = server.split_at(end);
+                server = match host.trim().parse::<std::net::Ipv6Addr>() {
+                    Ok(ip) => format!("udp://[{ip}]{rest}"),
+                    Err(_) => format!("udp://{server}"),
+                };
             }
 
             let url = Url::parse(&server).map_err(|_x| {
@@ -1052,6 +1055,32 @@ dns:
             Config::parse_outbound_interface(&url).as_deref(),
             Some("以太网")
         );
+    }
+
+    #[test]
+    fn parse_nameserver_without_scheme() {
+        for (server, host, port, proxy) in [
+            ("192.0.2.1", "192.0.2.1", 53, None),
+            ("192.0.2.1:5353", "192.0.2.1", 5353, None),
+            ("192.0.2.1:5353#PROXY", "192.0.2.1", 5353, Some("PROXY")),
+            ("dns.example:5353", "dns.example", 5353, None),
+            ("2001:db8::1#PROXY", "[2001:db8::1]", 53, Some("PROXY")),
+            ("[2001:db8::1]:5353", "[2001:db8::1]", 5353, None),
+            ("2001:db8::1\n", "[2001:db8::1]", 53, None),
+            // Proxy names are kept as written.
+            ("192.0.2.1#P\u{a0}", "192.0.2.1", 53, Some("P\u{a0}")),
+        ] {
+            let ns = Config::parse_nameserver(&[server.to_owned()]).expect(server);
+            assert_eq!(ns[0].net, DNSNetMode::Udp, "{server}");
+            assert_eq!(ns[0].host.to_string(), host, "{server}");
+            assert_eq!(ns[0].port, port, "{server}");
+            assert_eq!(ns[0].proxy.as_deref(), proxy, "{server}");
+        }
+    }
+
+    #[test]
+    fn default_nameserver_without_an_address_is_rejected() {
+        assert!(parse_dns("dns: {default-nameserver: ['system ']}").is_err());
     }
 
     #[test]
