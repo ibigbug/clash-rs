@@ -290,6 +290,10 @@ fn rule_checks(rules: &[RuleView], out: &mut Vec<Finding>) {
         if ip_rule && !r.src && !r.resolves_ip {
             continue;
         }
+        // PROCESS-NAME and PROCESS-PATH share a kind but match differently.
+        if r.kind == "Process" {
+            continue;
+        }
         let payload = if domain_rule {
             r.payload.to_ascii_lowercase()
         } else {

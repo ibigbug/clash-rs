@@ -881,6 +881,7 @@ impl ClashResolver for EnhancedResolver {
         &self,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
+        anyhow::ensure!(!message.queries.is_empty(), "invalid query");
         self.exchange_no_cache(message, None).await
     }
 

@@ -1275,13 +1275,18 @@ async fn dns_egress(
         } else if !f.dns.respect_rules || n.net == "dhcp" {
             audit::Egress::Direct
         } else if let Some(ip) = n.ip() {
+            // Built as the DNS runtime builds it when dialing upstreams.
             let mut sess = Session {
+                source: if ip.is_ipv4() {
+                    (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+                } else {
+                    (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+                },
                 network: if n.net == "tcp" {
                     Network::Tcp
                 } else {
                     Network::Udp
                 },
-                // As the DNS runtime dials upstreams.
                 typ: Type::Ignore,
                 destination: SocksAddr::from((ip, n.port)),
                 ..Default::default()

@@ -502,11 +502,18 @@ impl InboundManager {
     /// that fail, such as a port in use. Other listeners keep running.
     pub async fn restart(&self) -> Result<(), crate::Error> {
         let _restart = self.restart_lock.lock().await;
-        // Join the stopped tasks so their sockets are closed before rebinding.
-        let stopping = std::mem::take(&mut *self.stopping.lock().unwrap());
-        for (_, h) in stopping {
-            let _ = h.await;
+        // Wait for the stopped tasks to exit so their sockets are closed
+        // before rebinding; they stay listed until then.
+        while self
+            .stopping
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, h)| !h.is_finished())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        self.stopping.lock().unwrap().clear();
 
         let inbound_handlers = self.inbound_handlers.clone();
         let dispatcher = self.dispatcher.clone();

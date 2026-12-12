@@ -247,11 +247,15 @@ impl From<&Config> for ConfigFacts {
             .proxies
             .values()
             .filter_map(|p| match p {
-                OutboundProxy::ProxyServer(p) => serde_json::to_value(p).ok(),
+                // Plugins keep raw options; use the reference parsing chose.
+                #[cfg(feature = "plugin")]
+                OutboundProxy::ProxyServer(
+                    super::proxy::OutboundProxyProtocol::Plugin(p),
+                ) => p.connect_via.clone(),
+                OutboundProxy::ProxyServer(p) => serde_json::to_value(p)
+                    .ok()
+                    .and_then(|v| find_str(&v, "connect-via")),
                 OutboundProxy::ProxyGroup(_) => None,
-            })
-            .filter_map(|v| {
-                find_str(&v, "connect-via").or_else(|| find_str(&v, "dialer-proxy"))
             })
             .collect();
         connect_via.sort();
