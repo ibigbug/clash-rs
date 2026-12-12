@@ -202,11 +202,7 @@ pub async fn handle_tcp(
                 ..Default::default()
             };
 
-            // RFC 1928: accept datagrams only from the client's IP, and from
-            // the port it announced unless that is 0.
-            let client_ip = s.peer_addr()?.ip();
-            let client_port = Some(dst.port()).filter(|p| *p != 0);
-            let udp = InboundUdp::new(framed, client_ip, client_port);
+            let udp = InboundUdp::new(framed, s.peer_addr()?.ip());
 
             let dispatcher_cloned = dispatcher.clone();
 

@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -7,12 +7,13 @@ use std::{
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio::net::UdpSocket;
 use tokio_util::udp::UdpFramed;
-use tracing::{debug, trace};
+use tracing::trace;
 
 use crate::{
     proxy::{
-        AnyStream, datagram::UdpPacket, socks::inbound::Socks5UDPCodec,
-        utils::ToCanonical,
+        AnyStream,
+        datagram::UdpPacket,
+        socks::inbound::{Socks5UDPCodec, skip_recv_error},
     },
     session::SocksAddr,
 };
@@ -21,13 +22,18 @@ pub(crate) struct Socks5Datagram {
     // hold the socket to keep it alive and drop it when this is dropped
     _socket: AnyStream,
     remote: SocketAddr,
+    // None: the server returned an unspecified BND.ADDR, so only the port is
+    // checked.
+    relay_ip: Option<IpAddr>,
     inner: UdpFramed<Socks5UDPCodec>,
+    resets: u8,
 }
 
 impl Socks5Datagram {
     pub(crate) fn new(
         socket: AnyStream,
         remote: SocketAddr,
+        relay_ip: Option<IpAddr>,
         udp_socket: UdpSocket,
     ) -> Self {
         let framed = UdpFramed::new(udp_socket, Socks5UDPCodec);
@@ -35,8 +41,15 @@ impl Socks5Datagram {
         Self {
             _socket: socket,
             remote,
+            relay_ip: relay_ip.map(|ip| ip.to_canonical()),
             inner: framed,
+            resets: 0,
         }
+    }
+
+    fn is_from_relay(&self, src: SocketAddr) -> bool {
+        src.port() == self.remote.port()
+            && self.relay_ip.is_none_or(|ip| ip == src.ip().to_canonical())
     }
 }
 
@@ -104,7 +117,8 @@ impl Stream for Socks5Datagram {
             match std::task::ready!(pin.inner.poll_next_unpin(cx)) {
                 None => return Poll::Ready(None),
                 Some(Ok(((src, data), dst))) => {
-                    if dst.to_canonical() != pin.remote.to_canonical() {
+                    pin.resets = 0;
+                    if !pin.is_from_relay(dst) {
                         trace!("dropping UDP packet from {dst}: not the relay");
                         continue;
                     }
@@ -117,7 +131,9 @@ impl Stream for Socks5Datagram {
                     }));
                 }
                 Some(Err(e)) => {
-                    debug!("dropping malformed UDP packet from relay: {e}");
+                    if !skip_recv_error(&e, &mut pin.resets) {
+                        return Poll::Ready(None);
+                    }
                 }
             }
         }
@@ -136,9 +152,11 @@ mod tests {
         let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_addr = local.local_addr().unwrap();
 
+        let relay_addr = relay.local_addr().unwrap();
         let mut d = Socks5Datagram::new(
             Box::new(tokio::io::duplex(1).0),
-            relay.local_addr().unwrap(),
+            relay_addr,
+            Some(relay_addr.ip()),
             local,
         );
 
@@ -153,5 +171,29 @@ mod tests {
             .unwrap();
         assert_eq!(pkt.data, b"ok");
         assert_eq!(pkt.src_addr, SocksAddr::Ip("1.2.3.4:53".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn relay_check_ignores_scope_and_unspecified_ip() {
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let d = Socks5Datagram::new(
+            Box::new(tokio::io::duplex(1).0),
+            "[fe80::1]:1080".parse().unwrap(),
+            Some("fe80::1".parse().unwrap()),
+            local,
+        );
+        assert!(d.is_from_relay("[fe80::1%3]:1080".parse().unwrap()));
+        assert!(!d.is_from_relay("[fe80::1%3]:1081".parse().unwrap()));
+        assert!(!d.is_from_relay("[fe80::2]:1080".parse().unwrap()));
+
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let d = Socks5Datagram::new(
+            Box::new(tokio::io::duplex(1).0),
+            "1.2.3.4:1080".parse().unwrap(),
+            None,
+            local,
+        );
+        assert!(d.is_from_relay("5.6.7.8:1080".parse().unwrap()));
+        assert!(!d.is_from_relay("1.2.3.4:1081".parse().unwrap()));
     }
 }

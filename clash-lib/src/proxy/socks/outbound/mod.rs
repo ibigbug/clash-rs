@@ -109,6 +109,9 @@ impl Handler {
         let bind_ip = bind_addr
             .ip()
             .ok_or(new_io_error("missing IP in bind address"))?;
+        // An unspecified BND.ADDR is replaced by a fresh resolution of the
+        // server, which may differ from the address replies come from.
+        let relay_ip = (!bind_ip.is_unspecified()).then_some(bind_ip);
         let bind_ip = if bind_ip.is_unspecified() {
             trace!("bind address is unspecified, resolving server address");
             let remote_addr = resolver
@@ -137,6 +140,7 @@ impl Handler {
         Ok(Socks5Datagram::new(
             s,
             (bind_ip, bind_port).into(),
+            relay_ip,
             udp_socket,
         ))
     }
