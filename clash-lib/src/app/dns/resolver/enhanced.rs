@@ -877,6 +877,14 @@ impl ClashResolver for EnhancedResolver {
         None
     }
 
+    async fn exchange_uncached(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        anyhow::ensure!(!message.queries.is_empty(), "invalid query");
+        self.exchange_no_cache(message, None).await
+    }
+
     #[instrument(skip(self), level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
         let rv = self.exchange(message).await?;

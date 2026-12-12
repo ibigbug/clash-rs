@@ -118,6 +118,14 @@ pub trait ClashResolver: Sync + Send {
     /// Used for DNS Server
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message>;
 
+    /// Like `exchange`, but never answers from the response cache.
+    async fn exchange_uncached(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        self.exchange(message).await
+    }
+
     /// Only used for look up fake IP
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;

@@ -27,6 +27,7 @@ use crate::{
     RuntimeComponents,
     app::dispatcher::DialFailure,
     config::{def::RunMode, internal::facts::ConfigFacts},
+    proxy::OutboundType,
     session::{Network, Session, SocksAddr, Type},
 };
 
@@ -1167,7 +1168,10 @@ impl ClashMcp {
                        traffic that bypasses TUN. With probe, also compares the \
                        public IP seen through DIRECT and through the proxy (via \
                        api.ipify.org) and asks which resolver reaches \
-                       authoritative DNS (whoami.akamai.net). Changes nothing.",
+                       authoritative DNS (whoami.akamai.net). Nameserver routes \
+                       are where a new connection would go now; open DNS \
+                       connections keep the route they were opened with. Changes \
+                       nothing.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn check_leaks(
@@ -1177,7 +1181,7 @@ impl ClashMcp {
         let c = self.comps();
         let mode = c.dispatcher.get_mode().await;
         let facts = live_facts(&c).await;
-        let routes = dns_routes(&c, &facts).await;
+        let routes = dns_egress(&c, &facts).await;
         let mut findings = audit::static_leaks(
             &facts,
             &rule_views(&c),
@@ -1187,7 +1191,7 @@ impl ClashMcp {
         );
         let mut probe = Value::Null;
         if args.probe.unwrap_or(false) {
-            let (p, extra) = leak_probe(&c, args.via).await;
+            let (p, extra) = leak_probe(&c, args.via, mode).await;
             probe = p;
             findings.extend(extra);
         }
@@ -1196,6 +1200,10 @@ impl ClashMcp {
             "summary": summarize(&findings),
             "findings": to_json(&findings)?,
             "probe": probe,
+            "note": "DNS routes are predicted for new connections from the current \
+                     group selections. A TCP or DoT connection opened earlier keeps \
+                     its route until it reconnects, for example after a network \
+                     change or a restart.",
         }))
     }
 }
@@ -1240,25 +1248,136 @@ async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
     f
 }
 
-/// Rule target for each plain nameserver, used with `dns.respect-rules`.
-async fn dns_routes(
+/// Where an outbound sends traffic now, following group selections.
+/// Results by outbound name, so shared relay chains are walked once.
+type EgressMemo = Arc<std::sync::Mutex<HashMap<String, audit::Egress>>>;
+
+async fn egress_of(
+    c: &RuntimeComponents,
+    name: &str,
+    memo: &EgressMemo,
+) -> Option<audit::Egress> {
+    let h = c.outbound_manager.get_outbound(name).await?;
+    Some(egress_of_handler(h, 16, memo.clone()).await)
+}
+
+fn egress_of_handler(
+    h: crate::proxy::AnyOutboundHandler,
+    depth: u8,
+    memo: EgressMemo,
+) -> futures::future::BoxFuture<'static, audit::Egress> {
+    Box::pin(async move {
+        let name = h.name().to_owned();
+        if let Some(e) = memo.lock().unwrap().get(&name) {
+            return *e;
+        }
+        let e = egress_uncached(h, depth, memo.clone()).await;
+        memo.lock().unwrap().insert(name, e);
+        e
+    })
+}
+
+async fn egress_uncached(
+    h: crate::proxy::AnyOutboundHandler,
+    depth: u8,
+    memo: EgressMemo,
+) -> audit::Egress {
+    {
+        if depth == 0 {
+            return audit::Egress::Unknown;
+        }
+        match h.proto() {
+            OutboundType::Direct => return audit::Egress::Direct,
+            OutboundType::Reject => return audit::Egress::Blocked,
+            _ => {}
+        }
+        let Some(g) = h.try_as_group_handler() else {
+            return audit::Egress::Proxied;
+        };
+        if matches!(h.proto(), OutboundType::Relay) {
+            // Proxied if any hop is a proxy; DIRECT only if every hop is.
+            let hops = g.get_proxies().await;
+            if hops.is_empty() {
+                return audit::Egress::Unknown;
+            }
+            let mut all = vec![];
+            for hop in hops {
+                all.push(egress_of_handler(hop, depth - 1, memo.clone()).await);
+            }
+            return if all.contains(&audit::Egress::Blocked) {
+                audit::Egress::Blocked
+            } else if all.contains(&audit::Egress::Proxied) {
+                audit::Egress::Proxied
+            } else if all.iter().all(|e| *e == audit::Egress::Direct) {
+                audit::Egress::Direct
+            } else {
+                audit::Egress::Unknown
+            };
+        }
+        if matches!(h.proto(), OutboundType::UrlTest) {
+            // Its active-proxy lookup commits a selection, and it can switch
+            // at any time, so judge it by its members.
+            let mut all = vec![];
+            for m in g.get_proxies().await {
+                all.push(egress_of_handler(m, depth - 1, memo.clone()).await);
+            }
+            return match all.first() {
+                Some(e) if all.iter().all(|x| x == e) => *e,
+                _ => audit::Egress::Unknown,
+            };
+        }
+        match g.get_active_proxy().await {
+            Some(next) => egress_of_handler(next, depth - 1, memo.clone()).await,
+            None => audit::Egress::Unknown,
+        }
+    }
+}
+
+/// Where each plain nameserver's queries go, keyed by [`audit::endpoint`].
+async fn dns_egress(
     c: &RuntimeComponents,
     f: &ConfigFacts,
-) -> HashMap<String, String> {
+) -> HashMap<String, audit::Egress> {
     let mut out = HashMap::new();
-    if !f.dns.respect_rules {
-        return out;
-    }
+    let memo = EgressMemo::default();
     for n in f.dns.upstreams().filter(|n| n.plaintext()) {
-        let Some(ip) = n.ip() else { continue };
-        let mut sess = Session {
-            network: Network::Udp,
-            typ: Type::Http,
-            destination: SocksAddr::from((ip, n.port)),
-            ..Default::default()
+        // DHCP resolvers always go direct, whatever `#proxy` says.
+        let e = if n.net == "dhcp" {
+            audit::Egress::Direct
+        } else if let Some(p) = &n.proxy {
+            // A missing outbound falls back to DIRECT at runtime.
+            egress_of(c, p, &memo)
+                .await
+                .unwrap_or(audit::Egress::Direct)
+        } else if !f.dns.respect_rules {
+            audit::Egress::Direct
+        } else if let Some(ip) = n.ip() {
+            // Built as the DNS runtime builds it when dialing upstreams.
+            let mut sess = Session {
+                source: if ip.is_ipv4() {
+                    (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+                } else {
+                    (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+                },
+                network: if n.net == "tcp" {
+                    Network::Tcp
+                } else {
+                    Network::Udp
+                },
+                typ: Type::Ignore,
+                destination: SocksAddr::from((ip, n.port)),
+                ..Default::default()
+            };
+            let (target, _) = c.router.match_route(&mut sess).await;
+            // As the DNS runtime does: an unknown target falls back to DIRECT.
+            egress_of(c, target, &memo)
+                .await
+                .unwrap_or(audit::Egress::Direct)
+        } else {
+            // Routed by the address the hostname resolves to.
+            audit::Egress::Unknown
         };
-        let (target, _) = c.router.match_route(&mut sess).await;
-        out.insert(n.host.clone(), target.to_owned());
+        out.insert(audit::endpoint(n), e);
     }
     out
 }
@@ -1311,14 +1430,51 @@ async fn public_ip_via(
         .map_err(|_| "unexpected answer".to_owned())
 }
 
+/// Asks upstream (not the cache) which resolver reaches authoritative DNS.
+async fn resolver_echo(
+    resolver: &crate::app::dns::ThreadSafeDNSResolver,
+) -> Result<IpAddr, String> {
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    let name =
+        Name::from_ascii(format!("{RESOLVER_ECHO}.")).map_err(|e| e.to_string())?;
+    let mut m = Message::query();
+    m.add_query(Query::query(name, RecordType::A));
+    m.metadata.recursion_desired = true;
+    // The system resolver has no message API; its lookup is the OS's own.
+    if !matches!(resolver.kind(), crate::app::dns::ResolverKind::Clash) {
+        return resolver
+            .resolve_v4(RESOLVER_ECHO, false)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(IpAddr::V4)
+            .ok_or_else(|| "no answer".to_owned());
+    }
+    let reply = resolver
+        .exchange_uncached(&m)
+        .await
+        .map_err(|e| e.to_string())?;
+    reply
+        .answers
+        .iter()
+        .find_map(|r| match &r.data {
+            RData::A(a) => Some(IpAddr::V4(**a)),
+            _ => None,
+        })
+        .ok_or_else(|| "no answer".to_owned())
+}
+
 async fn leak_probe(
     c: &RuntimeComponents,
     via: Option<String>,
+    mode: RunMode,
 ) -> (Value, Vec<audit::Finding>) {
     let om = c.outbound_manager.clone();
     let via = match via {
         Some(v) => v,
-        None => match c.dispatcher.get_mode().await {
+        None => match mode {
             RunMode::Global => "GLOBAL".to_owned(),
             RunMode::Direct => "DIRECT".to_owned(),
             _ => c
@@ -1344,14 +1500,11 @@ async fn leak_probe(
             None => Err(format!("no proxy or group named {via}")),
         }
     };
-    let dns_egress = tokio::time::timeout(
-        Duration::from_secs(10),
-        resolver.resolve_v4(RESOLVER_ECHO, false),
-    )
-    .await
-    .map_err(|_| "timed out".to_owned())
-    .and_then(|r| r.map_err(|e| e.to_string()))
-    .and_then(|ip| ip.map(IpAddr::V4).ok_or_else(|| "no answer".to_owned()));
+    let dns_egress =
+        tokio::time::timeout(Duration::from_secs(10), resolver_echo(&resolver))
+            .await
+            .map_err(|_| "timed out".to_owned())
+            .and_then(|r| r);
 
     let mut findings = vec![];
     if let (Ok(d), Ok(p)) = (&direct, &proxied)
