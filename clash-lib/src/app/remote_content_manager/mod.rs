@@ -128,6 +128,9 @@ struct ProxyState {
     /// Automatic checks that included this proxy but skipped it since it was
     /// last tested. Drives the backoff together with `consecutive_failures`.
     rounds_since_test: u64,
+    /// When `rounds_since_test` last advanced or the proxy was last tested.
+    /// Checks within their `max_age` of it don't count another round.
+    last_round_at: Option<tokio::time::Instant>,
 }
 
 /// ProxyManager is the latency registry.
@@ -276,6 +279,7 @@ impl ProxyManager {
         > = HashMap::new();
 
         {
+            let now = tokio::time::Instant::now();
             let mut state = self.proxy_state.write().await;
             for outbound in outbounds {
                 let name = outbound.name();
@@ -289,10 +293,21 @@ impl ProxyManager {
                     // counted per proxy, so other groups' checks don't
                     // shorten the backoff. On success the proxy is
                     // reactivated (consecutive_failures reset to 0).
+                    // Groups sharing a proxy count one round per `max_age`.
                     let backoff = self.backoff_rounds;
-                    let elapsed = entry.rounds_since_test.saturating_add(1);
+                    let same_round = entry
+                        .last_round_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < max_age);
+                    let elapsed = if same_round {
+                        entry.rounds_since_test
+                    } else {
+                        entry.rounds_since_test.saturating_add(1)
+                    };
                     if elapsed < backoff {
-                        entry.rounds_since_test = elapsed;
+                        if !same_round {
+                            entry.rounds_since_test = elapsed;
+                            entry.last_round_at = Some(now);
+                        }
                         skip_results.insert(
                             name.to_owned(),
                             Err(new_io_error(format!(
@@ -306,6 +321,7 @@ impl ProxyManager {
                     }
                 }
                 entry.rounds_since_test = 0;
+                entry.last_round_at = Some(now);
                 entry.last_test_round = round;
                 to_test.push(outbound.clone());
             }
@@ -473,15 +489,19 @@ impl ProxyManager {
         }
     }
 
+    /// Mean delay of successful tests; failures (zero delay) count toward
+    /// [`Self::get_packet_loss`] instead.
     pub async fn get_rtt(&self, name: &str) -> Option<f64> {
         let history = self.delay_history(name).await;
-        if history.is_empty() {
+        let ok: Vec<f64> = history
+            .iter()
+            .filter(|x| !x.delay.is_zero())
+            .map(|x| x.delay.as_millis_f64())
+            .collect();
+        if ok.is_empty() {
             None
         } else {
-            let avg_rtt =
-                history.iter().map(|x| x.delay.as_millis_f64()).sum::<f64>()
-                    / history.len() as f64;
-            Some(avg_rtt)
+            Some(ok.iter().sum::<f64>() / ok.len() as f64)
         }
     }
 
@@ -1543,6 +1563,63 @@ mod tests {
         // The `backoff_rounds`-th check that includes it tests it again.
         let r = manager.check(&dead, url, None, false).await;
         assert!(!skipped(&r[0]));
+    }
+
+    /// A proxy in several groups backs off for as many rounds as a proxy in
+    /// one group: checks within `max_age` of each other are one round.
+    #[tokio::test(start_paused = true)]
+    async fn backoff_counts_one_round_for_groups_sharing_a_proxy() {
+        use crate::proxy::{
+            AnyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        };
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        let backoff = manager.backoff_rounds;
+        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
+            name: "dead".into(),
+        })];
+        let url = "http://www.gstatic.com/generate_204";
+        let max_age = Duration::from_secs(60);
+        let skipped = |r: &std::io::Result<_>| {
+            r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
+        };
+
+        for _ in 0..3 {
+            manager.check(&dead, url, None, false).await;
+        }
+        for _ in 1..backoff {
+            tokio::time::advance(max_age * 2).await;
+            // Two groups containing "dead" tick in the same round.
+            for _ in 0..2 {
+                let r = manager
+                    .check_with_max_age(&dead, url, None, false, max_age)
+                    .await;
+                assert!(skipped(&r[0]), "dead proxy should still be in backoff");
+            }
+        }
+        tokio::time::advance(max_age * 2).await;
+        let r = manager
+            .check_with_max_age(&dead, url, None, false, max_age)
+            .await;
+        assert!(!skipped(&r[0]));
+    }
+
+    #[tokio::test]
+    async fn rtt_excludes_failed_tests() {
+        use crate::proxy::utils::test_utils::noop::NoopResolver;
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        manager.report_delay("p", true, Duration::from_millis(100)).await;
+        manager.report_delay("p", false, Duration::ZERO).await;
+        manager.report_delay("p", true, Duration::from_millis(300)).await;
+        assert_eq!(manager.get_rtt("p").await, Some(200.0));
+        assert_eq!(manager.get_packet_loss("p").await, Some(1.0 / 3.0));
+
+        manager.report_delay("q", false, Duration::ZERO).await;
+        assert_eq!(manager.get_rtt("q").await, None);
     }
 
     #[tokio::test]
