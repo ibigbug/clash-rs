@@ -14,9 +14,18 @@ pub struct DelayRequest {
     pub timeout: u16,
 }
 
+fn resolve_latency_test_url<'a>(
+    group_url: Option<&'a str>,
+    fallback_url: &'a str,
+) -> &'a str {
+    group_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(fallback_url)
+}
+
 /// Run `url_test` over a group proxy and all its members, and if the group has
-/// a latency test URL, use it as the test URL; otherwise, use the provided
-/// fallback URL.
+/// a non-empty latency test URL, use it as the test URL; otherwise, use the
+/// provided fallback URL.
 /// Returns the latency of the group active proxy if found, otherwise the
 /// latency of the group itself.
 pub async fn group_url_test(
@@ -46,7 +55,7 @@ pub async fn group_url_test(
     let results = outbound_manager
         .url_test(
             &[vec![proxy_for_test], members].concat(),
-            latency_test_url.as_deref().unwrap_or(fallback_url),
+            resolve_latency_test_url(latency_test_url.as_deref(), fallback_url),
             timeout,
             true,
         )
@@ -89,4 +98,24 @@ pub fn is_request_websocket(header: &HeaderMap) -> bool {
             .get(header::UPGRADE)
             .and_then(|x| x.to_str().ok().map(|x| x.to_ascii_lowercase()))
             == Some("websocket".to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_latency_test_url;
+
+    #[test]
+    fn empty_or_whitespace_group_url_falls_back_to_request_url() {
+        let fallback = "https://www.gstatic.com/generate_204";
+        assert_eq!(resolve_latency_test_url(None, fallback), fallback);
+        assert_eq!(resolve_latency_test_url(Some(""), fallback), fallback);
+        assert_eq!(resolve_latency_test_url(Some("   "), fallback), fallback);
+        assert_eq!(
+            resolve_latency_test_url(
+                Some("http://cp.cloudflare.com/generate_204"),
+                fallback,
+            ),
+            "http://cp.cloudflare.com/generate_204"
+        );
+    }
 }
