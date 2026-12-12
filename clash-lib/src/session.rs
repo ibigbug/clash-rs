@@ -449,6 +449,12 @@ impl Display for Network {
     }
 }
 
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Serialize)]
 pub struct Session {
     /// The network type, representing either TCP or UDP.
@@ -477,7 +483,7 @@ pub struct Session {
     pub inbound_user: Option<String>,
     /// Set by the router when a rule needs it.
     #[serde(skip)]
-    pub process: Option<std::sync::Arc<str>>,
+    pub process: Option<std::sync::Arc<ProcessInfo>>,
 }
 
 impl Session {
@@ -511,6 +517,13 @@ impl Session {
         );
         if let Some(ref user) = self.inbound_user {
             rv.insert("inboundUser".to_string(), Box::new(user.clone()) as _);
+        }
+        if let Some(process) = &self.process {
+            rv.insert("process".to_string(), Box::new(process.name.clone()) as _);
+            rv.insert(
+                "processPath".to_string(),
+                Box::new(process.path.clone()) as _,
+            );
         }
         rv
     }
@@ -554,15 +567,22 @@ impl Display for Session {
 
 impl Debug for Session {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session")
+        let mut debug = f.debug_struct("Session");
+        debug
             .field("network", &self.network)
             .field("source", &self.source)
             .field("destination", &self.destination)
             .field("packet_mark", &self.so_mark)
             .field("iface", &self.iface)
             .field("country", &self.country)
-            .field("asn", &self.asn)
-            .finish()
+            .field("asn", &self.asn);
+        if let Some(process) = &self.process {
+            debug
+                .field("pid", &process.pid)
+                .field("process", &process.name)
+                .field("processPath", &process.path);
+        }
+        debug.finish()
     }
 }
 

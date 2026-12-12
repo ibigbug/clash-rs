@@ -105,7 +105,7 @@ impl Router {
         self.rules.get(index)
     }
 
-    /// this mutates the session, attaching resolved IP and ASN
+    /// Attach IP, geo and process metadata as required by the rules.
     pub async fn match_route(
         &self,
         sess: &mut Session,
@@ -140,7 +140,10 @@ impl Router {
 
             if !process_attempted && r.matcher.should_find_process() {
                 process_attempted = true;
-                sess.process = rules::process::find_process(sess);
+                sess.process =
+                    rules::process::find_process(sess.source, sess.network)
+                        .await
+                        .map(Arc::new);
             }
 
             if r.matcher.apply(sess) {

@@ -1,13 +1,41 @@
-use std::sync::Arc;
-
 use crate::session::Session;
 
 use super::RuleMatcher;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    windows,
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+mod lookup;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    windows,
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+mod lookup {
+    use crate::session::{Network, ProcessInfo};
+
+    pub(crate) async fn find_process(
+        _: std::net::SocketAddr,
+        _: Network,
+    ) -> Option<ProcessInfo> {
+        None
+    }
+}
+
+pub(crate) use lookup::find_process;
+
 pub struct Process {
     pub name: String,
     pub target: String,
-    #[allow(dead_code)]
     pub name_only: bool,
 }
 
@@ -17,42 +45,20 @@ impl std::fmt::Display for Process {
     }
 }
 
-/// Finds the process that owns the session's socket.
-pub fn find_process(sess: &Session) -> Option<Arc<str>> {
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    {
-        use crate::session::Network;
-
-        sock2proc::find_process_name(
-            Some(sess.source),
-            sess.destination.clone().try_into_socket_addr(),
-            match sess.network {
-                Network::Tcp => sock2proc::NetworkProtocol::TCP,
-                Network::Udp => sock2proc::NetworkProtocol::UDP,
-            },
-        )
-        .map(Into::into)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows"
-    )))]
-    {
-        tracing::info!("PROCESS-NAME not supported on this platform: {}", sess);
-        None
-    }
-}
-
 impl RuleMatcher for Process {
     fn apply(&self, sess: &Session) -> bool {
-        sess.process.as_deref().is_some_and(|proc| {
-            tracing::debug!("Matching process name: {} with {}", proc, self.name);
-            if self.name_only {
-                proc == self.name
+        sess.process.as_ref().is_some_and(|process| {
+            let value = if self.name_only {
+                &process.name
             } else {
-                proc.contains(self.name.as_str())
-            }
+                &process.path
+            };
+            !value.is_empty()
+                && if cfg!(windows) {
+                    value.eq_ignore_ascii_case(&self.name)
+                } else {
+                    value == &self.name
+                }
         })
     }
 
@@ -65,7 +71,11 @@ impl RuleMatcher for Process {
     }
 
     fn type_name(&self) -> &str {
-        "Process"
+        if self.name_only {
+            "ProcessName"
+        } else {
+            "ProcessPath"
+        }
     }
 
     fn should_find_process(&self) -> bool {
@@ -76,9 +86,10 @@ impl RuleMatcher for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::ProcessInfo;
 
     #[test]
-    fn matches_the_process_set_by_the_router() {
+    fn matches_only_the_requested_process_field_in_full() {
         let rule = |name: &str, name_only| Process {
             name: name.to_owned(),
             target: "DIRECT".to_owned(),
@@ -86,10 +97,27 @@ mod tests {
         };
         let mut sess = Session::default();
         assert!(!rule("curl", true).apply(&sess));
+        assert!(!rule("/usr/bin/curl", false).apply(&sess));
+        assert!(!sess.as_map().contains_key("process"));
+        assert!(!sess.as_map().contains_key("processPath"));
 
-        sess.process = Some("curl".into());
+        sess.process = Some(
+            ProcessInfo {
+                pid: 42,
+                name: "curl".into(),
+                path: "/usr/bin/curl".into(),
+            }
+            .into(),
+        );
         assert!(rule("curl", true).apply(&sess));
+        assert!(rule("/usr/bin/curl", false).apply(&sess));
         assert!(!rule("cur", true).apply(&sess));
-        assert!(rule("cur", false).apply(&sess));
+        assert!(!rule("/usr/bin/curl", true).apply(&sess));
+        assert!(!rule("curl", false).apply(&sess));
+        assert!(!rule("/usr/bin/cur", false).apply(&sess));
+        assert_eq!(rule("CURL", true).apply(&sess), cfg!(windows));
+        assert_eq!(rule("/USR/BIN/curl", false).apply(&sess), cfg!(windows));
+        assert_eq!(rule("curl", true).type_name(), "ProcessName");
+        assert_eq!(rule("/usr/bin/curl", false).type_name(), "ProcessPath");
     }
 }
