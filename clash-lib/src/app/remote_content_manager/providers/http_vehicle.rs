@@ -59,15 +59,29 @@ impl ProviderVehicle for Vehicle {
             .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
         *req.body_mut() = http_body_util::Empty::<bytes::Bytes>::new();
         *req.uri_mut() = self.url.clone();
-        self.http_client
+        let mut body = self
+            .http_client
             .request(req)
             .await
             .map_err(|x| io::Error::other(x.to_string()))?
-            .into_body()
-            .collect()
-            .await
-            .map(|x| x.to_bytes().to_vec())
-            .map_err(map_io_error)
+            .into_body();
+        let mut data = Vec::new();
+        // Fail a stalled body after the client's request timeout of silence.
+        while let Some(frame) =
+            tokio::time::timeout(self.http_client.timeout(), body.frame())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "response body timed out",
+                    )
+                })?
+        {
+            if let Ok(chunk) = frame.map_err(map_io_error)?.into_data() {
+                data.extend_from_slice(&chunk);
+            }
+        }
+        Ok(data)
     }
 
     fn path(&self) -> &str {
@@ -114,6 +128,43 @@ mod tests {
         let data = v.read().await.unwrap();
         mock.assert();
         assert_eq!(str::from_utf8(&data).unwrap(), "HTTPBIN is awesome");
+    }
+
+    #[tokio::test]
+    async fn stalled_body_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        initialize();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let r: ThreadSafeDNSResolver =
+            Arc::new(EnhancedResolver::new_default().await);
+        let mut v = super::Vehicle::new(
+            format!("http://{addr}/").parse::<Uri>().unwrap(),
+            std::env::temp_dir().join("test_http_vehicle_stalled"),
+            None,
+            Default::default(),
+            r.clone(),
+        );
+        v.http_client = crate::common::http::HttpClient::new(
+            r,
+            None,
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), v.read())
+            .await
+            .expect("body read must not hang")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

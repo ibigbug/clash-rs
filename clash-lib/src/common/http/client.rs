@@ -59,6 +59,10 @@ impl HttpClient {
         })
     }
 
+    pub(crate) fn timeout(&self) -> tokio::time::Duration {
+        self.timeout
+    }
+
     pub(crate) fn for_geodata(
         &self,
         outbounds: ThreadSafeOutboundManager,
