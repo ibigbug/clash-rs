@@ -154,11 +154,11 @@ pub async fn handle(
     let client = Client::builder(TokioExecutor::new())
         .http1_title_case_headers(true)
         .http1_preserve_header_case(true)
+        .pool_timer(TokioTimer::new())
+        .pool_max_idle_per_host(4)
         .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
-    // The timer enables hyper's default 30s header_read_timeout.
     let result = http1::Builder::new()
-        .timer(TokioTimer::new())
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(
