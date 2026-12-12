@@ -4,12 +4,12 @@
 //! group, coordinating between different components like penalties,
 //! statistics, and preferences.
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
 
-use crate::{app::remote_content_manager::TrafficStats, session::Session};
+use crate::{
+    app::remote_content_manager::TrafficStats,
+    common::utils::current_timestamp_secs, session::Session,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -37,13 +37,9 @@ pub struct SmartState {
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
     /// Real-time traffic statistics collector
     traffic_collector: TrafficStatsCollector,
-    /// Last run of [`Self::cleanup_stale_if_due`].
-    last_cleanup: Option<Instant>,
+    /// Unix second of the last [`Self::cleanup_stale_if_due`] run.
+    last_cleanup_secs: Option<u64>,
 }
-
-/// Penalty timestamps have whole-second resolution, so cleaning up more
-/// often changes nothing.
-const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
 impl SmartState {
     /// Create a new SmartState with default configuration
@@ -55,7 +51,7 @@ impl SmartState {
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
             traffic_collector: TrafficStatsCollector::new(),
-            last_cleanup: None,
+            last_cleanup_secs: None,
         }
     }
 
@@ -72,7 +68,7 @@ impl SmartState {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
                 traffic_collector: TrafficStatsCollector::new(),
-                last_cleanup: None,
+                last_cleanup_secs: None,
             }
         } else {
             Self::new() // Use default constructor
@@ -233,16 +229,14 @@ impl SmartState {
         self.traffic_collector.get_stats(&session_id)
     }
 
-    /// [`Self::cleanup_stale`], at most once per [`CLEANUP_INTERVAL`].
+    /// [`Self::cleanup_stale`], at most once per whole Unix second. Penalty
+    /// decay counts whole seconds, so a second run within one changes nothing.
     pub fn cleanup_stale_if_due(&mut self) {
-        let now = Instant::now();
-        if self
-            .last_cleanup
-            .is_some_and(|t| now.duration_since(t) < CLEANUP_INTERVAL)
-        {
+        let now = current_timestamp_secs();
+        if self.last_cleanup_secs == Some(now) {
             return;
         }
-        self.last_cleanup = Some(now);
+        self.last_cleanup_secs = Some(now);
         self.cleanup_stale();
     }
 
@@ -306,9 +300,33 @@ mod tests {
         state.cleanup_stale_if_due();
         assert!(state.get_penalty("b").is_some());
 
-        state.last_cleanup = Some(Instant::now() - CLEANUP_INTERVAL);
+        state.last_cleanup_secs = state.last_cleanup_secs.map(|s| s - 1);
         state.cleanup_stale_if_due();
         assert!(state.get_penalty("b").is_none());
+    }
+
+    /// A pick in a new whole second must decay penalties even if the last
+    /// cleanup was under a second ago, or a following `add_penalty` resets
+    /// the timestamp and the decay is lost.
+    #[test]
+    fn cleanup_decays_after_a_second_boundary() {
+        let mut state = SmartState::new();
+        let now = current_timestamp_secs();
+        state.penalty.insert(
+            "p".into(),
+            serde_json::from_value(
+                serde_json::json!({"value": 10.0, "last_update_secs": now - 1}),
+            )
+            .unwrap(),
+        );
+        // The previous cleanup ran in the previous second, possibly just
+        // before the boundary.
+        state.last_cleanup_secs = Some(now - 1);
+        state.cleanup_stale_if_due();
+        let decayed = state.get_penalty("p").unwrap().value();
+        assert!(decayed < 10.0, "decay skipped: {decayed}");
+        state.get_penalty_mut("p").add_penalty();
+        assert!(state.get_penalty("p").unwrap().value() < 21.0);
     }
 
     #[test]
