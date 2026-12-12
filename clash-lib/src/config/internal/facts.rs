@@ -312,3 +312,42 @@ impl From<&Config> for ConfigFacts {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn dns_hijack_scope() {
+        let dst = |v: &[&str]| {
+            TunDnsHijack::Destinations(Arc::from(
+                v.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>(),
+            ))
+        };
+        let of = |h: &TunDnsHijack| DnsHijackFacts::from(h);
+        assert_eq!(of(&TunDnsHijack::Disabled), DnsHijackFacts::Off);
+        assert_eq!(of(&TunDnsHijack::Udp53), DnsHijackFacts::Udp53);
+        assert_eq!(of(&dst(&["0.0.0.0:53"])), DnsHijackFacts::All);
+        assert_eq!(of(&dst(&["[::]:53"])), DnsHijackFacts::All);
+        assert_eq!(
+            of(&dst(&["192.168.1.53:53", "0.0.0.0:5353"])),
+            DnsHijackFacts::Some(vec![
+                "192.168.1.53:53".into(),
+                "0.0.0.0:5353".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn find_str_searches_nested_values() {
+        let v = json!({"a": 1, "inner": {"connect-via": "Dial"}});
+        assert_eq!(find_str(&v, "connect-via").as_deref(), Some("Dial"));
+        let v = json!([{"x": {"dialer-proxy": "D2"}}]);
+        assert_eq!(find_str(&v, "dialer-proxy").as_deref(), Some("D2"));
+        assert_eq!(find_str(&json!({"a": 1}), "connect-via"), None);
+    }
+}
