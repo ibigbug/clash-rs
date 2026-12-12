@@ -31,7 +31,7 @@ use super::CopyBidirectionalError;
 /// not interrupted; we yield between cycles, not mid-write.
 const YIELD_EVERY_BYTES: u64 = 256 * 1024;
 
-/// Application-layer idle safety net; liveness is handled by TCP keepalive.
+/// Application-layer idle safety net, independent of TCP keepalive.
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Upper bound on a forced close after the idle timer expired.

@@ -5,6 +5,7 @@ use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -13,44 +14,64 @@ use tokio::{
 };
 use tracing::{debug, error, instrument, trace};
 
+static TCP_KEEPALIVE_DISABLED: AtomicBool =
+    AtomicBool::new(crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE);
+
+pub(crate) fn set_tcp_keepalive_disabled(disabled: bool) {
+    TCP_KEEPALIVE_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+enum TcpSide {
+    Inbound,
+    Outbound,
+}
+
+impl TcpSide {
+    fn apply_keepalive(
+        &self,
+        socket: &socket2::Socket,
+        disabled: bool,
+    ) -> io::Result<()> {
+        if disabled {
+            // Accepted sockets may inherit SO_KEEPALIVE from their listener.
+            return socket.set_keepalive(false);
+        }
+
+        let (idle, interval, retries) = match self {
+            Self::Inbound => (10, 1, 3),
+            Self::Outbound => (30, 10, 6),
+        };
+        let keepalive = TcpKeepalive::new()
+            .with_time(Duration::from_secs(idle))
+            .with_interval(Duration::from_secs(interval));
+        #[cfg(not(target_os = "windows"))]
+        let keepalive = keepalive.with_retries(retries);
+        #[cfg(target_os = "windows")]
+        let _ = retries;
+
+        match self {
+            Self::Inbound => socket.set_tcp_keepalive(&keepalive),
+            Self::Outbound => {
+                // Keep OS defaults if tuning individual parameters fails.
+                socket.set_keepalive(true)?;
+                if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+                    debug!("failed to configure outbound tcp keepalive: {err}");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let sock_ref = socket2::SockRef::from(s);
-        sock_ref.set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(10))
-                .with_interval(Duration::from_secs(1))
-                .with_retries(3),
-        )?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let sock_ref = socket2::SockRef::from(s);
-        sock_ref.set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(10))
-                .with_interval(Duration::from_secs(1)),
-        )?;
-    }
+    TcpSide::Inbound.apply_keepalive(
+        &socket2::SockRef::from(s),
+        TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed),
+    )?;
     // Disable Nagle's algorithm so that small writes (e.g. HTTP response
     // headers arriving from the proxy side) are forwarded to the client
     // immediately without waiting for a full TCP segment.
     s.set_nodelay(true)
-}
-
-const OUTBOUND_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
-const OUTBOUND_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(not(target_os = "windows"))]
-const OUTBOUND_TCP_KEEPALIVE_RETRIES: u32 = 6;
-
-fn outbound_tcp_keepalive() -> TcpKeepalive {
-    let keepalive = TcpKeepalive::new()
-        .with_time(OUTBOUND_TCP_KEEPALIVE_IDLE)
-        .with_interval(OUTBOUND_TCP_KEEPALIVE_INTERVAL);
-    #[cfg(not(target_os = "windows"))]
-    let keepalive = keepalive.with_retries(OUTBOUND_TCP_KEEPALIVE_RETRIES);
-    keepalive
 }
 
 /// Only Linux routes by socket marks.
@@ -114,13 +135,8 @@ pub async fn new_tcp_stream(
         mark.apply_to(&socket)?;
     }
 
-    socket.set_keepalive(true)?;
-    // OS default keepalive idle is 2 hours on macOS/Windows, leaving quiet
-    // long-lived streams (SSE, SSH, WebSocket) exposed to NAT/middlebox idle
-    // eviction while delaying detection of genuinely dead peers.
-    if let Err(err) = socket.set_tcp_keepalive(&outbound_tcp_keepalive()) {
-        debug!("failed to configure outbound tcp keepalive: {err}");
-    }
+    TcpSide::Outbound
+        .apply_keepalive(&socket, TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed))?;
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
@@ -850,20 +866,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_new_tcp_stream_enables_outbound_keepalive() {
+    async fn tcp_keepalive_on_inbound_and_outbound_sockets() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let accept = tokio::spawn(async move { listener.accept().await });
         let stream = super::new_tcp_stream(addr, None, None).await.unwrap();
-        let _peer = accept.await.unwrap().unwrap();
+        let (peer, _) = accept.await.unwrap().unwrap();
+        apply_tcp_options(&peer).unwrap();
 
-        let sock_ref = socket2::SockRef::from(&stream);
-        assert!(sock_ref.keepalive().unwrap());
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-        assert_eq!(
-            sock_ref.tcp_keepalive_time().unwrap(),
-            super::OUTBOUND_TCP_KEEPALIVE_IDLE
-        );
+        for (stream, side) in
+            [(&stream, TcpSide::Outbound), (&peer, TcpSide::Inbound)]
+        {
+            let socket = socket2::SockRef::from(stream);
+            assert!(stream.nodelay().unwrap());
+            assert_eq!(
+                socket.keepalive().unwrap(),
+                !crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE
+            );
+
+            // Exercise both overrides without mutating process-wide settings.
+            side.apply_keepalive(&socket, false).unwrap();
+            assert!(socket.keepalive().unwrap());
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "android",
+                target_os = "ios"
+            ))]
+            {
+                let idle = match side {
+                    TcpSide::Inbound => 10,
+                    TcpSide::Outbound => 30,
+                };
+                assert_eq!(
+                    socket.tcp_keepalive_time().unwrap(),
+                    Duration::from_secs(idle)
+                );
+            }
+            side.apply_keepalive(&socket, true).unwrap();
+            assert!(!socket.keepalive().unwrap());
+        }
     }
 }

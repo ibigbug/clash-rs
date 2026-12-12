@@ -47,6 +47,11 @@ log-level: info
 # ── IPv6 ──────────────────────────────────────────────────────────────────────
 ipv6: false             # Enable IPv6 globally
 
+# TCP keepalive on new inbound and outbound sockets. Defaults to disabled on
+# Android and iOS and enabled elsewhere. Uncomment to enable on mobile.
+# This does not change TUN stack timers or protocol-specific heartbeats.
+# disable-keep-alive: false
+
 # ── External Controller (REST API) ────────────────────────────────────────────
 external-controller: 127.0.0.1:9090
 

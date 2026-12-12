@@ -15,6 +15,8 @@ use serde_yaml::Value;
 use std::{collections::HashMap, fmt::Display, path::PathBuf, str::FromStr};
 
 const DEFAULT_ROUTE_TABLE: u32 = 2468;
+pub(crate) const DEFAULT_DISABLE_KEEP_ALIVE: bool =
+    cfg!(any(target_os = "android", target_os = "ios"));
 
 use super::{
     config::BindAddress,
@@ -468,6 +470,11 @@ pub struct Config {
     pub log_level: LogLevel,
     /// Measure latency again on the established HTTP connection.
     pub unified_delay: bool,
+    /// Disable TCP keepalive on new inbound and outbound TCP sockets.
+    /// Defaults to true on Android and iOS to avoid periodic radio wakeups.
+    /// Set `disable-keep-alive: false` to enable probes on mobile.
+    #[educe(Default = DEFAULT_DISABLE_KEEP_ALIVE)]
+    pub disable_keep_alive: bool,
     /// DNS client/server settings
     pub dns: DNS,
     /// Profile settings

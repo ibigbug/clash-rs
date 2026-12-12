@@ -647,6 +647,7 @@ pub struct RuntimeComponents {
     #[cfg(feature = "tun")]
     tun_runner: tun::TunRunner,
     default_interface: SharedOutboundInterface,
+    disable_keep_alive: bool,
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
@@ -677,6 +678,7 @@ impl RuntimeComponents {
 
     async fn apply_runtime_settings(&self) {
         use crate::proxy::anytls;
+        proxy::utils::set_tcp_keepalive_disabled(self.disable_keep_alive);
         let settings = &self.experimental;
         crate::app::dispatcher::set_closed_flows_cap(
             settings
@@ -1036,6 +1038,7 @@ async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         default_interface,
+        disable_keep_alive: config.general.disable_keep_alive,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),
         cache_store,
