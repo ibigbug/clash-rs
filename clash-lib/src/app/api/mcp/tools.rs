@@ -1168,7 +1168,10 @@ impl ClashMcp {
                        traffic that bypasses TUN. With probe, also compares the \
                        public IP seen through DIRECT and through the proxy (via \
                        api.ipify.org) and asks which resolver reaches \
-                       authoritative DNS (whoami.akamai.net). Changes nothing.",
+                       authoritative DNS (whoami.akamai.net). Nameserver routes \
+                       are where a new connection would go now; open DNS \
+                       connections keep the route they were opened with. Changes \
+                       nothing.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn check_leaks(
@@ -1197,6 +1200,10 @@ impl ClashMcp {
             "summary": summarize(&findings),
             "findings": to_json(&findings)?,
             "probe": probe,
+            "note": "DNS routes are predicted for new connections from the current \
+                     group selections. A TCP or DoT connection opened earlier keeps \
+                     its route until it reconnects, for example after a network \
+                     change or a restart.",
         }))
     }
 }
