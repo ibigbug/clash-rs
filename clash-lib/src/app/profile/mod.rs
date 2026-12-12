@@ -270,26 +270,27 @@ struct CacheFile {
 
 impl CacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        let db = match std::fs::read_to_string(path) {
+        // A corrupt file is replaced on the first flush.
+        let (db, dirty) = match std::fs::read_to_string(path) {
             Ok(s) => match serde_yaml::from_str(&s) {
-                Ok(db) => db,
+                Ok(db) => (db, false),
                 Err(e) => {
                     error!(
                         "failed to parse cache file: {}, initializing a new one",
                         e
                     );
-                    Db::default()
+                    (Db::default(), true)
                 }
             },
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
-                Db::default()
+                (Db::default(), false)
             }
         };
 
         Self {
             db,
-            dirty: false,
+            dirty,
             store_selected,
         }
     }

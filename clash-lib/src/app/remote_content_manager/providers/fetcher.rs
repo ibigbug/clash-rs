@@ -161,7 +161,7 @@ where
             }
         };
 
-        inner.hash = utils::md5(&content)[..16]
+        let hash = utils::md5(&content)[..16]
             .try_into()
             .expect("md5 must be 16 bytes");
 
@@ -175,6 +175,8 @@ where
             }
         }
 
+        // Commit only once the cache write succeeded.
+        inner.hash = hash;
         inner.stale = immediately_update;
 
         Ok(items)

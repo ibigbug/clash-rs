@@ -1,10 +1,9 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+use portable_atomic::AtomicU64;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;

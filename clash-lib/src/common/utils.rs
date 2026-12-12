@@ -98,7 +98,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut tmp, data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    if tmp.into_temp_path().persist(path).is_err() {
+        // Windows refuses to replace a file another process holds open.
+        std::fs::write(path, data)?;
+    }
     Ok(())
 }
 
