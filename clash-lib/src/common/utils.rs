@@ -92,7 +92,13 @@ where
 /// Blocking.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     // Replace a symlink's target, not the link.
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let path = &std::fs::canonicalize(path)
+        .or_else(|_| {
+            // A dangling link: create its target.
+            std::fs::read_link(path)
+                .map(|target| path.parent().unwrap_or(Path::new(".")).join(target))
+        })
+        .unwrap_or_else(|_| path.to_owned());
     // A file the service can't write stays protected, as with a plain write.
     #[cfg(unix)]
     if path.exists() {
@@ -230,6 +236,21 @@ mod write_atomic_tests {
         write_atomic(&link, b"new").unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_gets_its_target_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("cache.yaml");
+        std::os::unix::fs::symlink("cache.real.yaml", &link).unwrap();
+
+        write_atomic(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read(dir.path().join("cache.real.yaml")).unwrap(),
+            b"new"
+        );
     }
 
     #[cfg(unix)]
