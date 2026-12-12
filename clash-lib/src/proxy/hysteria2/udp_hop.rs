@@ -451,6 +451,8 @@ mod tests {
         )
         .unwrap();
 
+        hop.state.lock().unwrap().next_hop_at =
+            Instant::now() + Duration::from_secs(3600);
         let (conn, port) = hop.check_hop();
         assert!(Arc::ptr_eq(&conn, &hop.current_conn()));
         assert_eq!(port, 443);
