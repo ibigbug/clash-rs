@@ -338,6 +338,44 @@ impl RuleType {
         target: &str,
         params: Option<Vec<&str>>,
     ) -> Result<Self, Error> {
+        let rule = Self::from_parts(proto, payload, target, params)?;
+        for warning in rule.process_path_warnings() {
+            // Initial CLI parsing runs before logging is configured.
+            if tracing::dispatcher::get_default(|d| {
+                d.is::<tracing::subscriber::NoSubscriber>()
+            }) {
+                eprintln!("warning: {warning}");
+            } else {
+                tracing::warn!("{warning}");
+            }
+        }
+        Ok(rule)
+    }
+
+    // Configuration-only checks finish before the router builds composites.
+    fn process_path_warnings(&self) -> impl Iterator<Item = String> {
+        let (direct, expr) = match self.kind() {
+            RuleKind::ProcessPath { process_path, .. } => {
+                (Some(process_path.as_str()), "")
+            }
+            RuleKind::Composite { expression, .. } => (None, expression.as_str()),
+            _ => (None, ""),
+        };
+        let nested = composite_leaves(expr)
+            .filter_map(|(kind, path)| (kind == "PROCESS-PATH").then_some(path));
+        direct
+            .into_iter()
+            .chain(nested)
+            .filter_map(process_path_warning)
+    }
+
+    /// Composite leaves already had migration checks on the enclosing rule.
+    pub(crate) fn from_parts(
+        proto: &str,
+        payload: &str,
+        target: &str,
+        params: Option<Vec<&str>>,
+    ) -> Result<Self, Error> {
         let options = RuleOptions::parse(params)?;
 
         let kind = match proto {
@@ -415,23 +453,10 @@ impl RuleType {
                 process_name: payload.to_string(),
                 target: target.to_string(),
             }),
-            "PROCESS-PATH" => {
-                if let Some(warning) = process_path_warning(payload) {
-                    // The CLI parses the profile before logging starts,
-                    // including -t.
-                    if tracing::dispatcher::get_default(|d| {
-                        d.is::<tracing::subscriber::NoSubscriber>()
-                    }) {
-                        eprintln!("warning: {warning}");
-                    } else {
-                        tracing::warn!("{warning}");
-                    }
-                }
-                Ok(RuleKind::ProcessPath {
-                    process_path: payload.to_string(),
-                    target: target.to_string(),
-                })
-            }
+            "PROCESS-PATH" => Ok(RuleKind::ProcessPath {
+                process_path: payload.to_string(),
+                target: target.to_string(),
+            }),
             "RULE-SET" => Ok(RuleKind::RuleSet {
                 rule_set: payload.to_string(),
                 target: target.to_string(),
@@ -518,6 +543,15 @@ impl FromStr for RuleType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_process_paths_are_visible_before_router_startup() {
+        let expr = "((DOMAIN-REGEX,^(a,b)$),(NOT,((PROCESS-PATH, curl \
+                    ))),(PROCESS-PATH,/bin/curl))";
+        let rule = format!("AND,{expr},REJECT").parse::<RuleType>().unwrap();
+        let warnings: Vec<_> = rule.process_path_warnings().collect();
+        assert_eq!(warnings, [process_path_warning("curl").unwrap()]);
+    }
 
     #[test]
     fn process_path_warns_about_legacy_fragments_without_rewriting_them() {
