@@ -2,7 +2,7 @@
 //!
 //! Two sources are supported:
 //! * `fd://N` — an already-open descriptor (Unix only; this is the only option
-//!   on Android/iOS/tvOS, where the VPN service hands the fd over);
+//!   on Android/iOS/tvOS/OpenHarmony, where the VPN service hands the fd over);
 //! * `dev://NAME`, or a bare `NAME` — a named interface. It is reused when it
 //!   already exists; otherwise it is created and set up (addresses, routes).
 
@@ -258,17 +258,32 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     )))
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "android",
+    target_env = "ohos"
+))]
 async fn open_named(_cfg: &TunConfig, _dev: &NamedDevice) -> Result<Opened, Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "android",
+    target_env = "ohos"
+)))]
 use desktop::open_named;
 
-#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "android",
+    target_env = "ohos"
+)))]
 mod desktop {
     use std::{sync::Arc, time::Duration};
 

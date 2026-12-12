@@ -18,26 +18,34 @@
 //!   addresses.
 //! - Linux: rtnetlink link, address and route notifications.
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    windows
+)))]
 mod other;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    windows
+)))]
 use self::other as platform;
 #[cfg(windows)]
 use self::windows as platform;
 
 /// rtnetlink requests, for the TUN's routes and rules.
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "tun"))]
 pub(crate) mod netlink {
     pub(crate) use super::linux::{dump_messages, transact};
 }

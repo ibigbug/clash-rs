@@ -13,6 +13,49 @@ use tokio::{
 };
 use tracing::{debug, error, instrument, trace};
 
+/// Host callback invoked on newly created outbound socket file descriptors so
+/// mobile VPN services (OpenHarmony `VpnExtensionAbility`, Android
+/// `VpnService`, etc.) can mark outbound sockets to bypass the TUN interface.
+///
+/// Returning `false` rejects the socket (for example, when the host reports fd
+/// exhaustion), causing the connection attempt to fail immediately.
+pub type SocketProtectHook = fn(i32) -> bool;
+
+static SOCKET_PROTECT_HOOK: std::sync::RwLock<Option<SocketProtectHook>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_socket_protect_hook(hook: Option<SocketProtectHook>) {
+    match SOCKET_PROTECT_HOOK.write() {
+        Ok(mut guard) => *guard = hook,
+        Err(poisoned) => *poisoned.into_inner() = hook,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn run_socket_protect_hook(fd: i32) -> std::io::Result<()> {
+    let hook = match SOCKET_PROTECT_HOOK.read() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    };
+    match hook {
+        Some(hook) if !hook(fd) => Err(std::io::Error::other(
+            "outbound socket rejected by host protect hook",
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn protect_socket(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    run_socket_protect_hook(socket.as_raw_fd())
+}
+
+#[cfg(not(unix))]
+fn protect_socket(_socket: &socket2::Socket) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -102,6 +145,7 @@ pub async fn new_tcp_stream(
     let family = socket2::Domain::for_address(endpoint);
     let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
     debug!("created tcp socket");
+    protect_socket(&socket)?;
 
     if let Some(iface) =
         binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark)
@@ -336,6 +380,7 @@ pub fn new_udp_socket_blocking(
         ),
     };
     debug!("created udp socket");
+    protect_socket(&socket)?;
 
     let bind_iface =
         binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
@@ -447,6 +492,8 @@ pub fn new_dual_stack_udp_socket(
                 ipv4_only,
             ),
         };
+
+    protect_socket(&socket)?;
 
     if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
@@ -865,5 +912,24 @@ mod tests {
             sock_ref.tcp_keepalive_time().unwrap(),
             super::OUTBOUND_TCP_KEEPALIVE_IDLE
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn socket_protect_hook_accepts_or_rejects_descriptors() {
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                super::set_socket_protect_hook(None);
+            }
+        }
+        let _reset = ResetHook;
+
+        super::set_socket_protect_hook(None);
+        assert!(super::run_socket_protect_hook(42).is_ok());
+
+        super::set_socket_protect_hook(Some(|fd| fd == 42));
+        assert!(super::run_socket_protect_hook(42).is_ok());
+        assert!(super::run_socket_protect_hook(99).is_err());
     }
 }
