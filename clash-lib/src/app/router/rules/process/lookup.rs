@@ -103,17 +103,22 @@ async fn socket_owner(
     owners: &Owners,
 ) -> Option<&listeners::Process> {
     let ip = source.ip().to_canonical();
-    if let Some(owner) = owners.get(&(ip, source.port(), protocol)) {
-        return owner.as_ref();
-    }
+    let exact = owners.get(&(ip, source.port(), protocol));
     if protocol != Protocol::UDP {
-        return None;
+        return exact?.as_ref();
     }
     let wildcard = match ip {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
-    let owner = owners.get(&(wildcard, source.port(), protocol))?.as_ref()?;
+    let Some(wildcard) = owners.get(&(wildcard, source.port(), protocol)) else {
+        return exact?.as_ref();
+    };
+    let owner = wildcard.as_ref()?;
+    // Either bind can send from this address, including with SO_REUSEADDR.
+    if let Some(exact) = exact {
+        return (exact.as_ref()?.pid == owner.pid).then_some(owner);
+    }
     // A remote UDP client can share a source port with a local wildcard bind.
     if !ip.is_loopback() {
         tokio::task::spawn_blocking(move || Interface::IpAddr(ip).resolve())
@@ -203,21 +208,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_prefers_exact_binds_and_requires_a_unique_local_owner() {
+    async fn udp_requires_a_unique_owner_across_exact_and_wildcard_binds() {
         let src = "[::ffff:127.0.0.1]:3000";
-        let mut sockets = vec![row("[::]:3000", UDP, Unknown, 1)];
-        assert_eq!(pid("[::1]:3000", UDP, &sockets).await, Some(1));
-        assert_eq!(pid(src, UDP, &sockets).await, None);
-        sockets.push(row("0.0.0.0:3000", UDP, Unknown, 2));
-        assert_eq!(pid(src, UDP, &sockets).await, Some(2));
-        assert_eq!(pid("192.0.2.42:3000", UDP, &sockets).await, None);
-        sockets.push(row("0.0.0.0:3000", UDP, Unknown, 3));
-        assert_eq!(pid(src, UDP, &sockets).await, None);
-        sockets.push(row("127.0.0.1:3000", UDP, Unknown, 4));
-        assert_eq!(pid(src, UDP, &sockets).await, Some(4));
-        sockets.reverse();
-        assert_eq!(pid(src, UDP, &sockets).await, Some(4));
-        sockets.push(row("127.0.0.1:3000", UDP, Unknown, 5));
-        assert_eq!(pid(src, UDP, &sockets).await, None);
+        let v6 = [row("[::]:3000", UDP, Unknown, 1)];
+        assert_eq!(pid("[::1]:3000", UDP, &v6).await, Some(1));
+        assert_eq!(pid(src, UDP, &v6).await, None);
+
+        let any = |id| row("0.0.0.0:3000", UDP, Unknown, id);
+        let exact = |id| row("127.0.0.1:3000", UDP, Unknown, id);
+        assert_eq!(pid("192.0.2.42:3000", UDP, &[any(1)]).await, None);
+        assert_eq!(pid(src, UDP, &[any(1)]).await, Some(1));
+        assert_eq!(pid(src, UDP, &[exact(1)]).await, Some(1));
+        assert_eq!(pid(src, UDP, &[any(1), exact(1)]).await, Some(1));
+        assert_eq!(pid(src, UDP, &[any(1), exact(2)]).await, None);
+        assert_eq!(pid(src, UDP, &[exact(2), any(1)]).await, None);
+        assert_eq!(pid(src, UDP, &[any(1), any(2), exact(2)]).await, None);
+        assert_eq!(pid(src, UDP, &[exact(1), exact(2), any(2)]).await, None);
     }
 }
