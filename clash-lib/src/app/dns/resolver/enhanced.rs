@@ -994,6 +994,14 @@ impl ClashResolver for EnhancedResolver {
         pool.write().await.is_fake_ip(ip).await
     }
 
+    async fn is_fake_ip_range(&self, ip: std::net::IpAddr) -> bool {
+        let Some(pool) = self.fake_dns.as_ref().and_then(|fake| fake.pool(ip))
+        else {
+            return false;
+        };
+        pool.read().await.is_lease_ip(ip)
+    }
+
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         debug!("reverse lookup: {}", ip);
         let pool = self.fake_dns.as_ref()?.pool(ip)?;

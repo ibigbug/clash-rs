@@ -181,13 +181,17 @@ impl Pool {
         self.store.flush().await;
     }
 
-    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
+    pub fn is_lease_ip(&self, ip: net::IpAddr) -> bool {
         if ip.is_multicast()
             || matches!(ip, net::IpAddr::V4(ip) if ip.is_broadcast())
         {
             return false;
         }
-        self.allocatable(ip) && self.store.exist(ip).await
+        self.allocatable(ip)
+    }
+
+    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
+        self.is_lease_ip(ip) && self.store.exist(ip).await
     }
 }
 
@@ -481,5 +485,57 @@ mod tests {
         let ip2 = pool.lookup("bar.com").await;
         assert_eq!(ip1, ip2);
         assert_eq!(pool.reverse_lookup(ip2).await, Some("bar.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_is_lease_ip_covers_evicted_leases_but_excludes_reserved() {
+        let config = crate::Config::Str(
+            "ipv6: true\ndns: {enable: true, ipv6: true, enhanced-mode: fake-ip, \
+             fake-ip-range: '198.18.0.1/16', fake-ip-range6: 'fc00::/18', \
+             nameserver: [192.0.2.53]}\ntun: {enable: true, stack: mixed, gateway: \
+             '198.18.0.1/24'}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap();
+
+        let mut v4_pool = Pool::new(
+            config.dns.fake_ip_range.0.unwrap().into(),
+            Box::new(InMemStore::new(2)),
+        )
+        .with_reserved(&config.dns.tun_reserved_ips)
+        .unwrap();
+
+        let leased = v4_pool.lookup("evicted.example").await;
+        assert!(v4_pool.is_fake_ip(leased).await);
+        assert!(v4_pool.is_lease_ip(leased));
+
+        // Overflow the 2-entry store so `leased` is evicted from LRU.
+        let _ = v4_pool.lookup("second.example").await;
+        let _ = v4_pool.lookup("third.example").await;
+        assert!(!v4_pool.is_fake_ip(leased).await);
+        assert!(
+            v4_pool.is_lease_ip(leased),
+            "evicted lease must still be recognized as belonging to the fake-IP \
+             pool"
+        );
+
+        // Network/gateway (.0, .1) and reserved TUN subnet broadcast (.255) are
+        // excluded.
+        assert!(!v4_pool.is_lease_ip("198.18.0.0".parse().unwrap()));
+        assert!(!v4_pool.is_lease_ip("198.18.0.1".parse().unwrap()));
+        assert!(!v4_pool.is_lease_ip("198.18.0.255".parse().unwrap()));
+        assert!(!v4_pool.is_lease_ip("224.0.0.1".parse().unwrap()));
+        assert!(!v4_pool.is_lease_ip("255.255.255.255".parse().unwrap()));
+
+        let mut v6_pool = Pool::new(
+            config.dns.fake_ip_range6.0.unwrap().into(),
+            Box::new(InMemStore::new(2)),
+        );
+        let leased_v6 = v6_pool.lookup("v6.example").await;
+        v6_pool.flush().await;
+        assert!(!v6_pool.is_fake_ip(leased_v6).await);
+        assert!(v6_pool.is_lease_ip(leased_v6));
+        assert!(!v6_pool.is_lease_ip("fc00::1".parse().unwrap()));
     }
 }

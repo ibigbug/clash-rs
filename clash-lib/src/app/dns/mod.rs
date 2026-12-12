@@ -129,6 +129,11 @@ pub trait ClashResolver: Sync + Send {
     /// Only used for look up fake IP
     async fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String>;
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool;
+    /// Whether `ip` falls within the resolver's allocatable fake-IP lease
+    /// range, even if its mapping has been evicted or flushed from the store.
+    async fn is_fake_ip_range(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
     fn fake_ip_enabled(&self) -> bool;
     /// Whether `host` is eligible for a fake IP. This includes names set in
     /// `hosts`: their upstream service records could bypass that override.
