@@ -156,6 +156,24 @@ fn split_rule_tokens(line: &str) -> Vec<&str> {
     tokens
 }
 
+// Profiles can be shared across platforms. Recognize both Unix and Windows
+// paths regardless of the host running the configuration check.
+fn process_path_warning(path: &str) -> Option<String> {
+    if path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(
+            path.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "PROCESS-PATH {path:?} no longer matches name fragments. Use the full \
+         executable path or PROCESS-NAME for an exact process name."
+    ))
+}
+
 /// Parses port configurations into a list of [`PortRange`].
 ///
 /// Supports single ports (e.g. `80`) and ranges (e.g. `8000-8080` or
@@ -364,10 +382,23 @@ impl RuleType {
                 process_name: payload.to_string(),
                 target: target.to_string(),
             }),
-            "PROCESS-PATH" => Ok(RuleKind::ProcessPath {
-                process_path: payload.to_string(),
-                target: target.to_string(),
-            }),
+            "PROCESS-PATH" => {
+                if let Some(warning) = process_path_warning(payload) {
+                    // The CLI parses the profile before logging starts,
+                    // including -t.
+                    if tracing::dispatcher::get_default(|d| {
+                        d.is::<tracing::subscriber::NoSubscriber>()
+                    }) {
+                        eprintln!("warning: {warning}");
+                    } else {
+                        tracing::warn!("{warning}");
+                    }
+                }
+                Ok(RuleKind::ProcessPath {
+                    process_path: payload.to_string(),
+                    target: target.to_string(),
+                })
+            }
             "RULE-SET" => Ok(RuleKind::RuleSet {
                 rule_set: payload.to_string(),
                 target: target.to_string(),
@@ -454,6 +485,30 @@ impl FromStr for RuleType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_path_warns_about_legacy_fragments_without_rewriting_them() {
+        for path in ["", "curl", "bin/curl", r"C:curl.exe"] {
+            let warning = process_path_warning(path).unwrap();
+            assert!(warning.contains("PROCESS-NAME"));
+            let rule = format!("PROCESS-PATH,{path},REJECT")
+                .parse::<RuleType>()
+                .unwrap();
+            assert!(matches!(
+                rule.kind,
+                RuleKind::ProcessPath { process_path, target }
+                    if process_path == path && target == "REJECT"
+            ));
+        }
+        for path in [
+            "/usr/bin/curl",
+            r"C:\bin\curl.exe",
+            "d:/curl.exe",
+            r"\\host\share\curl.exe",
+        ] {
+            assert!(process_path_warning(path).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn test_network_rule_parsing() {
