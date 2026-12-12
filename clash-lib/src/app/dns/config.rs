@@ -237,7 +237,7 @@ impl Config {
         let mut nameservers = vec![];
 
         for (i, server) in servers.iter().enumerate() {
-            let mut server = server.trim().to_owned();
+            let mut server = server.clone();
 
             if server == "system" {
                 warn!("'system' is not supported as dns nameserver, skipping");
@@ -249,11 +249,11 @@ impl Config {
             if !server.contains("://") {
                 // Only a bare IPv6 address needs brackets: `1.1.1.1:53` has a
                 // colon too.
-                let host = server.split('#').next().unwrap_or_default();
-                server = if host.parse::<std::net::Ipv6Addr>().is_ok() {
-                    format!("udp://[{host}]{}", &server[host.len()..])
-                } else {
-                    format!("udp://{server}")
+                let end = server.find('#').unwrap_or(server.len());
+                let (host, rest) = server.split_at(end);
+                server = match host.trim().parse::<std::net::Ipv6Addr>() {
+                    Ok(ip) => format!("udp://[{ip}]{rest}"),
+                    Err(_) => format!("udp://{server}"),
                 };
             }
 
@@ -1067,6 +1067,8 @@ dns:
             ("2001:db8::1#PROXY", "[2001:db8::1]", 53, Some("PROXY")),
             ("[2001:db8::1]:5353", "[2001:db8::1]", 5353, None),
             ("2001:db8::1\n", "[2001:db8::1]", 53, None),
+            // Proxy names are kept as written.
+            ("192.0.2.1#P\u{a0}", "192.0.2.1", 53, Some("P\u{a0}")),
         ] {
             let ns = Config::parse_nameserver(&[server.to_owned()]).expect(server);
             assert_eq!(ns[0].net, DNSNetMode::Udp, "{server}");
@@ -1074,6 +1076,11 @@ dns:
             assert_eq!(ns[0].port, port, "{server}");
             assert_eq!(ns[0].proxy.as_deref(), proxy, "{server}");
         }
+    }
+
+    #[test]
+    fn default_nameserver_without_an_address_is_rejected() {
+        assert!(parse_dns("dns: {default-nameserver: ['system ']}").is_err());
     }
 
     #[test]
