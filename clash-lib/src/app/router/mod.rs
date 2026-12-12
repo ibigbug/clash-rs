@@ -260,6 +260,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         http.inline_rules,
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -287,6 +288,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         file.inline_rules,
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -302,6 +304,7 @@ impl Router {
                         mmdb.clone(),
                         geodata.clone(),
                         Some(inline.inline_rules),
+                        Some(resolver.clone()),
                     );
 
                     rule_provider_registry.insert(name, Arc::new(provider));
@@ -311,13 +314,11 @@ impl Router {
 
         for p in rule_provider_registry.values() {
             let p = p.clone();
-            let resolver = resolver.clone();
             tokio::spawn(async move {
                 info!("initializing rule provider {}", p.name());
                 match p.initialize().await {
                     Ok(_) => {
                         info!("rule provider {} initialized", p.name());
-                        resolver.rule_set_loaded(p.name()).await;
                     }
                     Err(err) => {
                         error!(
@@ -606,6 +607,7 @@ mod tests {
                     None,
                     None,
                     Some(vec![]),
+                    None,
                 )),
             );
         }

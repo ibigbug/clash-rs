@@ -2496,6 +2496,7 @@ dns:
             None,
             None,
             Some(vec!["a.example.com".to_owned()]),
+            None,
         );
         provider.initialize().await.unwrap();
         let providers = HashMap::from([(

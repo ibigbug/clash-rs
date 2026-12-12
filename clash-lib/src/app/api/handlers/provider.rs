@@ -284,23 +284,15 @@ async fn update_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> impl IntoResponse {
-    let (router, dns_resolver) = {
-        let components = state.components.read().unwrap();
-        (components.router.clone(), components.dns_resolver.clone())
-    };
-    match router.get_rule_providers().get(&provider_name) {
+    match state.router().get_rule_providers().get(&provider_name) {
         Some(p) => match p.update().await {
-            Ok(_) => {
-                // This may be the first load, if the one at startup failed.
-                dns_resolver.rule_set_loaded(&provider_name).await;
-                (
-                    StatusCode::ACCEPTED,
-                    axum::response::Json(
-                        json!({"message": "rule provider update started"}),
-                    ),
-                )
-                    .into_response()
-            }
+            Ok(_) => (
+                StatusCode::ACCEPTED,
+                axum::response::Json(
+                    json!({"message": "rule provider update started"}),
+                ),
+            )
+                .into_response(),
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("update rule provider {provider_name} failed: {err}"),
